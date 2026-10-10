@@ -38,7 +38,7 @@ test -d $FILCSRC/optfil
 test -d /opt/fil
 test -e /opt/fil/bin/filcc-clang-20
 
-FILCOWNER=`stat -c %U $FILCSRC`
+FILCOWNER=`stat -c %U $FILCSRC || stat -f %Su $FILCSRC`
 id -u $FILCOWNER
 cd $FILCSRC
 su $FILCOWNER ./build_clang.sh

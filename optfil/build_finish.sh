@@ -37,7 +37,7 @@ test -d $FILCSRC/clang
 test -d $FILCSRC/filc
 test -d $FILCSRC/optfil
 
-FILCOWNER=`stat -c %U $FILCSRC`
+FILCOWNER=`stat -c %U $FILCSRC || stat -f %Su $FILCSRC`
 test `id -u` -eq `id -u $FILCOWNER`
 
 cd $FILCSRC/optfil

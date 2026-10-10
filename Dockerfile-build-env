@@ -46,3 +46,6 @@ WORKDIR /opt/fil-c
 
 # Start an interactive Bash shell by default when the container runs
 CMD /usr/bin/bash
+
+# Remove apt cache to make image smaller
+RUN rm -rf /var/lib/{apt,dpkg,cache,log}/*

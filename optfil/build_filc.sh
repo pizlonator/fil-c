@@ -27,7 +27,7 @@
 set -e
 set -x
 
-ulimit -c unlimited
+#ulimit -c unlimited
 
 test "x$FILCSRC" != "x"
 test -d $FILCSRC
@@ -37,7 +37,7 @@ test -d $FILCSRC/clang
 test -d $FILCSRC/filc
 test -d $FILCSRC/optfil
 
-FILCOWNER=`stat -c %U $FILCSRC`
+FILCOWNER=`stat -c %U $FILCSRC || stat -f %Su $FILCSRC`
 test `id -u` -eq `id -u $FILCOWNER`
 
 # FIXME: It would be super cool to avoid building yolo glibc an extra time here. We do that only

@@ -35,8 +35,8 @@ export FILCSRC=$PWD/..
 test -d $FILCSRC/filc
 test -d $FILCSRC/projects
 
-FILCOWNER=`stat -c %U $FILCSRC`
-FILCGROUP=`stat -c %G $FILCSRC`
+FILCOWNER=`stat -c %U $FILCSRC || stat -f %Su $FILCSRC`
+FILCGROUP=`stat -c %G $FILCSRC || stat -f %Sg $FILCSRC`
 id -u $FILCOWNER
 
 cd /opt/fil
