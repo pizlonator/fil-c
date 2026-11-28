@@ -87,16 +87,19 @@ int main(void)
     ZASSERT(div_volatile_ld(1.0L, 3.0L) == ld_up);
 
     /* Verify runtime allocator heuristics and GC preserve user rounding mode
-       and exact exception flags (without leaking FE_INEXACT from runtime math). */
+       and exact exception flags.  Overflow implies inexact, so raise both
+       together and expect exactly those two flags back; platforms may raise
+       inexact alongside overflow.  The downward section below starts from
+       cleared flags, so any flag leaked by the runtime is still caught. */
     ZASSERT(fesetround(FE_UPWARD) == 0);
     ZASSERT(feclearexcept(FE_ALL_EXCEPT) == 0);
-    ZASSERT(feraiseexcept(FE_OVERFLOW) == 0);
-    ZASSERT(fetestexcept(FE_ALL_EXCEPT) == FE_OVERFLOW);
+    ZASSERT(feraiseexcept(FE_INEXACT | FE_OVERFLOW) == 0);
+    ZASSERT(fetestexcept(FE_ALL_EXCEPT) == (FE_INEXACT | FE_OVERFLOW));
 
     exercise_runtime_alloc_and_gc();
 
     ZASSERT(fegetround() == FE_UPWARD);
-    ZASSERT(fetestexcept(FE_ALL_EXCEPT) == FE_OVERFLOW);
+    ZASSERT(fetestexcept(FE_ALL_EXCEPT) == (FE_INEXACT | FE_OVERFLOW));
     ZASSERT(div_volatile_d(1.0, 3.0) == d_up);
     ZASSERT(div_volatile_ld(1.0L, 3.0L) == ld_up);
 

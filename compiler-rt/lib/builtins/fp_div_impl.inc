@@ -6,12 +6,14 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// This file implements soft-float division with the IEEE-754 default
-// rounding (to nearest, ties to even).
+// This file implements soft-float division with rounding following the
+// dynamic floating-point rounding mode (IEEE-754 round-to-nearest,
+// ties-to-even, where the target has no rounding-mode support).
 //
 //===----------------------------------------------------------------------===//
 
 #include "fp_lib.h"
+#include "fp_mode.h"
 
 // The __divXf3__ function implements Newton-Raphson floating point division.
 // It uses 3 iterations for float32, 4 for float64 and 5 for float128,
@@ -348,6 +350,10 @@ static __inline fp_t __divXf3__(fp_t a, fp_t b) {
       // the written exponent, and then treat them the same way as in [0.5, 1.0)
       quotient_UQ1 <<= 1;
       writtenExponent -= 1;
+      // The written exponent is decremented once more below, so the
+      // significand has to be doubled here as well (in addition to the
+      // doubling below) for the residual computed next to stay exact.
+      aSignificand <<= 1;
     }
     // Highest bit is 0, so just reinterpret quotient_UQ1 as UQ1.SB,
     // effectively doubling its value as well as its error estimation.
@@ -384,9 +390,19 @@ static __inline fp_t __divXf3__(fp_t a, fp_t b) {
   // For f64: 220 < 256 (OK)
   // For f128: 4096 * 3 < 13922 < 4096 * 5 (three NextAfter() are required)
 
-  // If we have overflowed the exponent, return infinity
-  if (writtenExponent >= maxExponent)
+  const CRT_FE_ROUND_MODE roundMode = __fe_getround();
+
+  // If we have overflowed the exponent, return infinity.  Directed rounding
+  // toward zero (CRT_FE_TOWARDZERO, or CRT_FE_DOWNWARD on positive results,
+  // or CRT_FE_UPWARD on negative ones) clips the result to the largest
+  // finite value instead.
+  if (writtenExponent >= maxExponent) {
+    if (roundMode == CRT_FE_TOWARDZERO ||
+        (roundMode == CRT_FE_DOWNWARD && quotientSign == 0) ||
+        (roundMode == CRT_FE_UPWARD && quotientSign != 0))
+      return fromRep((infRep - 1) | quotientSign);
     return fromRep(infRep | quotientSign);
+  }
 
   // Now, quotient_UQ1_SB <= the correctly-rounded result
   // and may need taking NextAfter() up to 3 times (see error estimates above)
@@ -400,8 +416,16 @@ static __inline fp_t __divXf3__(fp_t a, fp_t b) {
     residualLo <<= 1;
   } else {
     // Prevent shift amount from being negative
-    if (significandBits + writtenExponent < 0)
+    if (significandBits + writtenExponent < 0) {
+      // The exact quotient is nonzero but lies below half of the smallest
+      // denormal.  It truncates to (signed) zero, which is also what
+      // round-to-nearest and round-toward-zero produce; rounding away from
+      // zero produces the smallest denormal.
+      if ((roundMode == CRT_FE_UPWARD && quotientSign == 0) ||
+          (roundMode == CRT_FE_DOWNWARD && quotientSign != 0))
+        return fromRep(quotientSign | 1);
       return fromRep(quotientSign);
+    }
 
     absResult = quotient_UQ1 >> (-writtenExponent + 1);
 
@@ -410,15 +434,48 @@ static __inline fp_t __divXf3__(fp_t a, fp_t b) {
   }
 
   // Round
-  residualLo += absResult & 1; // tie to even
-  // The above line conditionally turns the below LT comparison into LTE
-  absResult += residualLo > bSignificand;
+  if (roundMode == CRT_FE_TONEAREST) {
+    residualLo += absResult & 1; // tie to even
+    // The above line conditionally turns the below LT comparison into LTE
+    absResult += residualLo > bSignificand;
 #if defined(QUAD_PRECISION) || (defined(SINGLE_PRECISION) && NUMBER_OF_HALF_ITERATIONS > 0)
-  // Do not round Infinity to NaN
-  absResult += absResult < infRep && residualLo > (2 + 1) * bSignificand;
+    // Do not round Infinity to NaN
+    absResult += absResult < infRep && residualLo > (2 + 1) * bSignificand;
 #endif
 #if defined(QUAD_PRECISION)
-  absResult += absResult < infRep && residualLo > (4 + 1) * bSignificand;
+    absResult += absResult < infRep && residualLo > (4 + 1) * bSignificand;
 #endif
+  } else {
+    // Directed rounding.  The Newton-Raphson quotient can be a few ulps
+    // below the exact result, so first make absResult the exact truncation
+    // of the exact quotient by consuming the residual one step at a time.
+    // One ulp of the result's binade corresponds to 2 * bSignificand in
+    // residual units; when a binade boundary is crossed, the ulp doubles
+    // and so does the amount of residual that a single step consumes.
+    rep_t step = 2 * bSignificand;
+    while (residualLo >= step && absResult < infRep - 1) {
+      absResult++;
+      residualLo -= step;
+      if (writtenExponent > 0 &&
+          (absResult >> significandBits) != (rep_t)writtenExponent)
+        step = 2 * step;
+    }
+    if (roundMode != CRT_FE_TOWARDZERO &&
+        (roundMode == CRT_FE_UPWARD) == (quotientSign == 0)) {
+      // Directed rounding away from zero: CRT_FE_UPWARD on a positive
+      // result or CRT_FE_DOWNWARD on a negative one.  Round away from zero
+      // if any residual remains.
+      if (residualLo) {
+        if (absResult == infRep - 1)
+          absResult = infRep; // Round away past the largest finite value.
+        else
+          absResult++;
+      }
+    }
+  }
+  // CRT_FE_TOWARDZERO, CRT_FE_DOWNWARD on positive results, and
+  // CRT_FE_UPWARD on negative ones round toward zero, for which the exact
+  // truncation of the exact quotient computed above is the correctly
+  // rounded result.
   return fromRep(absResult | quotientSign);
 }

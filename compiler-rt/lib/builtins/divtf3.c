@@ -7,7 +7,9 @@
 //===----------------------------------------------------------------------===//
 //
 // This file implements quad-precision soft-float division
-// with the IEEE-754 default rounding (to nearest, ties to even).
+// with rounding following the dynamic floating-point rounding mode
+// (IEEE-754 round-to-nearest, ties-to-even, where the target has no
+// rounding-mode support).
 //
 //===----------------------------------------------------------------------===//
 
