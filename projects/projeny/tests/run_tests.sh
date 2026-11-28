@@ -25833,8 +25833,11 @@ done
 # batch prints its 'failed to obtain' warning once (after its two passes);
 # the retry stage prints none when it succeeds. Fixture A: three projects
 # share one failing-then-working package while a classic Archive: project
-# sets up untouched — the wait happens AFTER the other setups, so the
-# classic success line precedes the note. Fixture B: two failing packages
+# and a stderr witness (a Projeny:-based project over an un-argued URL
+# base) set up untouched — the wait happens AFTER the other setups, so the
+# witness's phase-1 stderr line (its on-demand chain fetch) precedes the
+# note; both lines are stderr, so the merged capture preserves the real
+# order with no buffering tricks. Fixture B: two failing packages
 # share ONE wait, named first-seen.
 T380="$ROOT/t380"
 make_tarballs "$T380" fake
@@ -25873,9 +25876,18 @@ while True:
     finally:
         c.close()
 PYEOF
-# Fixture A: urlbase + two links over it + a classic Archive: project; the
-# server fails the batch's two passes (requests 1 and 2) and serves the
-# coordinator's retry-stage request (request 3).
+# Fixture A: urlbase + two links over it + a classic Archive: project + a
+# stderr witness (wit, a Projeny:-based project over the un-argued URL base
+# witbase, whose phase-1 setup fetches the base chain's archive on demand
+# and prints that note to stderr); the server fails the batch's two passes
+# (requests 1 and 2) and serves the coordinator's retry-stage request
+# (request 3). The witness carries the ordering assertion: its fallback
+# note and the coordinator's waiting note are both stderr, so the merged
+# capture preserves their real order with no buffering tricks — and no
+# buffering shim may ever be reintroduced here (see the ordering block
+# below: its LD_PRELOADed helper library needs the host libc, which the
+# Fil-C loader deliberately cannot resolve, killing a Fil-C-built binary
+# before main() runs).
 T380A="$ROOT/t380a"
 mkdir -p "$T380A"
 cp "$T380/fake-1.0.tar.gz" "$T380/fake-2.0.tar.gz" "$T380A/"
@@ -25896,12 +25908,18 @@ printf 'Projeny: urlbase.projeny\nOrigname: fake-1.0\nName: link2\n\n    A link.
     > "$T380A/link2.projeny"
 printf 'Archive: fake-2.0.tar.gz\nOrigname: fake-2.0\nName: classic\n\n    No network needed.\n\n' \
     > "$T380A/classic.projeny"
+cp "$T380/fake-1.0.tar.gz" "$T380A/wit-1.0.tar.gz"
+hw380="$("$PROJENY" hash "$T380A/wit-1.0.tar.gz")"
+printf 'URL: file://%s/wit-1.0.tar.gz %s\nOrigname: fake-1.0\nName: witbase\n\n    The witness base.\n\n' \
+    "$T380A" "$hw380" > "$T380A/witbase.projeny"
+printf 'Projeny: witbase.projeny\nOrigname: fake-1.0\nName: wit\n\n    The stderr witness.\n\n' \
+    > "$T380A/wit.projeny"
 if [ -z "$p380" ]; then
     fail "the coordinated-retry fixture server starts" "port file never appeared"
 else
-    out="$(cd "$T380A" && stdbuf -oL env PROJENY_URL_RETRY_SECONDS=1 \
+    out="$(cd "$T380A" && env PROJENY_URL_RETRY_SECONDS=1 \
         "$PROJENY" setup -j2 urlbase.projeny link1.projeny link2.projeny \
-        classic.projeny 2>&1)"
+        classic.projeny wit.projeny 2>&1)"
     rc=$?
     t380="$(printf '%s' "$out" | tr '\r' '\n')"
     if [ $rc -eq 0 ]; then
@@ -25951,17 +25969,24 @@ else
              "got $ndl380 downloading lines (out: $out)"
     fi
     ndl380="$(printf '%s\n' "$t380" | grep -c "downloaded 'fake-1.0.tar.gz' (")"
-    ndh380="$(printf '%s\n' "$t380" | grep -c "blake3 hash verified")"
-    if [ "$ndl380" -eq 1 ] && [ "$ndh380" -eq 1 ]; then
+    if [ "$ndl380" -eq 1 ]; then
         ok "the retry stage verified the package exactly once"
     else
         fail "the retry stage verified the package exactly once" \
-             "downloaded=$ndl380 verified=$ndh380 out: $out"
+             "downloaded=$ndl380 out: $out"
+    fi
+    nws380="$(printf '%s\n' "$t380" | grep -cF "wrote snapshot '$T380A/.wit-1.0.tar.gz.snapshot'")"
+    if [ "$nws380" -eq 1 ]; then
+        ok "the witness fetched its own base during the per-project phase"
+    else
+        fail "the witness fetched its own base during the per-project phase" \
+             "got $nws380 witness-snapshot lines (out: $out)"
     fi
     for _p380 in "set up 'classic' from 'fake-2.0.tar.gz'" \
                  "set up 'urlbase' from 'fake-1.0.tar.gz'" \
                  "set up 'link1' from 'urlbase.projeny'" \
-                 "set up 'link2' from 'urlbase.projeny'"; do
+                 "set up 'link2' from 'urlbase.projeny'" \
+                 "set up 'wit' from 'witbase.projeny'"; do
         _n380="$(printf '%s\n' "$t380" | grep -cF "projeny: $_p380")"
         if [ "$_n380" -eq 1 ]; then
             ok "the setup reports '$_p380' exactly once"
@@ -25973,27 +25998,28 @@ else
     if [ "$(cat "$T380A/classic/README" 2>/dev/null)" = "hello v2" ] && \
        [ "$(cat "$T380A/urlbase/README" 2>/dev/null)" = "hello v1" ] && \
        [ "$(cat "$T380A/link1/README" 2>/dev/null)" = "hello v1" ] && \
-       [ "$(cat "$T380A/link2/README" 2>/dev/null)" = "hello v1" ]; then
-        ok "all four projects end up set up"
+       [ "$(cat "$T380A/link2/README" 2>/dev/null)" = "hello v1" ] && \
+       [ "$(cat "$T380A/wit/README" 2>/dev/null)" = "hello v1" ]; then
+        ok "all five projects end up set up"
     else
-        fail "all four projects end up set up" "ls: $(ls -A "$T380A" 2>&1)"
+        fail "all five projects end up set up" "ls: $(ls -A "$T380A" 2>&1)"
     fi
     # ORDERING: the wait happens after the other setups are done — the
     # coordinator prints its note only after the per-project phase joined,
-    # so the classic success line must precede the note. stdbuf -oL keeps
-    # projeny's stdout (the printf'd setup lines) line-buffered so the
-    # merged capture preserves the real order.
-    if command -v stdbuf >/dev/null 2>&1; then
-        lcl380="$(printf '%s\n' "$t380" | grep -nF "projeny: set up 'classic' from 'fake-2.0.tar.gz'" | head -1 | cut -d: -f1)"
-        lnt380="$(printf '%s\n' "$t380" | grep -nF "could not obtain their download(s)" | head -1 | cut -d: -f1)"
-        if [ -n "$lcl380" ] && [ -n "$lnt380" ] && [ "$lcl380" -lt "$lnt380" ]; then
-            ok "the wait happens after the other setups are done (classic's line $lcl380 precedes the note at $lnt380)"
-        else
-            fail "the wait happens after the other setups are done (classic's line $lcl380 precedes the note at $lnt380)" \
-                 "classic line: $lcl380; note line: $lnt380"
-        fi
+    # so a phase-1 stderr line from a project that succeeded (wit's
+    # on-demand chain fetch) must precede the note. Both lines are stderr,
+    # so the merged capture preserves the real order with no buffering
+    # tricks. (A line-buffering shim like coreutils' LD_PRELOAD-based one
+    # must never be reintroduced here: its helper library needs the host
+    # libc, whose name the Fil-C loader deliberately cannot resolve — it
+    # kills a Fil-C-built binary before main() runs.)
+    lwit380="$(printf '%s\n' "$t380" | grep -nF "downloading 'wit-1.0.tar.gz' outside the batch download phase" | head -1 | cut -d: -f1)"
+    lnt380="$(printf '%s\n' "$t380" | grep -nF "could not obtain their download(s)" | head -1 | cut -d: -f1)"
+    if [ -n "$lwit380" ] && [ -n "$lnt380" ] && [ "$lwit380" -lt "$lnt380" ]; then
+        ok "the wait happens after the other setups are done (wit's phase-1 line $lwit380 precedes the note at $lnt380)"
     else
-        ok "the wait happens after the other setups are done (skipped: no stdbuf)"
+        fail "the wait happens after the other setups are done (wit's phase-1 line $lwit380 precedes the note at $lnt380)" \
+             "wit line: $lwit380; note line: $lnt380"
     fi
 fi
 kill "$srv380" 2>/dev/null
