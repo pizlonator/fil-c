@@ -3,4 +3,5 @@ return:
 only-on-platform:
   aarch64
 output-includes:
-  - "data-rodata.s:12:"
+  - "data-rodata.s:15:"
+  - "label 'mystr' is exported (.globl), and exported data objects are not supported on arm64"

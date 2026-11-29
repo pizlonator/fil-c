@@ -3,4 +3,5 @@ return:
 only-on-platform:
   aarch64
 output-includes:
-  - "data-nosize-global.s:13:"
+  - "data-nosize-global.s:16:"
+  - "label 'mystr' outside any function is not supported (globals cannot be made memory-safe automatically)"

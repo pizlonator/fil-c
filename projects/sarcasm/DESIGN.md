@@ -1854,8 +1854,11 @@ error (exit code 1). Current limitations, enforced on both architectures unless 
 - Top-level (inter-function) content is scanned on BOTH architectures.
   On X86_64, contiguous top-level data under `.section .rodata*`/`.data`/`.bss`
   (plus `.comm`/`.lcomm`) is COLLECTED into Fil-C data objects (DOs) — the
-  global-variables feature, see the "Global variables (x86_64)" section below.
-  On arm64 (and on x86_64 for content outside those sections), the historical
+  global-variables feature, see the "Global variables (x86_64 and arm64
+  readonly data)" section below. On arm64, readonly `.rodata*`/`.data.rel.ro*`
+  blocks are likewise collected (LOCAL labels only — see the arm64 subsection);
+  on arm64 for writable sections, and on x86_64 for content outside those
+  sections, the historical
   uniform semantics apply: data under a global or referenced label,
   symbol/macro definitions (`.equ`/`.set`/`.macro`; on arm64 also
   `.comm`/...), instructions outside any function, and labels outside any
@@ -2016,7 +2019,8 @@ error (exit code 1). Current limitations, enforced on both architectures unless 
     another module, annotate the instruction with `#! global ptr`)" /
     "...with an absolute address..."). RIP-RELATIVE operands are the global-
     variable path, exempt when the symbol resolves to a same-file data object
-    (see "Global variables (x86_64)"): a same-file rip-relative lea seeds a
+    (see "Global variables (x86_64 and arm64 readonly data)"): a same-file
+    rip-relative lea seeds a
     pointer, and a same-file rip-relative access materializes its capability
     from the data object and rides the ordinary checked path. The rejection
     fires for
@@ -2075,30 +2079,35 @@ error (exit code 1). Current limitations, enforced on both architectures unless 
   (the synthesized frame guarantees only 16-byte alignment for the region);
   `cmpxchg8b/16b` and the `lock` prefix stay rejected on stack accesses,
   buffer ranges included.
-## Global variables (x86_64)
+## Global variables (x86_64 and arm64 readonly data)
 
 x86_64 sarcasm turns same-file data and annotated extern references into real
 Fil-C globals, mirroring what FilPizlonator emits for a C global (the emission
-was verified byte-for-byte against `clang -O2 -S` output). arm64 keeps the
-historical rejections (the top-level data scan and the forged-address checks).
+was verified byte-for-byte against `clang -O2 -S` output). arm64 gets the
+readonly LOCAL subset of the same machinery (see the arm64 subsection below)
+and keeps the historical rejections everywhere else (writable sections, the
+top-level data scan, and most of the forged-address checks).
 
 - **Data objects (DOs).** The driver collects contiguous top-level data under
-  `.section .rodata*`/`.data`/`.bss` (plus `.comm`/`.lcomm`) into DOs: one DO
-  per maximal contiguous block of LOCAL data (labels map to payload offsets, so
-  "lea a base label and read past a sub-label" keeps working — including any
-  UNLABELED data ahead of the block's first label, e.g. keccak1600's `.align
-  256` + eight zero quads before `iotas`, whose leading bytes position the label
-  at the exact input offset), one DO per EXPORTED (`.globl`/`.comm`) label with
-  extent to the next label (C-side bounds are exact; an exported segment starts
-  at its label, so leading unlabeled data drops there like before). Only scalar
-  initializers: `.byte/.short/.word/.value/
+  `.section .rodata*`/`.data`/`.bss` (plus, on x86_64, `.comm`/`.lcomm`) into
+  DOs: one DO per maximal contiguous block of LOCAL data (labels map to payload
+  offsets, so "lea a base label and read past a sub-label" keeps working —
+  including any UNLABELED data ahead of the block's first label, e.g. keccak1600's
+  `.align 256` + eight zero quads before `iotas`, whose leading bytes position
+  the label at the exact input offset), one DO per EXPORTED (`.globl`/`.comm`)
+  label with extent to the next label (C-side bounds are exact; an exported
+  segment starts at its label, so leading unlabeled data drops there like
+  before). Only scalar initializers: `.byte/.short/.word/.value/
   .long/.quad` (numeric), `.float/.double`, `.ascii/.asciz` (decoded and
   re-emitted as `.byte` lists so the computed payload size is exact by
   construction), `.zero/.space/.fill`, and `.p2align`/`.align` padding.
   `.quad label`-style pointer initializers (constant relocations) are a clean
   compile-time rejection; `.equ`/`.set`/`.macro` stay rejected everywhere;
   in-body data stays rejected. Truly unreferenced, non-global blocks drop (the
-  dead-content rule).
+  dead-content rule). Data widths and `.align` semantics are arch-parameterized
+  (on arm64 `.word` is 4 bytes and `.xword` 8, and `.align N` is the exponent
+  form 2^N — verified against aarch64 gas — while on x86_64 ELF `.align N` is a
+  byte count).
 - **Emission** per DO (in `.data.rel.ro` when readonly, `.data` when writable):
   `.quad <DO>+total` (upper), `.quad 0+flags` (ObjectFlagGlobal at bit 48,
   plus ObjectFlagReadonly at bit 49 for const), payload at DO+16 — the payload
@@ -2168,6 +2177,67 @@ historical rejections (the top-level data scan and the forged-address checks).
   `transformFunction(..., { globals = ... })` into `computeAddr`, which
   resolves same-file dispSyms to their data object's payload base; ptrflow
   needs no change (the lea seeds ride `loadPtrDefs`).
+
+### arm64: readonly local data (the crypto-table scope)
+
+arm64 reuses the same collector and the same DO emission for a deliberately
+narrow scope: READONLY data in `.rodata*`/`.data.rel.ro*` sections, LOCAL
+labels only. That covers the arm64 crypto-assembly shape (constant tables —
+round constants, S-boxes, twiddle factors — addressed with `adrp` +
+`add :lo12:` and only read) without any of the machinery that is x86_64
+machine code today:
+
+- **Collection.** Same collector, arch-parameterized: arm64 writable sections
+  (`.data`/`.bss`) are NOT collected — a `.section .data` switch closes any
+  open readonly block and the content falls through to the top-level scan's
+  identical dead-drop/live-reject behavior — and `.comm`/`.lcomm` stay on the
+  scan's always-reject arm. An EXPORTED (`.globl`) label inside a live
+  collected block is a clean compile-time rejection at the label's statement:
+  "label 'X' is exported (.globl), and exported data objects are not supported
+  on arm64 (extern 'global ptr' access is not supported on arm64)" — exported
+  data needs the GP/GS/getter machinery (x86_64 machine code), and arm64 has
+  no `globalSupport`, so a getter would be unusable; rejection is honest.
+  Every arm64 desc is readonly and unexported, so the glue emits only the DO
+  itself (dataobject.luau, the shared emission both backends use): a
+  statically laid-out header makes the access checks work with no runtime
+  registration.
+- **The `adrp`/`add :lo12:` pair.** `adrp xA, sym` immediately followed by
+  `add xD, xA, :lo12:sym` is the arm64 counterpart of a rip-relative
+  `leaq sym(%rip)`: the SHARED matcher (arm64_codegen's `matchAdrpGlobalPair`,
+  called from validateBody's forged-address admission AND the transform's
+  classification walk, so admission and lowering can never diverge) resolves
+  `sym` (optionally `sym+K` — arm64 keeps the offset in the parsed text and
+  the matcher/reference-recording both strip it to the base name) to a
+  collected data object. The pair then seeds the ADD's destination web like an
+  x86_64 global lea: the ADD renders VERBATIM (its `:lo12:` symbol is the user
+  label at its payload offset) and a synthesized
+  `adrp dstLo, .Lglobalbase_<sym>` + `add dstLo, dstLo, :lo12:.Lglobalbase_<sym>`
+  (`cg.leaAdrpLo12`) defines the capability lower. No flag save is needed
+  (adrp/add write no NZCV flags). The ADRP itself needs no special handling —
+  it flows through the plain arm and renders verbatim. Every later access
+  through the seeded register — `ldr x0, [xD]`, `ldr x0, [xD, #imm]`,
+  `ldr w0, [xD]`, a register-indexed `ldr x0, [xD, xN, lsl #3]`, or plain
+  address arithmetic (`add x2, xD, #imm`) — runs the ordinary shared access
+  check (null lower, alignment, CanWrite for stores, lower and upper bounds),
+  exactly like compiled Fil-C: a load past the table's end traps with "cannot
+  read pointer with ptr >= upper", and a store through the table traps with
+  "cannot write to read-only object".
+- **What stays rejected on arm64.** Writable sections (`.data`/`.bss`) and
+  `.comm`/`.lcomm` (the scan's historical rejections); exported data (the
+  exported-label rejection above); `adr xN, sym` (ALWAYS — even to a collected
+  object: ADR's PC-relative span cannot reach the data-object symbol sarcasm
+  emits for the payload base); a lone `adrp` with no immediately-following
+  matching `add :lo12:`; `ldr xN, sym` literal pools; a `:got:` relocation;
+  a `:lo12:` symbol folded into a memory operand (`ldr x0, [x1, :lo12:sym]` —
+  the checked address would not match the accessed address); and extern
+  `#! global ptr` (arm64 has no `globalSupport`, so the annotation stays an
+  unrecognized-annotation rejection). `.quad sym` pointer initializers reject
+  through the collector's symbolic-initializer rule on both arches.
+- **Reference recording.** The driver's `referenced` set records both the full
+  symbolic text and its base name, so a table referenced only through
+  `:lo12:sym+K` stays live (previously the `+K` suffix made the reference
+  unresolvable and the block would have been dropped as dead). This is
+  harmless for x86_64, whose references are already bare.
 
 ## Function references and constructor sections (x86_64)
 

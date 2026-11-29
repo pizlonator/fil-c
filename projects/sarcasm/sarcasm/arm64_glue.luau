@@ -9,6 +9,10 @@ local glue = {}
 local sig = require("./sig")
 local err = require("./err")
 
+-- The Fil-C data-object (DO) shape is SHARED with x86_64 (dataobject.luau — one
+-- copy, so the two backends' dataGlobals emitters can never diverge).
+local dataobject = require("./dataobject")
+
 local FUNCTION_UPPER_FLAGS = "36873221949095936" -- 0x83 << 48
 
 -- Dense fast-CC arg registers: (iv[, lo]) pairs packed consecutively from x2; a scalar
@@ -310,6 +314,20 @@ end
 
 function glue.originName(funcName: string): string
 	return ".Lfilc_origin_" .. funcName
+end
+
+-- Same-file data objects (arm64): readonly LOCAL ro-section blocks only (see
+-- collectData in sarcasm.luau and DESIGN.md's arm64 global-variables section).
+-- Every arm64 DO is readonly and unexported — exported labels in a live block
+-- reject cleanly at collection time, and writable sections are never collected —
+-- so unlike x86_64 there is no GP flight-pointer cache, no GS slow-init function
+-- and no getter: the DO alone is emitted, exactly like x86_64's readonly local
+-- data (a statically laid-out header makes the access checks work with no
+-- runtime registration).
+function glue.dataGlobals(out, dos)
+	for _, doRec in dos do
+		dataobject.emitDataObject(out, doRec)
+	end
 end
 
 -- Emit a weak/hidden callsite resolver thunk pizlonatedFI<sig>_NAME for a called

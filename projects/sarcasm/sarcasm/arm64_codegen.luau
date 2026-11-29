@@ -355,18 +355,71 @@ function M.validatePtrAccess(stmt, what)
 	end
 end
 
+-- Base name of a symbol reference: arm64 does no dispexpr splitting, so
+-- `adrp x1, t+8` / `add x2, x1, :lo12:t+8` parse to text "t+8" (GAS accepts the
+-- offset forms). The data-object lookup and the pair matcher strip the
+-- "+expr" suffix into the base name.
+local function symBaseName(text)
+	return string.match(text or "", "^([^+]+)")
+end
+
+-- The same-file-data `adrp`/`add :lo12:` pair matcher. SHARED with the shared
+-- transform (transform.luau calls M.matchAdrpGlobalPair through cgm for its
+-- classification walk), so validateBody-time admission and lowering can never
+-- diverge. Matches `adrp xA, sym` (ops[2].kind == "sym", no :reloc: decoration,
+-- base(sym) resolving in dataGlobals) IMMEDIATELY followed by
+-- `add xD, xA, :lo12:sym'` where ops[2] is THE SAME register as the adrp's
+-- destination and ops[3] is the :lo12:-relocated SAME base symbol (the add's
+-- destination MAY differ from its source — `adrp x1, t; add x2, x1, :lo12:t` is
+-- legal). The symbols may carry a "+expr" offset. Anything else (a reloc'd
+-- symbol, a :got: form, a non-adjacent add, an unknown base) matches nothing —
+-- the caller keeps its rejection. Returns the data-object desc, or nil.
+function M.matchAdrpGlobalPair(adrpStmt, nextStmt, dataGlobals)
+	if not dataGlobals or not adrpStmt or not nextStmt then return nil end
+	if adrpStmt.kind ~= "insn" or nextStmt.kind ~= "insn" then return nil end
+	if string.lower(adrpStmt.mnemonic or "") ~= "adrp" then return nil end
+	if string.lower(nextStmt.mnemonic or "") ~= "add" then return nil end
+	local aOps, dOps = adrpStmt.operands, nextStmt.operands
+	if not aOps or not dOps then return nil end
+	local dst, symOp = aOps[1], aOps[2]
+	if not (dst and dst.kind == "reg") then return nil end
+	if not (symOp and symOp.kind == "sym" and not symOp.reloc) then return nil end
+	local base = symBaseName(symOp.text)
+	if not base or base == "" or not dataGlobals[base] then return nil end
+	local addDst, addSrc, addSym = dOps[1], dOps[2], dOps[3]
+	if not (addDst and addDst.kind == "reg") then return nil end
+	if not (addSrc and addSrc.kind == "reg" and addSrc.name == dst.name) then return nil end
+	if not (addSym and addSym.kind == "sym" and addSym.reloc == "lo12") then return nil end
+	if symBaseName(addSym.text) ~= base then return nil end
+	return dataGlobals[base]
+end
+
 -- Reject instructions that forge raw addresses to symbols. adrp/adr to a symbol make a
 -- global's address as a plain integer (the capability is lost, so every later access
 -- would trap at runtime — and any jump table it points at is rejected as data anyway);
 -- `ldr xN, sym` reads a literal-pool entry whose data sarcasm does not emit (the label
 -- would dangle). `ldr xN, =constant` stays accepted: GNU as materializes the constant
 -- pool in OUR output .text.
-function M.checkForgedAddress(stmt)
+--
+-- THE EXCEPTION: an `adrp xA, sym` that is IMMEDIATELY followed by the matching
+-- `add xD, xA, :lo12:sym` and whose symbol resolves to a same-file READONLY data
+-- object (the driver's collector) is ADMITTED: the shared transform seeds the
+-- pair and lowers it exactly like an x86_64 global lea (verbatim pair + a
+-- synthesized `adrp/add :lo12:.Lglobalbase_<sym>` defining the capability
+-- lower), so every later access through the pair's result runs the ordinary
+-- capability check. `adr` keeps rejecting even to a data object: its PC-relative
+-- span cannot reach the data-object symbol sarcasm emits for the payload base.
+function M.checkForgedAddress(stmt, dataGlobals, nextStmt)
 	local m = string.lower(stmt.mnemonic)
 	local ops = stmt.operands
 	if m == "adrp" or m == "adr" then
 		local op2 = ops[2]
 		if op2 and op2.kind == "sym" then
+			if m == "adrp" and dataGlobals
+				and M.matchAdrpGlobalPair(stmt, nextStmt, dataGlobals) then
+				-- same-file data object addressed by the adrp+add:lo12: pair
+				return
+			end
 			err.at(stmt, "'" .. m .. "' to symbol '" .. op2.text
 				.. "' forges a raw address to a global (globals cannot be made memory-safe"
 				.. " automatically): " .. (stmt.raw or m))
@@ -864,6 +917,16 @@ function M.make(ctx)
 		emit(build.insn("adrp", { build.rp(destPhys), build.sym(sym) }, { defs = { pColored(destPhys) } }))
 		emit(build.insn("add", { build.rp(destPhys), build.rp(destPhys), build.sym(sym, "lo12") },
 			{ defs = { pColored(destPhys) }, uses = { pColored(destPhys) } }))
+	end
+
+	-- adrp+add :lo12: formation of a symbol address into a virtual temp (the
+	-- arm64 counterpart of x86's leaRipSym; used for data-object payload-base
+	-- lowers — the synthesized capability lower of a same-file adrp/add:lo12:
+	-- pair).
+	function cg.leaAdrpLo12(dstTemp, sym)
+		emit(build.insn("adrp", { rt(dstTemp), build.sym(sym) }, { defs = { dstTemp } }))
+		emit(build.insn("add", { rt(dstTemp), rt(dstTemp), build.sym(sym, "lo12") },
+			{ defs = { dstTemp }, uses = { dstTemp } }))
 	end
 
 	function cg.computeAddr(node, mem)

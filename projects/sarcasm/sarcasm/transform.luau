@@ -327,9 +327,11 @@ transform.DATA_DIRECTIVES = DATA_DIRECTIVES
 --    generic-entry thunk / fail stubs) and execute through caller-garbage registers.
 --    A body ending in an infinite loop has NO reachable fall-off and stays accepted.
 --  * arch-specific forged-address instructions are rejected (arm64:
---    adrp/adr/ldr-literal via cgm.checkForgedAddress; x86_64: the absolute-address
---    forms are rejected in classify instead).
-local function validateBody(body, cgm, funcName)
+--    adrp/adr/ldr-literal via cgm.checkForgedAddress — which ADMITS an
+--    `adrp`/`add :lo12:` pair that resolves to a same-file data object
+--    (dataGlobals); x86_64: the absolute-address forms are rejected in classify
+--    instead).
+local function validateBody(body, cgm, funcName, dataGlobals)
 	local localLabels = {}
 	-- label name -> { statement index... } for the reachability walk below. Numeric
 	-- labels (1f/1b) are already rewritten to plain unique symbols by numlabel.resolve
@@ -342,7 +344,7 @@ local function validateBody(body, cgm, funcName)
 			table.insert(labelIndices[st.name], i)
 		end
 	end
-	for _, st in body do
+	for i, st in body do
 		if st.kind == "blank" then
 			-- an annotation all alone on its line is a typo (the annotation belongs on
 			-- the instruction's own line) — silently dropping it could skip a barrier.
@@ -657,7 +659,14 @@ local function validateBody(body, cgm, funcName)
 						.. " signature like 'int(ptr)'): " .. raw)
 				end
 			end
-			if cgm.checkForgedAddress then cgm.checkForgedAddress(st) end
+			-- checkForgedAddress (arm64) sees the dataGlobals map and this
+			-- statement's SUCCESSOR: an `adrp` to a same-file data object is
+			-- admitted only when it is IMMEDIATELY followed by the matching
+			-- `add :lo12:` (the shared matcher also runs in the classification
+			-- walk below, so admission and lowering can never diverge).
+			if cgm.checkForgedAddress then
+				cgm.checkForgedAddress(st, dataGlobals, body[i + 1])
+			end
 		end
 	end
 
@@ -781,7 +790,7 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 	-- very end of an unvalidated body would index past the last statement), and its
 	-- rewrites strip annotations, so validation must see the original statements.
 	if cgm.strictBodyValidation then
-		validateBody(body, cgm, name)
+		validateBody(body, cgm, name, dataGlobals)
 	end
 	prof.mark("  [" .. name .. "] validateBody")
 
@@ -1361,11 +1370,28 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 			if st.kind == "label" then bodyLocalLabels[st.name] = true end
 		end
 	end
+	-- arm64 same-file data: match `adrp xA, sym` + `add xD, xA, :lo12:sym` pairs
+	-- over the raw body (immediately adjacent statements). The matcher is the
+	-- SAME one validateBody's forged-address admission ran through
+	-- (cgm.matchAdrpGlobalPair, defined on arm64 only), so a pair admitted there
+	-- is matched identically here: the ADD's destination web is seeded as a
+	-- pointer and lowered like an x86_64 global lea (the address completes at
+	-- the add; the adrp flows through the plain arm and renders verbatim).
+	local adrpPairDesc = {}
+	if dataGlobals and cgm.matchAdrpGlobalPair then
+		for i = 1, #body - 1 do
+			local desc = cgm.matchAdrpGlobalPair(body[i], body[i + 1], dataGlobals)
+			if desc then adrpPairDesc[body[i + 1]] = desc end
+		end
+	end
 	-- Global-variable nodes (x86_64): a mem operand of the form sym(%rip) whose
 	-- symbol resolves to a same-file data object (globalLeaNodes for a lea,
 	-- globalMemNodes for a real access), or an EXTERN symbol annotated
-	-- `#! global ptr` (globalGetterNodes — getter materialization).
+	-- `#! global ptr` (globalGetterNodes — getter materialization). arm64 adds
+	-- globalAdrpNodes: the ADD statement of a matched same-file-data
+	-- adrp/add:lo12: pair.
 	local globalLeaNodes, globalMemNodes, globalGetterNodes = {}, {}, {}
+	local globalAdrpNodes = {}
 	-- `#! funcref` nodes (x86_64): a rip-relative lea to a FUNCTION symbol.
 	-- Value: { fo = <owner name> } for a same-file function (materialize the
 	-- function object directly) or { getter = <sym> } for an extern function
@@ -1408,6 +1434,12 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 			-- unannotated rip-relative lea to anything but a body-local code label
 			-- is a clean rejection (it would silently materialize a raw address).
 			if dataGlobals then
+				-- arm64 same-file data: record this node when its statement is the
+				-- ADD of a matched adrp/add:lo12: pair (the pair's adrp node needs
+				-- no special handling — it flows through the plain arm and renders
+				-- verbatim).
+				local gdesc = adrpPairDesc[node.stmt]
+				if gdesc then globalAdrpNodes[node] = gdesc end
 				local mem = cgm.memOperand(node.stmt)
 				if mem and mem.base and mem.base.rc == "rip" and mem.dispSym
 					and not mem.dispReloc and not mem.index then
@@ -1799,8 +1831,10 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 	-- materializations) define pointer values: seed them so ptrflow allocates
 	-- their lower temps. (Same-file DIRECT accesses and extern direct accesses
 	-- are scalar — they materialize a fresh (iv, lo) pair at the access site,
-	-- never a web pointer.)
+	-- never a web pointer.) arm64's globalAdrpNodes seed the ADD statement of a
+	-- same-file adrp/add:lo12: pair the same way.
 	for n in pairs(globalLeaNodes) do ptrSeedDefs[n] = true end
+	for n in pairs(globalAdrpNodes) do ptrSeedDefs[n] = true end
 	for n in pairs(globalGetterNodes) do
 		if cgm.baseMnemonic(string.lower(n.stmt.mnemonic)) == "lea" then
 			ptrSeedDefs[n] = true
@@ -4664,6 +4698,7 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 				local mem = cgm.memOperand(node.stmt)
 				local fref = funcrefNodes[node]
 				local glea = globalLeaNodes[node]
+				local gadrp = globalAdrpNodes[node]
 				local gget = globalGetterNodes[node]
 				-- Annotated STACK BUFFER indexed access: emit the runtime bounds
 				-- check on the index register first (the instruction itself is
@@ -4743,6 +4778,25 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 						end)
 						if disp ~= 0 then cg.addImm(dstIv, dstIv, disp) end
 					end
+				elseif gadrp then
+					-- Same-file global adrp + add :lo12: pair (arm64): a pointer
+					-- seed, the counterpart of the x86_64 global lea above. iv =
+					-- the pair's value (the user label + offset); lo = the data
+					-- object's payload base. READONLY objects materialize directly
+					-- (arm64 collects only readonly blocks): the pair's add renders
+					-- VERBATIM (its :lo12: symbol is the user label at its payload
+					-- offset) and the synthesized payload-base adrp+add defines the
+					-- capability lower — exactly the x86_64 readonly-lea treatment
+					-- (emit verbatim + leaRipSym into the lower). No flag save:
+					-- adrp/add write no NZCV flags.
+					local dstIv = node.defTemps and node.defTemps[1]
+					if not dstIv then
+						err.at(node.stmt, "global address formation has no modeled"
+							.. " (GPR) destination register: " .. (node.stmt.raw or "?"))
+					end
+					local dstLo = pf.lowerTemp[dstIv]
+					emit(node)
+					cg.leaAdrpLo12(dstLo, gadrp.baseSym)
 				elseif gget and cgm.baseMnemonic(string.lower(node.stmt.mnemonic)) == "lea" then
 					-- Extern `#! global ptr` lea: the getter call defines (iv, lo).
 					local dstIv = node.defTemps and node.defTemps[1]

@@ -550,18 +550,19 @@ local function allocateWithSpilling(tr, target)
 	err.plain("register allocation did not converge (excessive register pressure)")
 end
 
--- x86_64 data-object collection (global variables) -------------------------------------
+-- Data-object collection (same-file global variables) ----------------------------------
 --
--- Contiguous top-level data under `.section .rodata*`/`.data`/`.bss` (plus
--- `.comm`/`.lcomm`) becomes Fil-C data objects (DOs), mirroring what FilPizlonator
--- emits for a C global (verified against clang -O2 -S output): a 16-byte header
--- (.quad payloadEnd, .quad flags<<48 with ObjectFlagGlobal at bit 48 and
--- ObjectFlagReadonly at bit 49 for const data), the payload at DO+16 (so the
--- payload base IS the capability lower), a leading pad when an alignment wider
--- than 16 is required, a `.LpizlonatedGP_` flight-pointer cache cell and a
--- `.LpizlonatedGS_` slow-init function for writable data, and for EXPORTED
--- (`.globl`/`.comm`) labels additionally a `.globl pizlonated_<sym>` getter plus
--- the unsafe-export alias `.globl <sym>` + `.set <sym>, pizlonatedDO_<sym>+16`.
+-- Contiguous top-level data under `.section .rodata*`/`.data`/`.bss` (plus, on
+-- x86_64, `.comm`/`.lcomm`) becomes Fil-C data objects (DOs), mirroring what
+-- FilPizlonator emits for a C global (verified against clang -O2 -S output): a
+-- 16-byte header (.quad payloadEnd, .quad flags<<48 with ObjectFlagGlobal at
+-- bit 48 and ObjectFlagReadonly at bit 49 for const data), the payload at DO+16
+-- (so the payload base IS the capability lower), a leading pad when an
+-- alignment wider than 16 is required, a `.LpizlonatedGP_` flight-pointer cache
+-- cell and a `.LpizlonatedGS_` slow-init function for writable data, and for
+-- EXPORTED (`.globl`/`.comm`) labels additionally a `.globl pizlonated_<sym>`
+-- getter plus the unsafe-export alias `.globl <sym>` + `.set <sym>,
+-- pizlonatedDO_<sym>+16`.
 --
 -- One DO per maximal contiguous BLOCK of local data (labels map to payload
 -- offsets, so "lea a base label and read past a sub-label" keeps working); one DO
@@ -572,6 +573,20 @@ end
 -- .p2align/.align padding. `.quad label`-style pointer initializers (constant
 -- relocations) are a clean compile-time rejection. Truly unreferenced,
 -- non-global blocks are dropped (the existing dead-content rule).
+--
+-- ARCH SCOPE. x86_64 collects all of the above (readonly and writable sections
+-- plus .comm/.lcomm): the full global-variable machinery. arm64's scope is
+-- READONLY LOCAL data: blocks under .rodata*/.data.rel.ro* only (the arm64
+-- crypto-assembly shape — constant tables addressed with adrp + add :lo12:),
+-- with EXPORTED labels in a live block rejected cleanly (the GP/GS/getter
+-- machinery is x86_64 machine code today, and arm64 has no `globalSupport`, so
+-- an exported data getter would be unusable — rejection is honest). arm64
+-- writable sections are NOT collected — their content falls through to the
+-- top-level scan's identical dead-drop/live-reject behavior — and
+-- `.comm`/`.lcomm` stay on the scan's always-reject arm. Data widths and
+-- `.align` semantics are arch-parameterized (on arm64 `.align N` is the
+-- exponent form, 2^N — verified against aarch64 gas — while on x86_64 ELF it is
+-- a byte count).
 --
 -- Returns dataGlobals (label -> desc) and dos (emission-ordered DO records), and
 -- marks every collected statement consumed so the top-level scan skips it.
@@ -632,13 +647,21 @@ local function splitDataArgs(s)
 	return out
 end
 
--- x86_64 widths (bytes) of the supported scalar numeric data directives. (.word is
--- 2 bytes on x86 — this collector is x86_64-only.)
-local DATA_WIDTH = { [".byte"] = 1, [".short"] = 2, [".hword"] = 2, [".2byte"] = 2,
-	[".value"] = 2, [".word"] = 2, [".long"] = 4, [".int"] = 4, [".4byte"] = 4,
-	[".quad"] = 8, [".8byte"] = 8, [".float"] = 4, [".single"] = 4, [".double"] = 8 }
+-- Byte widths of the supported scalar numeric data directives, PER ARCH (.word
+-- is 2 bytes on x86 but 4 on arm64; .xword is arm64-only here — 8 bytes — and
+-- .value is deliberately unsupported on arm64, where gas rejects it too, so a
+-- `.value` in a live arm64 data block hits the unsupported-directive rejection).
+local DATA_WIDTH_X86 = { [".byte"] = 1, [".short"] = 2, [".hword"] = 2,
+	[".2byte"] = 2, [".value"] = 2, [".word"] = 2, [".long"] = 4, [".int"] = 4,
+	[".4byte"] = 4, [".quad"] = 8, [".8byte"] = 8, [".float"] = 4,
+	[".single"] = 4, [".double"] = 8 }
+local DATA_WIDTH_ARM64 = { [".byte"] = 1, [".short"] = 2, [".hword"] = 2,
+	[".2byte"] = 2, [".word"] = 4, [".int"] = 4, [".long"] = 4, [".4byte"] = 4,
+	[".quad"] = 8, [".xword"] = 8, [".8byte"] = 8, [".float"] = 4,
+	[".single"] = 4, [".double"] = 8 }
 
-local function collectX86Data(stmts, consumed, globals, hidden, referenced)
+local function collectData(stmts, consumed, globals, hidden, referenced, arch)
+	local widths = (arch == "arm64") and DATA_WIDTH_ARM64 or DATA_WIDTH_X86
 	local dataGlobals = {}
 	-- First defining statement per dataGlobals name (label records carry their
 	-- statement in `.st`): lets the duplicate-global rejections name BOTH the
@@ -647,13 +670,17 @@ local function collectX86Data(stmts, consumed, globals, hidden, referenced)
 	local dos = {}
 
 	-- Section classification. Returns "ro" (read-only collectable), "w" (writable
-	-- collectable) or nil (not collectable).
+	-- collectable) or nil (not collectable). arm64's scope is readonly LOCAL data
+	-- only: writable sections are not collected (their content falls through to
+	-- the top-level scan's dead-drop/live-reject behavior).
 	local function sectionKind(name)
-		if name == ".rodata" or string.match(name, "^%.rodata%.") then return "ro" end
-		if string.match(name, "^%.data%.rel%.ro") then return "ro" end
-		if name == ".data" or string.match(name, "^%.data%.") then return "w" end
-		if name == ".bss" or string.match(name, "^%.bss%.") then return "w" end
-		return nil
+		local kind
+		if name == ".rodata" or string.match(name, "^%.rodata%.") then kind = "ro"
+		elseif string.match(name, "^%.data%.rel%.ro") then kind = "ro"
+		elseif name == ".data" or string.match(name, "^%.data%.") then kind = "w"
+		elseif name == ".bss" or string.match(name, "^%.bss%.") then kind = "w" end
+		if kind == "w" and arch ~= "x86_64" then return nil end
+		return kind
 	end
 
 	-- Fold a numeric constant argument (no symbol allowed) for a data directive.
@@ -679,7 +706,7 @@ local function collectX86Data(stmts, consumed, globals, hidden, referenced)
 	-- and re-raised at finalization only when the block proves live, so dead
 	-- detector-probe content keeps dropping silently.
 	local function itemSize(st)
-		local w = DATA_WIDTH[st.name]
+		local w = widths[st.name]
 		if w then
 			local fields = splitDataArgs(st.args or "")
 			if #fields == 0 then
@@ -749,10 +776,19 @@ local function collectX86Data(stmts, consumed, globals, hidden, referenced)
 	-- Alignment (bytes) of an alignment-directive statement, or nil if the form is
 	-- unsupported (a 3-arg .p2align with a max-skip, a nonzero fill, a
 	-- non-power-of-two .align — those change the layout semantics we mirror).
+	-- ARCH SEMANTICS: `.p2align N` is 2^N on both arches; `.align N` is a BYTE
+	-- count on x86_64 ELF but the EXPONENT form (2^N) on arm64 (verified against
+	-- aarch64 gas: `.align 4` after one byte lands the next label at offset 16).
 	local function itemAlign(st)
 		local fields = splitDataArgs(st.args or "")
 		local a
 		if st.name == ".p2align" then
+			if #fields < 1 or #fields > 2 then return nil end
+			local p = tonumber(fields[1])
+			if not p or p ~= math.floor(p) or p < 0 then return nil end
+			a = 2 ^ p
+		elseif st.name == ".align" and arch == "arm64" then
+			-- .align on arm64: the exponent form, validated like .p2align
 			if #fields < 1 or #fields > 2 then return nil end
 			local p = tonumber(fields[1])
 			if not p or p ~= math.floor(p) or p < 0 then return nil end
@@ -813,6 +849,21 @@ local function collectX86Data(stmts, consumed, globals, hidden, referenced)
 			-- Live by construction impossible (liveness needs a label), but keep a
 			-- defensive drop: unlabeled data is unnameable padding.
 			return
+		end
+		-- arm64: exported labels in a live collected block are a clean compile-time
+		-- rejection, fired at the label's own statement. Exported data needs the
+		-- GP/GS/getter machinery (x86_64 machine code today), and arm64 has no
+		-- `globalSupport` (extern `#! global ptr` annotations reject on arm64), so
+		-- a getter would be unusable — rejection is honest. (x86_64 instead
+		-- segments the block: an exported label starts its own per-label DO below.)
+		if arch == "arm64" then
+			for _, l in labels do
+				if globals[l.name] then
+					err.at(l.st, "label '" .. l.name .. "' is exported (.globl), and exported"
+						.. " data objects are not supported on arm64 (extern 'global ptr'"
+						.. " access is not supported on arm64)")
+				end
+			end
 		end
 		-- Segmentation: an EXPORTED label starts its own segment (extent to the next
 		-- label, so C-side bounds are exact), and a label following an exported
@@ -904,17 +955,25 @@ local function collectX86Data(stmts, consumed, globals, hidden, referenced)
 				local secName = string.match(st.args or "", '^%s*"?([^",]+)"?')
 				curSec = secName and sectionKind(secName) or nil
 			elseif nm == ".text" then finalizeBlock(); curSec = nil
-			elseif nm == ".data" then finalizeBlock(); curSec = "w"
-			elseif nm == ".rodata" then finalizeBlock(); curSec = "ro"
-			elseif nm == ".bss" then finalizeBlock(); curSec = "w"
+			elseif nm == ".data" then
+				-- `.data`/`.bss` classify through sectionKind, so on arm64 they close
+				-- the block and leave nothing collectable: the following content
+				-- falls through to the top-level scan (dead-drop / live-reject),
+				-- exactly its historical arm64 behavior.
+				finalizeBlock(); curSec = sectionKind(".data")
+			elseif nm == ".rodata" then finalizeBlock(); curSec = sectionKind(".rodata")
+			elseif nm == ".bss" then finalizeBlock(); curSec = sectionKind(".bss")
 			elseif nm == ".previous" or nm == ".pushsection" or nm == ".popsection" then
 				finalizeBlock(); curSec = nil
-			elseif nm == ".comm" or nm == ".common" or nm == ".lcomm" then
+			elseif (arch == "x86_64") and (nm == ".comm" or nm == ".common" or nm == ".lcomm") then
 				finalizeBlock()
-				-- `.comm name,size[,align]` (.common alias): its own writable DO of
-				-- `size` zero bytes, exported (a documented semantic change: commons
-				-- become strong definitions and lose cross-module merging).
-				-- `.lcomm` is the same but local. Consumed in ANY section.
+				-- x86_64 ONLY: `.comm name,size[,align]` (.common alias): its own
+				-- writable DO of `size` zero bytes, exported (a documented semantic
+				-- change: commons become strong definitions and lose cross-module
+				-- merging). `.lcomm` is the same but local. Consumed in ANY section.
+				-- arm64 does NOT collect commons: the directive falls through to the
+				-- DATA_DIRECTIVES arm below (unconsumed), so the top-level scan's
+				-- always-reject arm fires exactly as it always has.
 				local fields = splitDataArgs(st.args or "")
 				local cname = fields[1]
 				local csize = fields[2] and tonumber(fields[2])
@@ -980,10 +1039,15 @@ local function collectX86Data(stmts, consumed, globals, hidden, referenced)
 				end
 				consumed[i] = "data"
 			elseif curSec and transform.DATA_DIRECTIVES[nm]
-				and nm ~= ".equ" and nm ~= ".set" and nm ~= ".macro" then
+				and nm ~= ".equ" and nm ~= ".set" and nm ~= ".macro"
+				and not (arch == "arm64"
+					and (nm == ".comm" or nm == ".common" or nm == ".lcomm")) then
 				-- A data-emitting directive in a collectable section: collect it
 				-- (tolerantly — content errors are re-raised at finalization iff the
-				-- block proves live, keeping the dead-content drop rule).
+				-- block proves live, keeping the dead-content drop rule). arm64 never
+				-- collects commons (they are never collected anywhere on arm64 — the
+				-- writable-DO machinery is x86_64's), so they fall through to the
+				-- DATA_DIRECTIVES arm below and the scan rejects them.
 				if st.annotation then
 					err.at(st, "annotation '" .. st.annotation .. "' on a directive ('"
 						.. nm .. "') is not supported")
@@ -1317,17 +1381,18 @@ function sarcasm.compile(stmts, fileDirective, debug, target)
 		xj = tailcall.buildContext(functions, aliases, locals)
 	end
 	local archDirectives = {}   -- arm64 only: forwarded .arch/.arch_extension lines
-	local dataGlobals, dos = nil, nil   -- x86_64 only: collected data objects (DOs)
+	local dataGlobals, dos = nil, nil   -- collected data objects (DOs): both arches
 	-- x86_64 only: validated `.section .init`/`.fini` annotated calls, in input
 	-- order (see the top-level scan below; emitted by the glue after the data
 	-- objects).
 	local initFrags = {}
 	do
-		-- Top-level (inter-function) content scan. On x86_64 the data-object
-		-- collector (collectX86Data, above) runs FIRST: contiguous data under
-		-- .rodata/.data/.bss and .comm/.lcomm becomes Fil-C data objects, so the
-		-- scan below never sees it. Everything else — and on arm64 ALL top-level
-		-- data, with identical historical semantics — follows the rule below.
+		-- Top-level (inter-function) content scan. On x86_64 AND arm64 the
+		-- data-object collector (collectData, above) runs FIRST: contiguous data
+		-- under .rodata/.data/.bss (arm64: .rodata*/.data.rel.ro* only) becomes
+		-- Fil-C data objects, so the scan below never sees it. Everything else —
+		-- and on arm64 all WRITABLE-section data, with identical historical
+		-- semantics — follows the rule below.
 		-- (Historical: on x86_64 the original behavior silently dropped top-level
 		-- content, so a user `.data`/`.quad`/`.globl myglob` block vanished while
 		-- the compile and — when nothing referenced the symbol — the link both
@@ -1357,10 +1422,24 @@ function sarcasm.compile(stmts, fileDirective, debug, target)
 		local referenced = {}
 		local function noteRef(op)
 			if not op then return end
-			if op.kind == "sym" then referenced[op.text] = true end
+			-- A symbolic reference may carry a "+expr" offset in its parsed text
+			-- (arm64 does no dispexpr splitting: `adrp x1, t+8` /
+			-- `add x2, x1, :lo12:t+8` parse to text "t+8"). Record BOTH the full
+			-- text and the base name, so a reference through `t+8` keeps the `t`
+			-- block live — otherwise a same-file table referenced only with an
+			-- offset would be treated as dead and dropped. (x86 dispSyms are
+			-- already bare; the base-name record is a harmless over-inclusion
+			-- there — extra liveness only ever keeps blocks.)
+			local function note(txt)
+				if not txt then return end
+				referenced[txt] = true
+				local base = string.match(txt, "^([^+]+)")
+				if base and base ~= "" then referenced[base] = true end
+			end
+			if op.kind == "sym" then note(op.text) end
 			if op.kind == "mem" then
 				noteRef(op.base); noteRef(op.index)
-				if op.dispSym then referenced[op.dispSym] = true end
+				note(op.dispSym)
 			end
 		end
 		for i, st in stmts do
@@ -1368,12 +1447,16 @@ function sarcasm.compile(stmts, fileDirective, debug, target)
 				for _, op in (st.operands or {}) do noteRef(op) end
 			end
 		end
-		-- x86_64 only: collect top-level data (and .comm/.lcomm) into Fil-C data
-		-- objects (DOs) BEFORE the rejection scan — collected statements are marked
-		-- consumed, so the scan skips them. arm64 keeps the scan's identical
-		-- dead-drop/live-reject behavior for all top-level data.
-		if target.arch == "x86_64" then
-			dataGlobals, dos = collectX86Data(stmts, consumed, globals, hidden, referenced)
+		-- x86_64 AND arm64: collect top-level data into Fil-C data objects (DOs)
+		-- BEFORE the rejection scan — collected statements are marked consumed, so
+		-- the scan skips them. x86_64 collects readonly AND writable sections plus
+		-- .comm/.lcomm (the full global-variable machinery). arm64's scope is
+		-- readonly LOCAL blocks only (exported labels in a live block reject
+		-- cleanly inside the collector; writable sections are not collected, so
+		-- their content reaches the scan with its identical dead-drop/live-reject
+		-- behavior — and .comm stays on the scan's always-reject arm).
+		if target.arch == "x86_64" or target.arch == "arm64" then
+			dataGlobals, dos = collectData(stmts, consumed, globals, hidden, referenced, target.arch)
 		end
 		local recentLabels = {}
 		-- `.section .init` / `.section .fini` content (x86_64): a straight-line
@@ -1683,8 +1766,10 @@ function sarcasm.compile(stmts, fileDirective, debug, target)
 		end
 	end
 
-	-- x86_64 data objects (DOs, GP cells, slow-init functions, getters, unsafe-export
-	-- aliases) for the file's collected globals. Emission order is input order
+	-- Data objects (DOs) for the file's collected globals. x86_64: DOs, GP cells,
+	-- slow-init functions, getters, unsafe-export aliases. arm64: readonly LOCAL
+	-- DOs only (exported data rejected at collection; writable sections never
+	-- collected — see collectData). Emission order is input order
 	-- (deterministic).
 	if dos and glue.dataGlobals then glue.dataGlobals(out, dos) end
 

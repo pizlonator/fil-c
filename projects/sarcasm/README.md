@@ -202,7 +202,44 @@ are one annotation away:
   pointer by calling the global's `pizlonated_<sym>` getter, then seeds
   (lea form) or checks-and-accesses (direct form). Extern globals without
   the annotation are compile-time rejections, as is any unresolvable
-  rip-relative reference. arm64 keeps the historical rejections.
+  rip-relative reference. arm64 gets the readonly LOCAL subset of the same
+  machinery (see the next section) and keeps the historical rejections
+  everywhere else.
+
+### Global variables on arm64 (readonly local data)
+
+The arm64 crypto-assembly shape — constant tables in `.rodata`, addressed with
+`adrp` + `add :lo12:` and only read — works the same way the x86_64
+rip-relative lea does:
+
+    .section .rodata
+    .type L_table, %object
+    .size L_table, 16
+    .align 3
+    L_table:
+    .quad 0x0123456789abcdef, 0xfedcba9876543210
+
+    adrp x1, L_table
+    add x1, x1, :lo12:L_table
+    ldr x0, [x1]                ; bounds-checked like any pointer access
+
+- The pair seeds a checked pointer: the `adrp`/`add` render verbatim and a
+  synthesized `adrp`/`add :lo12:.Lglobalbase_L_table` defines the capability
+  lower (the data object's payload base), so loads past the table's end trap
+  ("cannot read pointer with ptr >= upper") and stores through the table trap
+  ("cannot write to read-only object"). `adrp sym+K` / `:lo12:sym+K` offset
+  forms, `ldr xN, [xD, #imm]`, register-indexed loads, and plain address
+  arithmetic on the seed all work.
+- Scope: READONLY sections (`.rodata*`/`.data.rel.ro*`), LOCAL labels only,
+  scalar initializers, `.align` (exponent form on arm64)/`.p2align`,
+  `.ascii`/`.asciz`. One data object per maximal block, so a sub-label and
+  reads past it through the base label behave like on x86_64.
+- Still rejected on arm64: writable sections (`.data`/`.bss`) and
+  `.comm`/`.lcomm`, exported (`.globl`) data labels (the getter machinery is
+  x86_64 machine code and arm64 has no extern-global access),
+  `adr xN, sym` (even to a collected table), a lone `adrp` without the
+  matching `add :lo12:`, `ldr xN, sym` literal pools, `:got:` relocations,
+  `:lo12:` folded into a memory operand, and extern `#! global ptr`.
 
 ### Function references (x86_64)
 
