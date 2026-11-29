@@ -3,6 +3,16 @@
 # zegarmistrz test runner: builds the emulator, compiles guest programs,
 # runs them in parallel (xargs -P, JOBS= to tune), checks output/exit codes.
 #
+# ZEG_HOST_SLOWDOWN=N (positive number, default 1) scales EVERY timeout the
+# suite uses -- the per-case bounds (300s differential cases including
+# malloc-churn, 60s poison/history cases, 120s smoke guests) and the two
+# sub-suite aggregate bounds (x86sem 600, supercop 1800) -- for a slow or
+# heavily loaded host (djb Zen 2: emu legs died at those bounds with the
+# GNU timeout kill code 124). Values below 1 shrink the bounds (not
+# recommended: the bounds exist so a wedged run fails fast). A bad value
+# warns and uses 1. The x86sem/supercop sub-runners parse the same knob
+# for their own per-leg bounds.
+#
 # Suites: basic guests (filc hello, static, threads, args), AVX512/AES
 # differentials (native vs emulated output) plus the djb-opcode differential
 # (insn-djb: cvtdq2pd, the VEX variable shifts, pmulhrsw, movddup, pextrd to
@@ -77,6 +87,43 @@ cd "$(dirname "$0")"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 # Exported so sub-suites (x86sem-suite below) can parallelize the same way.
 export JOBS
+
+# Host-relative timeout knob (djb Zen 2 report: emu legs killed with GNU
+# timeout code 124 at the reference bounds): EVERY timeout below -- the
+# case-body bounds and the two sub-suite aggregate bounds -- is multiplied
+# by ZEG_HOST_SLOWDOWN (see the timeout wrapper at the top of the case
+# payload). Positive number, default 1; values below 1 shrink the bounds
+# (not recommended: the bounds exist so a wedged run fails fast). A bad
+# value warns and falls back to 1. The value is quantized to integer
+# milli-units, rounded half-up to 3 decimals, so the scaling math stays in
+# pure bash integer arithmetic: 1 -> 1000, 1.5 -> 1500, 0.5 -> 500.
+ZEG_HOST_SLOWDOWN="${ZEG_HOST_SLOWDOWN:-1}"
+if ! printf %s "$ZEG_HOST_SLOWDOWN" | grep -qE '^[0-9]+([.][0-9]+)?$' \
+   || [ "$(printf %s "$ZEG_HOST_SLOWDOWN" | awk '{print ($1 + 0 > 0)}')" != 1 ]; then
+    echo "run-tests: bad ZEG_HOST_SLOWDOWN '$ZEG_HOST_SLOWDOWN' (want a positive number); using 1" >&2
+    ZEG_HOST_SLOWDOWN=1
+fi
+zs_int=${ZEG_HOST_SLOWDOWN%%.*}
+zs_frac=
+case "$ZEG_HOST_SLOWDOWN" in *.*) zs_frac=${ZEG_HOST_SLOWDOWN#*.} ;; esac
+zs_r=0
+case "${#zs_frac}" in
+    0) zs_frac=000 ;;
+    1) zs_frac="${zs_frac}00" ;;
+    2) zs_frac="${zs_frac}0" ;;
+    3) ;;
+    *) zs_r=${zs_frac:3:1}; zs_frac=${zs_frac:0:3} ;;
+esac
+ZSD_MS=$((10#$zs_int * 1000 + 10#$zs_frac))
+if [ "$zs_r" -ge 5 ]; then ZSD_MS=$((ZSD_MS + 1)); fi
+if [ "$ZSD_MS" -le 0 ]; then
+    echo "run-tests: ZEG_HOST_SLOWDOWN '$ZEG_HOST_SLOWDOWN' rounds to zero; using 1" >&2
+    ZSD_MS=1000
+fi
+# ZEG_HOST_SLOWDOWN_MS is the exported normalized form the case payload
+# (and the sub-runners) read for the scaling math.
+export ZEG_HOST_SLOWDOWN ZEG_HOST_SLOWDOWN_MS="$ZSD_MS"
+
 OUTDIR="test-output"
 
 log() { echo "[run-tests] $*"; }
@@ -120,8 +167,8 @@ done
 gcc -O2 -mavx -mavx512f -mavx512vl -o "$OUTDIR/poison_index_addr" tests/poison_index_addr.c 2>/dev/null \
     || { log "guest compile failed: poison_index_addr"; exit 1; }
 # Var-time special-flag guests: the VPERMILPS (mode-3) guest needs AVX, the
-# exemption chain needs RDRAND/RDSEED, and the EVEX masked-load guest needs
-# AVX512F (KMOVW + {k}-masked load).
+# exemption chain needs RDRAND/RDSEED, and the EVEX masked-load and masked
+# scalar FP guests need AVX512F (KMOVW + {k}-masked load / vaddss m32{k1}).
 gcc -O2 -mavx -o "$OUTDIR/poison_vt_mode3" tests/poison_vt_mode3.c \
     || { log "guest compile failed: poison_vt_mode3"; exit 1; }
 gcc -O2 -mavx -mrdrnd -mrdseed -o "$OUTDIR/poison_vt_exempt" tests/poison_vt_exempt.c \
@@ -130,6 +177,8 @@ gcc -O2 -mavx2 -o "$OUTDIR/poison_vex_vec" tests/poison_vex_vec.c \
     || { log "guest compile failed: poison_vex_vec"; exit 1; }
 gcc -O2 -mavx512f -o "$OUTDIR/poison_vt_kmask" tests/poison_vt_kmask.c \
     || { log "guest compile failed: poison_vt_kmask"; exit 1; }
+gcc -O2 -mavx512f -o "$OUTDIR/poison_masked_scalar_fp" tests/poison_masked_scalar_fp.c \
+    || { log "guest compile failed: poison_masked_scalar_fp"; exit 1; }
 # CPUID presence + header-only client library tests.
 gcc -O2 -o "$OUTDIR/cpuid_vendor" tests/cpuid_vendor.c || { log "guest compile failed: cpuid_vendor"; exit 1; }
 gcc -O2 -Iinclude -o "$OUTDIR/zegarmistrz_lib" tests/zegarmistrz_lib.c || { log "guest compile failed: zegarmistrz_lib"; exit 1; }
@@ -404,6 +453,7 @@ echo "poison-vt-plausible"
 echo "poison-vt-mode3"
 echo "poison-vt-exempt"
 echo "poison-vt-kmask"
+echo "poison-masked-scalar-fp"
 echo "poison-vt-cmps"
 echo "poison-vt-cpuid"
 echo "poison-vt-rep"
@@ -458,6 +508,21 @@ echo "x86sem-suite"
 echo "supercop-suite"
 } | xargs -P "$JOBS" -I{} bash -c '
 set -u
+# Every timeout below is the BASE bound in seconds, scaled by the host-
+# relative knob ZEG_HOST_SLOWDOWN (exported by run-tests above; default 1,
+# milli-units in ZEG_HOST_SLOWDOWN_MS): this wrapper multiplies the bound,
+# rounds to whole seconds (minimum 1), and runs the real timeout, so a
+# slow or heavily loaded host (djb Zen 2: legs killed with exit 124 at the
+# reference bounds) does not fail on wall-clock alone. Values below 1
+# shrink the bounds (not recommended). The sub-suite bounds below (the
+# x86sem 600 and supercop 1800 aggregate cases) scale the same way, and
+# the sub-runners scale their own per-leg bounds from the same knob.
+timeout() {
+  local n="$1"; shift
+  local t=$(( (n * ${ZEG_HOST_SLOWDOWN_MS:-1000} + 500) / 1000 ))
+  if [ "$t" -lt 1 ]; then t=1; fi
+  command timeout "$t" "$@"
+}
 t="{}"
 case "$t" in
   filc-hello)
@@ -831,13 +896,15 @@ VEXPIN
     out=$(cd test-output && timeout 60 ../zegarmistrz ./poison_launder_clear 2>/dev/null); ec=$?
     [ "$ec" = 0 ] && [ "$out" = "launder-clear-ok" ] && echo "PASS poison-launder-clear" || echo "FAIL poison-launder-clear: exit=$ec out=[$out]"
     ;;
-  poison-vt-div|poison-vt-kmask|poison-vt-cpuid|poison-vt-rep)
+  poison-vt-div|poison-vt-kmask|poison-masked-scalar-fp|poison-vt-cpuid|poison-vt-rep)
     # KNOWN var-time faults: DIV with a tainted operand (doc 4.1), a
-    # {k}-masked EVEX load with a tainted mask (doc 4.7), CPUID with a
-    # tainted leaf (doc 4.9) and `rep movsb` with a tainted count (doc 4.4:
-    # RCX is a VAL operand for REP MOVS/STOS/LODS) trap in EVERY mode (test
-    # default) with the var-time reason + core dump. Laundering through the
-    # poisoned slot without the CLEAR bit must keep the taint.
+    # {k}-masked EVEX load with a tainted mask (doc 4.7), a masked EVEX
+    # scalar FP op with a tainted mask and a memory source (vaddss m32{k1},
+    # doc 4.7: the mask decides whether the operand is touched), CPUID with
+    # a tainted leaf (doc 4.9) and `rep movsb` with a tainted count (doc
+    # 4.4: RCX is a VAL operand for REP MOVS/STOS/LODS) trap in EVERY mode
+    # (test default) with the var-time reason + core dump. Laundering
+    # through the poisoned slot without the CLEAR bit must keep the taint.
     name="$t"
     bin=$(echo "$t" | tr "-" "_")
     rm -f "test-output/zegarmistrz.core.$bin."*
@@ -1630,17 +1697,23 @@ VEXPIN
     # --history=2 (DeepHistoryTaint): each history step records TWO stack
     # frames (the op PC plus its caller, unwound with DWARF CFI at
     # recording time via zeg_history_record_stack). This guest runs entirely
-    # in main called from __libc_start_call_main, so the second recorded
-    # frame of every step names libc_start -- proof that each step carries a
-    # caller frame, not just the op PC. Every recorded frame prints its own
+    # in main called from libc, so the second recorded frame of every step
+    # names a libc start/init symbol -- proof that each step carries a
+    # caller frame, not just the op PC. WHICH symbol that caller carries is
+    # host-glibc-relative: glibc through 2.34 symbolizes it as
+    # __libc_start_call_main, while glibc 2.35+ (2.39 measured) dynsym
+    # resolves that same caller address to __libc_init_first, so the libc
+    # grep accepts BOTH spellings (libc_start or libc_init -- either one
+    # proves the frame reached into libc beyond the guest). Every recorded
+    # frame prints its own
     # numbered frame line (carrying the PC) under the step N: header, and
     # the flines grep counts the numbered inline lines TOO -- every
     # displayed line carries the PC -- so the flines -ge 2 per step lower
     # bound is only partly a recorded-frame count: a deep inline chain on
     # the op frame alone could satisfy it. The caller-frame pin is the
     # libc grep instead: a step that lost its caller frame (a recorder
-    # that stopped at the op PC) prints no libc_start line and fails
-    # libc -ge 1.
+    # that stopped at the op PC) prints no libc_start/libc_init line and
+    # fails libc -ge 1.
     mkdir -p test-output/history-2
     rm -f test-output/history-2/zegarmistrz.core.history_math.*
     (cd test-output/history-2 && timeout 60 ../../zegarmistrz --history=2 ../history_math >/dev/null 2>trace.err); ec=$?
@@ -1649,7 +1722,7 @@ VEXPIN
     hist=$(sed -n "/poison history/,/zegarmistrz: \[core/p" "$err" 2>/dev/null)
     mains=$(echo "$hist" | grep -c "in main ()" || true)
     srcs=$(echo "$hist" | grep -c "history_math\.c" || true)
-    libc=$(echo "$hist" | grep -c "libc_start" || true)
+    libc=$(echo "$hist" | grep -cE "libc_start|libc_init" || true)
     steps=$(echo "$hist" | grep -cE "^step [0-9]+:" || true)
     flines=$(echo "$hist" | grep -cE "#[0-9]+ +0x[0-9a-f]{16}" || true)
     if [ "$ec" = 139 ] && [ -n "$core" ] && [ -f "$core" ] \
@@ -1670,13 +1743,16 @@ VEXPIN
     # WHOLE guest stack. Same checks as history-2, with every recorded frame
     # printed as a numbered frame line (carrying the PC) under the step N:
     # header. Full stacks always reach at least the op frame plus its three
-    # callers (main here), __libc_start_call_main,
-    # __libc_start_main_impl and _start, so the flines -ge 4 per step lower
-    # bound is only partly a recorded-frame count -- the flines grep
-    # counts the numbered inline lines too, so inline-chain length could
-    # satisfy part of it -- while the libc -ge 1 grep is what actually
-    # pins caller-frame presence (more libc_start-named lines than
-    # history-2: the whole __libc_start_main chain down to _start).
+    # callers (main here) and the libc start/init chain down to _start --
+    # WHICH libc names appear is host-glibc-relative (glibc through 2.34:
+    # __libc_start_call_main, __libc_start_main_impl; glibc 2.35+, 2.39
+    # measured: __libc_init_first, __libc_start_main), so the flines -ge 4
+    # per step lower bound is only partly a recorded-frame count -- the
+    # flines grep counts the numbered inline lines too, so inline-chain
+    # length could satisfy part of it -- while the libc -ge 1 grep
+    # (libc_start or libc_init) is what actually pins caller-frame
+    # presence (more libc-named lines than history-2: the whole libc
+    # start chain down to _start).
     mkdir -p test-output/history-full
     rm -f test-output/history-full/zegarmistrz.core.history_math.*
     (cd test-output/history-full && timeout 60 ../../zegarmistrz --history=full ../history_math >/dev/null 2>trace.err); ec=$?
@@ -1685,7 +1761,7 @@ VEXPIN
     hist=$(sed -n "/poison history/,/zegarmistrz: \[core/p" "$err" 2>/dev/null)
     mains=$(echo "$hist" | grep -c "in main ()" || true)
     srcs=$(echo "$hist" | grep -c "history_math\.c" || true)
-    libc=$(echo "$hist" | grep -c "libc_start" || true)
+    libc=$(echo "$hist" | grep -cE "libc_start|libc_init" || true)
     steps=$(echo "$hist" | grep -cE "^step [0-9]+:" || true)
     flines=$(echo "$hist" | grep -cE "#[0-9]+ +0x[0-9a-f]{16}" || true)
     if [ "$ec" = 139 ] && [ -n "$core" ] && [ -f "$core" ] \

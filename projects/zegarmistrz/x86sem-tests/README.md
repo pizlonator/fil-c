@@ -36,7 +36,7 @@ flag, expected (hardware) vs actual (emulator).
   ` .text`). They are the same instruction, same form, same values --
   zero extra coverage -- so this suite imports the 120 canonical dirs
   once each. Every instruction the kframework suite tests is tested
-  here. On top of the imported corpus there are TWO hand-written dirs,
+  here. On top of the imported corpus there are hand-written dirs,
   `sbb/` (plain-GAS register-form SBB sweep with explicit CF-setup
   variants -- stc/clc/cmc and arithmetic carries -- since SBB consumes
   the borrow): the ADC/SBB OF fix had corpus coverage only on the ADC
@@ -50,6 +50,70 @@ flag, expected (hardware) vs actual (emulator).
   gcc intrinsic probe can mask the bug). Stack adjustments in this dir
   use `leaq` (not `addq $N,%rsp`) because flag-bearing rsp arithmetic
   diverges legitimately between the two oracles' different stacks.
+  And the four pack dirs `vpackuswb/`, `vpacksswb/`, `vpackusdw/`,
+  `vpackssdw/` (VEX.256 reg-reg including the dst==src1 store-loop shape,
+  per-lane saturation edges, legacy 128-bit forms, memory sources): the
+  emulator used to pack whole registers instead of restarting the
+  concat(SRC1, SRC2)-then-pack at every 128-bit lane boundary -- found
+  via djb's supercop crypto_encode/653x3 (avx _mm256_packus_epi16 and
+  the ref builds auto-vectorized at -mavx2).
+  And `vpermt2w/` (VPERMT2W EVEX.128/256 -- the native oracle traces only
+  the low 256 bits, so no EVEX.512 -- with a table-2 index sweep,
+  high-garbage-bit index probes pinning the ignored-bits rule, {k} merge
+  and {k}{z}, and a memory source): the ternary permutes' operand roles
+  (which register supplies the indexes vs table 1) are otherwise pinned
+  only by /tmp differential guests.
+  And the six EVEX float-arithmetic dirs `vaddps/`, `vaddpd/`, `vsubps/`,
+  `vsubpd/`, `vmulps/`, `vmulpd/` (each: EVEX.128/256 reg-reg including a
+  dest==src1 aliasing probe, {k2} merge and {k2}{z} with masks in a
+  non-default k register, all-zero-mask merge-vs-{z} probes, memory
+  sources, {1toN} embedded broadcasts masked and unmasked, and the
+  VEX.256 3-operand counterparts so both encodings stay pinned; EVEX.512
+  is not exercised there because the native oracle traces only the low
+  256 bits of each ymm slot -- the {er} 512-bit rounding forms are pinned
+  by `vaddps-er/` below): the EVEX packed float add/sub/mul
+  family was previously unimplemented (every form exited 132), and these
+  dirs were the first hardware-validated corpus for it on the first
+  AVX-512 host.
+  And `vaddps-er/` (the EVEX {er} embedded-rounding forms of the float
+  add/sub/mul family: the packed EVEX.512 reg-reg encodings where the L'L
+  bits are the RC -- vaddps in all four modes plus vsubps/vmulps pairs, a
+  dest==src1 aliasing probe and a masked {k2}{z} ER form -- the scalar
+  B=1 forms {rn-sae}/{rd-sae}/{ru-sae}/{rz-sae} on vaddss (all four
+  modes), vsubss and vmulss, and the MXCSR.RC interaction: an
+  ldmxcsr'd non-default RC must round a plain B=0 vaddps while an ER
+  form overrides it; the rounding-sensitive tie/off-tie pairs sit in the
+  LOW lanes 0..7 because the oracle traces only the low 256 bits of each
+  ymm slot, and lanes 8..15 of both tables are zero so the untraceable
+  zmm uppers compute to exact +0 and match the oracle's pinned zeros):
+  the ER implementation (fesetround-bracketed host arithmetic, the
+  scalar L'L->RC decode, and the MXCSR.RC override) was previously
+  probed only by /tmp raw-byte stubs; this dir makes it a corpus pin.
+  And `vpmovdw/` (the EVEX down-convert family at 128/256 bits --
+  VPMOVDW/VPMOVDB/VPMOVWB/VPMOVQD truncating, VPMOVSQD signed-saturating,
+  VPMOVUSWB unsigned-saturating -- with memory stores of every source
+  size, {k2}-masked memory stores, register-dest forms including
+  {k2} merge and {k2}{z}, plus the vector->mask VPMOVB2M/W2M/D2M/Q2M and
+  the mask->vector directions; every memory store is followed by a
+  WIDER load-back so the untouched prefill bytes pin the store extent in
+  the register-only trace): the emulator used to store 2x the
+  architectural bytes for every memory-form down-convert (the register
+  image's zeros/garbage pasted past the correct bytes -- found by a gcc
+  -march=native sweep of the supercop encode_* cores), clamp every
+  VPMOVS* overflow toward +max (the int32 saturation low bound was the
+  positive constant 0x80000000LL, so lo > hi), zero the VPMOVUS* lanes
+  whose unsigned source has the sign bit set (hardware saturates them UP:
+  vpmovuswb 0x8000 -> 0xff), and set a b2m/w2m/d2m/q2m bit for any
+  nonzero element (hardware extracts each element's MSB: a sign test).
+  And `vmovsd-evex/` (every EVEX form of VMOVSD/VMOVSS -- mem loads and
+  2-op stores with low and high xmm16-31 registers, {k2} merge/{z}
+  masked loads and {k2} gated stores, and the 3-op reg forms whose
+  DEST[63:0] comes from SRC2 (the rm slot, i.e. the FIRST AT&T operand --
+  hardware-verified with distinct sources) while DEST[127:64] = SRC1's
+  upper half UNMASKED; the oracle only traces ymm0-15, so each high-
+  register operation is followed by a vmovdqu64 copy into a low register):
+  every EVEX form used to panic "unimplemented vmovsd" -- hit by a gcc
+  -march=native poly1305 guest with scalar doubles in high xmm16-31.
 
 ## The harness epilogue
 
@@ -73,29 +137,62 @@ record for record.
 
 ## Oracles
 
-- `native-trace.c` (default): a ptrace-free hardware oracle. It loads
-  the guest into its own address space, arms the x86 trap flag, and
-  jumps to the guest entry; every guest instruction then raises #DB
-  (SIGTRAP) and the handler dumps the state and re-arms TF. No ptrace
-  is needed (this container forbids ptrace; a gdb-based oracle cannot
-  run here at all). The state comes from the kernel's signal frame:
-  GPRs and EFLAGS from `uc_mcontext.gregs`, the vector state from the
-  frame's xsave image (`uc_mcontext.fpregs`): the low 128 bits of each
-  ymm from the FXSAVE legacy `xmm_space`, the upper 128 bits from the
-  AVX state component (present iff XSTATE_BV has the AVX bit). Live
-  register reads inside the handler are WRONG on this kernel (the FPU
-  is deactivated at delivery; the first FP instruction lazily restores
-  a stale image) and glibc helpers clobber ymm0-15 -- the signal frame
-  is the kernel's authoritative copy and is what a ptrace dumper would
-  see. Initial guest state matches execve: zeroed GPRs, zeroed and
-  init-configured FP state (the entry-trap handler force-fixes the
-  signal frame to that state and hard-fails if the dumper itself
-  misbehaves), a fresh deterministic stack (fixed address,
-  ADDR_NO_RANDOMIZE) with a minimal argc/argv/envp/auxv image, EFLAGS
-  IF|TF|1. Guest faults flush the trace and exit 3 (a truncated oracle
-  trace: the test then fails with a record-count mismatch, which is
-  meaningful triage data -- e.g. `div` hits a real #DE on hardware
-  earlier than the emulator does).
+- `native-trace.c` (default): a hardware oracle with two stepping modes,
+  selected with `ZEG_X86SEM_NATIVE` (`self`, the default, or `ptrace`).
+  Both load the guest at its fixed vaddrs and build the same
+  deterministic stack, and both write byte-identical traces (verified
+  record-for-record across the whole corpus).
+  - `self` (default): ptrace-free. The dumper loads the guest into its
+    own address space, arms the x86 trap flag, and jumps to the guest
+    entry; every guest instruction then raises #DB (SIGTRAP) and the
+    handler dumps the state and re-arms TF. No ptrace is needed (this
+    container forbids ptrace; a gdb-based oracle cannot run here at
+    all). The state comes from the kernel's signal frame: GPRs and
+    EFLAGS from `uc_mcontext.gregs`, the vector state from the frame's
+    xsave image (`uc_mcontext.fpregs`): the low 128 bits of each ymm
+    from the FXSAVE legacy `xmm_space`, the upper 128 bits from the AVX
+    state component (present iff XSTATE_BV has the AVX bit). Live
+    register reads inside the handler are WRONG on this kernel (the FPU
+    is deactivated at delivery; the first FP instruction lazily restores
+    a stale image) and glibc helpers clobber ymm0-15 -- the signal frame
+    is the kernel's authoritative copy and is what a ptrace dumper would
+    see. Initial guest state matches execve: zeroed GPRs, zeroed and
+    init-configured FP state (the entry-trap handler force-fixes the
+    signal frame to that state and hard-fails if the dumper itself
+    misbehaves), a fresh deterministic stack (fixed address,
+    ADDR_NO_RANDOMIZE) with a minimal argc/argv/envp/auxv image, EFLAGS
+    IF|TF|1. Guest faults flush the trace and exit 3 (a truncated oracle
+    trace: the test then fails with a record-count mismatch, which is
+    meaningful triage data -- e.g. `div` hits a real #DE on hardware
+    earlier than the emulator does).
+    PKU-LESS-HOST NOTE: the entry-frame fixup rewrites the frame's xsave
+    header XSTATE_BV. The rewritten value is masked to the features the
+    host kernel actually supports (the frame's delivered
+    `fpx_sw_bytes.xfeatures`, i.e. the kernel's sw_reserved mask;
+    fallback XCR0 & the delivered XSTATE_BV) with the AVX bit cleared.
+    An XSTATE_BV bit outside that mask makes sigreturn's XRSTOR fault
+    and the kernel then force_sigsegv()s the process -- reported as
+    `guest fault sig=11 rip=<entry> addr=0 after 0 steps` before any
+    guest instruction runs. (The old hard-coded XSTATE_BV =
+    x87|SSE|PKRU did exactly that on PKU-less hosts like djb's Zen 2
+    box, since bit 9 is not in those CPUs' XCR0.) `NT_DEBUG_BV=1`
+    prints the delivered/new XSTATE_BV at fixup time; the oracle prints
+    a hint line when it sees that failure signature.
+  - `ptrace`: the portable fallback for hosts where ptrace IS allowed
+    (ordinary hosts like djb's box; blocked in hardened containers).
+    fork + PTRACE_TRACEME; the child builds the same guest image,
+    raises SIGSTOP to sync, and jumps to the guest entry WITHOUT the TF
+    arming; the parent drives the guest with PTRACE_SINGLESTEP and
+    dumps the state at every stop via PTRACE_GETREGSET (NT_PRSTATUS
+    for the GPRs, NT_X86_XSTATE for the xsave image -- same layout as
+    the signal frame: FXSAVE legacy area at 0, xsave header at 512, AVX
+    component at the CPUID(0xD,2).EBX offset). No signal frame is ever
+    rewritten, so this mode is immune to the sigreturn
+    frame-rejection problem above. REP coalescing, the 10000-step cap,
+    syscall-before-exit termination, and the fault/cap exit codes are
+    identical to the self mode, and the traces are byte-identical (the
+    only emitted difference, the TF bit in fl, is re-set in the ptrace
+    records so even the bytes match).
 - `gdb-state-trace.gdb`: the same line format produced by gdb
   single-stepping (adapted from upstream scripts/script_3.gdb, `si`
   first then dump). Requires ptrace, so it cannot run in this
@@ -184,7 +281,26 @@ both sides). Compared and skipped slots:
   count is masked by the operand size (5
   bits, or 6 for REX.W). count == 0 writes NO flag bits (all
   preserved); count == 1 defines OF for shifts and rotates; count > 1
-  leaves OF undefined. Mnemonics the table does not know default to
+  leaves OF undefined. A count GREATER than the operand size -- only
+  the 16-bit SHLD/SHRD forms can encode it (masked count 17..31) --
+  is SDM-undefined end to end (SHLD/SHRD Operation "(* Bad
+  parameters *)": "DEST is undefined; CF, OF, SF, ZF, AF, PF are
+  undefined"; Flags Affected: "If the count is greater than the
+  operand size, the flags are undefined"), and the vendors really do
+  diverge there: Intel computes the swapped-pair result with CF from
+  the swapped source (what the emulator implements, calibrated on an
+  i9-14900HX, and the same model QEMU's translate.c documents as the
+  "A:B:A" behaviour), while AMD Zen 5 -- this host -- computes
+  ROL16/ROR16(src, count-16) with CF=0 and ZF/SF/PF from that result
+  (probed deterministically over counts 0..64 x nine (dst,src) shapes
+  including operands with bits >= 16 set; 558/558 regime rows). The
+  comparator therefore marks ALL SIX flag bits undefined in that
+  regime, and tolerates the dest GPR slot persistently until an
+  instruction redefines it (undef_dest_slot/clears_gpr in
+  compare-traces.py); the tolerated ZF/SF/PF mismatches are derived
+  from the same divergent dest, so nothing else is hidden. Do NOT fix
+  the emulator to either vendor's rule -- the corpus runs on whichever
+  host is available and would fail on the other one. Mnemonics the table does not know default to
   PRESERVED -- preserved bits still compare whenever they are defined,
   so a misclassification cannot hide a defined-flag bug -- and are
   listed once on stderr (in <dir>/cmp.err) so the table grows
@@ -205,8 +321,23 @@ both sides). Compared and skipped slots:
 
 ```
 cd x86sem-tests && ./run-x86sem-tests          # JOBS=<n> to tune
+ZEG_X86SEM_NATIVE=ptrace ./run-x86sem-tests    # ptrace single-step oracle
 ZEG_X86SEM_NATIVE=gdb ./run-x86sem-tests       # gdb oracle instead
+ZEG_HOST_SLOWDOWN=2 ./run-x86sem-tests         # scale every timeout for a slow host
 ```
+
+Oracle choice: `self` (default) everywhere it works, which is every
+host/kernel seen so far once the XSTATE_BV fix above landed; `ptrace`
+when a host rejects the rewritten entry signal frame (the 0-step
+`sig=11 ... addr=0` signature) and ptrace is permitted; `gdb` as the
+slowest portable fallback when even ptrace is unavailable (or for
+cross-checking).
+
+Timeouts: the oracle legs are bounded (native self/ptrace 120s, gdb
+300s, emu 120s) so a wedged leg fails fast; `ZEG_HOST_SLOWDOWN` (the
+same knob `../run-tests` uses) scales all of them (positive number,
+default 1; below 1 shrinks -- not recommended; a bad value warns and
+uses 1), and the generated `testmakefile` records the scaled numbers.
 
 One line per test: `PASS x86/<dir>` / `FAIL x86/<dir>: <first
 divergence>` / `SKIP x86/<dir>: <assembler error>`, then
@@ -219,8 +350,11 @@ HOST-RELATIVE: the suite is calibrated to the LOCAL host, not bit-
 portable across CPUs for the approximation instructions: the emulator's
 RCPSS/RSQRTSS-style polynomial tables (and any other op whose hardware
 behavior is implementation-defined, e.g. the undefined-bit garbage the
-model above tolerates) match THIS machine's silicon. A different CPU
-may legitimately diverge in those slots.
+model above tolerates) match THIS machine's silicon (currently AMD Zen 5,
+Ryzen AI MAX+ 395 -- the rcp/rsqrt tables were re-calibrated on it by
+exhaustive hardware probing; a previous calibration was done on an Intel
+i9-14900HX, whose approximation hardware ignores one more mantissa bit).
+A different CPU may legitimately diverge in those slots.
 
 The suite is wired into `../run-tests` as the `x86sem-suite` case.
 Everything lives under `test-output/x86sem/<dir>/`: `test` (the linked

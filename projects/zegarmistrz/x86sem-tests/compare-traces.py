@@ -65,6 +65,16 @@
 #   FLAG_PROFILES below; everything else (DF, IF, TF, AC, and the fixed
 #   bit 1) is skipped, matching kutils which parses only the six from
 #   gdb's symbolic eflags output and drops DF.
+# - SDM-undefined SHLD/SHRD dests: a SHLD/SHRD whose (masked) count is
+#   GREATER than the operand size -- only the 16-bit forms -- takes the
+#   SDM Operation pseudocode's "(* Bad parameters *)" branch ("DEST is
+#   undefined; CF, OF, SF, ZF, AF, PF are undefined"), and the two
+#   hardware vendors compute DIFFERENT dest values there (Intel:
+#   swapped-pair; AMD Zen 5: ROL16/ROR16(src, count-16); see
+#   shift_profile). The flags are tolerated by the count>bits profile
+#   (ALLUNDEF); the dest GPR slot is tolerated persistently by the
+#   undef_gprs set in compare() -- marked by the poisoner, released
+#   when a later instruction redefines the register (see clears_gpr).
 # - ymm0..15: the full 512-bit slot is compared, except that a slot
 #   whose hex contains a NaN pattern on BOTH sides counts as equal
 #   (ported from kutils compareInts/containsNaN: substring match on the
@@ -346,11 +356,15 @@ def base_mnemonic(m):
     return m
 
 
-def shift_profile(base, count):
+def shift_profile(base, count, bits):
     # Per-SDM profiles for the shift/rotate families at a RESOLVED
-    # (masked) count. count == 0 means hardware modifies nothing: every
+    # (masked) count. bits is the operand size in bits (8/16/32/64),
+    # needed for the count-vs-operand-size regimes below. count == 0
+    # means hardware modifies nothing: every
     # bit preserved (verified: SHLD $0x40 on 64-bit = masked count 0
-    # leaves all six bits untouched in the native trace). count is None
+    # leaves all six bits untouched in the native trace, and on the
+    # current Zen 5 host also leaves the dest register holding its
+    # unshifted value -- probed directly with CL=0/32/64). count is None
     # when the count could NOT be resolved -- the CL form at record 0,
     # where no previous record holds the pre-instruction CL. An unknown
     # count falls back to the count>1 profile: OF undefined (the safe
@@ -360,6 +374,38 @@ def shift_profile(base, count):
     if base in ("shl", "sal", "shr", "sar", "shld", "shrd"):
         if count == 0:
             return ALLPRES
+        if count is not None and count > bits and base in ("shld", "shrd"):
+            # COUNT > operand size -- the SDM SHLD/SHRD Operation
+            # pseudocode's "(* Bad parameters *)" branch: "DEST is
+            # undefined; CF, OF, SF, ZF, AF, PF are undefined", echoed
+            # by Flags Affected: "If the count is greater than the
+            # operand size, the flags are undefined." Only the 16-bit
+            # forms can get here (the count mask -- 5 bits, or 6 with
+            # REX.W -- can never exceed 32/64-bit operands). The
+            # silicon genuinely diverges between vendors in this
+            # regime, so tolerating every flag is the ONLY host-stable
+            # classification: Intel (i9-14900HX, where the emulator's
+            # model was calibrated; the same model QEMU's translate.c
+            # implements with its "A:B:A" comment) computes the
+            # swapped-pair result with CF taken from the swapped
+            # source, while AMD Zen 5 (Ryzen AI MAX+ 395; probed
+            # exhaustively over (dst,src) x counts 0..64 with two
+            # pre-EFLAGS bases, deterministic across processes:
+            # 558/558 regime rows) computes result =
+            # ROL16/ROR16(src, count-16) with CF=0 and ZF/SF/PF from
+            # that result. The DEST GPR is likewise undefined and is
+            # tolerated separately (see undef_dest_slot).
+            return ALLUNDEF
+        if base in ("shl", "sal", "shr") and count is not None \
+                and count >= bits:
+            # SDM SAL/SAR/SHL/SHR Flags Affected: CF "is undefined for
+            # SHL and SHR instructions where the count is greater than
+            # or equal to the size (in bits) of the destination
+            # operand" (the result itself stays defined: zero fill for
+            # SHL/SHR). SAR keeps CF defined (it is always the sign
+            # bit). Not reachable in this corpus (every single shift is
+            # 64-bit with counts <= 63), kept SDM-faithful.
+            return (U, D, U, D, D, U)
         if count == 1:
             return (D, D, U, D, D, D)  # CF/ZF/SF/PF/OF defined, AF undef
         # count > 1 (or unresolvable): OF undefined (hardware writes
@@ -461,7 +507,8 @@ def profile_for(text, bts, rcx, unknown):
     mn = toks[i].rstrip(",;:").lower()
     base = base_mnemonic(mn)
     if base in SHIFT_FAMILY:
-        return shift_profile(base, resolve_count(bts, text, rcx))
+        return shift_profile(base, resolve_count(bts, text, rcx),
+                             decode_operand_size(bts) * 8)
     prof = FLAG_PROFILES.get(base)
     if prof is None:
         for pref in NOFLAG_PREFIXES:
@@ -479,6 +526,121 @@ def profile_for(text, bts, rcx, unknown):
         unknown.add(mn)
         return ALLPRES
     return prof
+
+
+def gpr_slot(operand):
+    # AT&T register operand (any width spelling) -> the 64-bit trace
+    # slot name it aliases, or None if the operand is not a GPR.
+    op = operand.strip().lower()
+    m = re.fullmatch(r"%r([0-9]|1[0-5])[dwb]?", op)
+    if m:
+        return "r" + m.group(1)
+    m = re.fullmatch(r"%([a-d]x|e[a-d]x|r[a-d]x|rdi|rsi|rbp|rsp|"
+                     r"[a-d]l|[a-d]h|si|di|bp|sp|sil|dil|bpl|spl)", op)
+    if not m:
+        return None
+    base = m.group(1)
+    if base in ("si", "sil"):
+        return "rsi"
+    if base in ("di", "dil"):
+        return "rdi"
+    if base in ("bp", "bpl"):
+        return "rbp"
+    if base in ("sp", "spl"):
+        return "rsp"
+    if base in ("al", "ah"):
+        return "rax"
+    if base in ("bl", "bh"):
+        return "rbx"
+    if base in ("cl", "ch"):
+        return "rcx"
+    if base in ("dl", "dh"):
+        return "rdx"
+    if base[0] == "e":
+        return "r" + base[1:]      # eax -> rax
+    if base[0] == "r":
+        return base                # rax
+    return "r" + base[0] + "x"     # ax -> rax, bx -> rbx
+
+
+def _mnemonic_and_operands(text):
+    # (mnemonic, [operand strings]) of an objdump AT&T instruction text,
+    # skipping prefix tokens; (None, []) when unresolvable.
+    if not text:
+        return None, []
+    toks = text.split()
+    i = 0
+    while i < len(toks) and (toks[i].lower() in PREFIX_TOKENS or
+                             toks[i].lower().startswith("rex")):
+        i += 1
+    if i >= len(toks):
+        return None, []
+    mn = toks[i].rstrip(",;:").lower()
+    operands = text[text.index(toks[i]) + len(toks[i]):].split(",")
+    return mn, operands
+
+
+def undef_dest_slot(text, bts, rcx):
+    # The trace GPR slot whose VALUE the SDM marks UNDEFINED at this
+    # record, or None. Only SHLD/SHRD with a RESOLVED count greater
+    # than the operand size reaches the SDM Operation pseudocode's
+    # "(* Bad parameters *)" branch ("DEST is undefined"; the Flags
+    # Affected text adds "If the count is greater than the operand
+    # size, the flags are undefined"), and that is only encodable for
+    # the 16-bit forms (the count is masked to 31/63, so it can never
+    # exceed 32/64-bit operands). Real silicon diverges between vendors
+    # in this regime -- Intel computes the swapped-pair result
+    # (calibrated on an i9-14900HX; the same model QEMU's translate.c
+    # implements with its "A:B:A" comment), AMD Zen 5 computes
+    # ROL16/ROR16(src, count-16) (probed deterministically over the
+    # full count range and multiple (dst,src) shapes including
+    # operands with bits >= 16 set) -- so the dest register's slot must
+    # be tolerated the same way an undefined flag bit is: persistently,
+    # until the slot is redefined (see the undef_gprs handling in
+    # compare()). A memory dest has no trace slot and needs nothing.
+    mn, operands = _mnemonic_and_operands(text)
+    if mn is None or base_mnemonic(mn) not in ("shld", "shrd"):
+        return None
+    size = decode_operand_size(bts)
+    count = resolve_count(bts, text, rcx)
+    if count is None or count <= size * 8:
+        return None
+    # AT&T: the destination is the LAST operand; only a register dest
+    # aliases a trace slot.
+    return gpr_slot(operands[-1])
+
+
+def clears_gpr(text, slot):
+    # True when the instruction at this record plausibly REDEFINES
+    # `slot` (the trace slot name) with a defined value -- so a slot
+    # poisoned by an SDM-undefined SHLD/SHRD dest stops being
+    # tolerated from this record on. Approximated by "the AT&T
+    # destination operand (the LAST operand) is that register",
+    # excluding the mnemonics that never write their register operands
+    # (cmp/test compare; bsf/bsr write their dest only when src != 0
+    # and the SDM marks it undefined when src == 0, so keeping the slot
+    # tolerated there is the safe direction). One-operand register
+    # forms are the mul/div/idiv/imul r/m SOURCE, not a write. The
+    # approximation errs toward NOT clearing (the slot stays
+    # tolerated), which can only suppress a comparison hardware would
+    # have tolerated anyway -- it can never compare a slot an
+    # undefined write has poisoned. The corpus re-initializes shift
+    # destinations with an immediate mov right after each SHLD/SHRD,
+    # so the tolerated window is exactly the one the divergent value
+    # lives in.
+    mn, operands = _mnemonic_and_operands(text)
+    if mn is None or base_mnemonic(mn) in ("cmp", "test", "bsf", "bsr"):
+        return False
+    dest = gpr_slot(operands[-1])
+    if dest != slot:
+        return False
+    if len(operands) < 2:
+        # One-operand register forms: pop/inc/dec/neg/not and the
+        # single-operand shifts WRITE the register; the mul/div/idiv/
+        # imul r/m forms and push READ it.
+        return base_mnemonic(mn) not in ("mul", "div", "idiv", "imul",
+                                         "push")
+    return True
 
 
 def parse_trace(path):
@@ -616,6 +778,16 @@ def compare(native_path, emu_path, binary, quiet):
     # compared (see the popcnt dir's cmp.err).
     bit_cmp = [0] * 6
     bit_und = [0] * 6
+    # Persistent SDM-undefined DEST slots (see undef_dest_slot): SHLD/
+    # SHRD with count > operand size -- only the 16-bit forms -- poison
+    # the dest GPR with a value the SDM marks undefined and the two
+    # available vendors compute DIFFERENTLY. Such a slot is tolerated
+    # (not compared) until an instruction redefines it, exactly like
+    # the persistent per-bit flag state: the poisoner marks the slot,
+    # later writes clear it, and mismatches inside the window are
+    # counted like undefined-flag skips.
+    undef_gprs = set()
+    undef_gpr_skips = 0
     for i in range(n_recs):
         n_rec, e_rec = native[i], emu[i]
 
@@ -629,10 +801,37 @@ def compare(native_path, emu_path, binary, quiet):
                                                           "rdi"):
             skip.add("rdi")
 
+        # Resolve the executed instruction BEFORE comparing this
+        # record's registers and flags (its profile both updates the
+        # per-bit flag state and, for a count>operand-size SHLD/SHRD,
+        # poisons the dest GPR slot). The CL-form shift/rotate/SHLD/
+        # SHRD count comes from the PREVIOUS record's RCX: record i-1
+        # is the state BEFORE instruction i, while this record's own
+        # RCX is POST-instruction (for a CL-form shift whose
+        # destination is RCX that is the shifted result, not the
+        # count). Record 0 has no previous record, so prev_rcx is None
+        # and the CL-form count is treated as unknown (the
+        # undefined-OF profile; no dest poisoning either).
+        prev_rcx = int(native[i - 1]["rcx"], 16) if i else None
+        text, bts = insns.insn_at(int(n_rec["rip"], 16))
+
+        # Update the persistent undefined-dest set: slots this record's
+        # instruction redefines are released first, then the poisoner
+        # marks its dest (so a count>size SHLD/SHRD re-poisons its own
+        # dest instead of being cleared by its own write).
+        if undef_gprs:
+            undef_gprs = {s for s in undef_gprs if not clears_gpr(text, s)}
+        udest = undef_dest_slot(text, bts, prev_rcx)
+        if udest:
+            undef_gprs.add(udest)
+        skip |= undef_gprs
+
         first_diff = None
         value_diffs = []
         for slot in GPR_SLOTS:
             if slot in skip:
+                if slot in undef_gprs and n_rec[slot] != e_rec[slot]:
+                    undef_gpr_skips += 1
                 continue
             if n_rec[slot] != e_rec[slot]:
                 value_diffs.append(slot)
@@ -649,19 +848,10 @@ def compare(native_path, emu_path, binary, quiet):
             if first_diff is None:
                 first_diff = slot
 
-        # Resolve the executed instruction and update the per-bit state
-        # with its flag-definition profile BEFORE comparing this
-        # record's flags (the record's own instruction defines or
-        # undefines bits, then they are compared per the updated
-        # state). The CL-form shift/rotate/SHLD/SHRD count comes from
-        # the PREVIOUS record's RCX: record i-1 is the state BEFORE
-        # instruction i, while this record's own RCX is
-        # POST-instruction (for a CL-form shift whose destination is
-        # RCX that is the shifted result, not the count). Record 0 has
-        # no previous record, so prev_rcx is None and the CL-form count
-        # is treated as unknown (the undefined-OF profile).
-        prev_rcx = int(native[i - 1]["rcx"], 16) if i else None
-        text, bts = insns.insn_at(int(n_rec["rip"], 16))
+        # Update the per-bit state with the record's flag-definition
+        # profile BEFORE comparing this record's flags (the record's
+        # own instruction defines or undefines bits, then they are
+        # compared per the updated state).
         prof = profile_for(text, bts, prev_rcx, unknown)
         for j, st in enumerate(prof):
             if st == D:
@@ -745,6 +935,9 @@ def compare(native_path, emu_path, binary, quiet):
         if undefined_skips:
             skip_note = (", %d flag-bit mismatch(es) skipped on "
                          "architecturally-undefined bits" % undefined_skips)
+        if undef_gpr_skips:
+            skip_note += (", %d gpr mismatch(es) skipped on SDM-undefined "
+                          "SHLD/SHRD dests" % undef_gpr_skips)
         print("COMPARE OK %d records, %d compared%s"
               % (n_recs, compared, skip_note))
         # One-line stderr summary of the per-bit model over the whole
@@ -754,6 +947,11 @@ def compare(native_path, emu_path, binary, quiet):
             "compare-traces: flag-bit entries compared/undefined: %s\n"
             % " ".join("%s %d/%d" % (name, bit_cmp[j], bit_und[j])
                        for j, (bit, name) in enumerate(FLAG_BITS)))
+        if undef_gpr_skips:
+            sys.stderr.write(
+                "compare-traces: %d gpr mismatch(es) tolerated on "
+                "SDM-undefined SHLD/SHRD dests (count > operand size)\n"
+                % undef_gpr_skips)
     if unknown:
         sys.stderr.write("compare-traces: unclassified mnemonic(s) "
                          "treated as flag-preserving: %s\n"

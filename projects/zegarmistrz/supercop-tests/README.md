@@ -43,7 +43,7 @@ Each directory contains the vendored supercop sources and headers plus:
 - `build.flags`: per-dir build directives read by the sub-runner
   (`src <file>: <flags>` renames a vendored source via -D, `link: <flags>`
   adds link flags, `emu-timeout: <seconds>` raises the emulated-leg
-  bound). Dirs with no directives still carry the file, documenting that
+  base bound). Dirs with no directives still carry the file, documenting that
   nothing extra is applied.
 
 `include/` holds the shared headers: the cryptoint headers
@@ -100,9 +100,15 @@ and runs `make -k -j $JOBS`. Per test, all under `test-output/<dir>/`:
 3. Emulated leg: run `../../../zegarmistrz ./<dir>` from the output dir
    (so any core dumps land there), capture stdout to `<dir>.emu`, stderr
    to `<dir>.emu.err`, bound 600s by default (`emu-timeout:` in
-   `build.flags` raises it; only `core_invhrss701` needs that), require
-   exit 0. The target depends on `../zegarmistrz`, so the emulated leg
-   re-runs whenever the emulator changes.
+   `build.flags` raises the base; only `core_invhrss701` needs that),
+   require exit 0. The target depends on `../zegarmistrz`, so the
+   emulated leg re-runs whenever the emulator changes. Both leg bounds
+   (120s native, 600s emu base) scale by `ZEG_HOST_SLOWDOWN` (positive
+   number, default 1) -- see the runner's header comment; set it above 1
+   on a slow or heavily loaded host (a default-1 Zen 2 lost the
+   `core_mult3sntrup653` emulated leg to the 600s bound with the GNU
+   timeout kill code 124), below 1 shrinks (not recommended), a bad
+   value warns and uses 1.
 4. Verdict (`<dir>.cmp` stamp): `cmp` the two stdout captures, require
    exactly the expected number of `FNVCHECK` lines (3 for core and
    poly1305 dirs, 1 for encode dirs), require the verbatim `<dir>-ok`
@@ -149,6 +155,11 @@ same constants, same order, merely in `.text` instead of `.rodata`. The
 emulator maps segments executable regardless, so the fix only restores a
 meaningful native leg. (The campaign used the same patched copy.)
 
+Rechecked this campaign against pristine supercop-20261018: upstream
+`auth.S` still ships an empty `.text` (size 0; all code stays in
+`.rodata`), so the claimed upstream fix is not in that release and the
+vendored deviation remains required.
+
 Two build-level deviations, both no-ops on the vendored bytes:
 
 - The per-source renames in `build.flags` (`-Dcrypto_decode=...` and
@@ -173,11 +184,16 @@ cd supercop-tests
 ./run-supercop-tests             # full suite; ~10-12 min cold
 JOBS=16 ./run-supercop-tests     # tune parallelism
 SUPERCOP_QUIET=1 ./run-supercop-tests   # verdict lines + tally only
+ZEG_HOST_SLOWDOWN=2 ./run-supercop-tests   # scale every timeout for a slow host
 ```
 
 It also runs as the `supercop-suite` case inside `../run-tests`, which
 passes `SUPERCOP_QUIET=1` and a generous timeout because
 `core_invhrss701`'s emulated leg alone takes on the order of ten minutes.
+All leg timeouts (native 120s, emu 600s base plus per-dir
+`emu-timeout:` bases) scale by `ZEG_HOST_SLOWDOWN` (default 1) -- the
+same knob `../run-tests` applies to its own case bounds and to this
+sub-suite's aggregate outer bound.
 
 Runtime profile (cold, 32 jobs, reference machine): the whole suite runs
 about 11 minutes wall, dominated by `core_invhrss701` (~10 min emulated)

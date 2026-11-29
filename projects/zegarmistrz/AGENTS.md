@@ -133,6 +133,18 @@ make -j$(nproc)
 Output lines `PASS/FAIL/SKIP <case>` are tee'd to
 `test-output/results.txt`; the runner exits nonzero on any FAIL.
 
+Timeouts are host-relative: every `timeout N` the suite uses (the
+per-case bounds -- 300s differential cases including malloc-churn, 60s
+poison/history cases, 120s smoke guests -- and the two sub-suite
+aggregate bounds, x86sem 600 and supercop 1800) is multiplied by
+`ZEG_HOST_SLOWDOWN` (positive number, default 1; the sub-runners scale
+their own per-leg bounds from the same knob). Set it on a slow or
+heavily loaded host -- e.g. `ZEG_HOST_SLOWDOWN=2 ./run-tests` doubles
+every bound for a loaded Zen 2 where emu legs were dying with the GNU
+timeout kill code 124. Values below 1 shrink the bounds (not
+recommended: the bounds exist so a wedged run fails fast); a bad value
+warns and uses 1.
+
 How cases work:
 
 - **Case name = guest file stem with `-` for `_`**: `poison-vt-div` runs
@@ -326,9 +338,16 @@ How cases work:
   imported `test.s` programs, verbatim plus an appended exit-syscall
   epilogue). Every corpus program is traced instruction-by-instruction
   on the hardware (`x86sem-tests/native-trace.c`: TF-flag self
-  single-stepping, no ptrace; this container cannot ptrace so the
-  gdb-script oracle cannot run here -- `ZEG_X86SEM_NATIVE=gdb` selects
-  it where ptrace exists) and under the emulator
+  single-stepping, no ptrace; `ZEG_X86SEM_NATIVE=ptrace` selects a
+  fork+PTRACE_SINGLESTEP mode of the same oracle for hosts where ptrace
+  exists -- the two modes write byte-identical traces; this container
+  runs the full ptrace-mode suite fine (verified this campaign, 135/0/0),
+  so the TF oracle stays the default and the ptrace and gdb-script
+  oracles (`ZEG_X86SEM_NATIVE=gdb` selects the gdb script where ptrace
+  exists) are the fallbacks for hosts where the TF/signal-frame
+  machinery misbehaves -- e.g. the PKU-less Zen 2 whose kernel rejected
+  the oracle's rewritten sigreturn frame, fixed this campaign)
+  and under the emulator
   (`--state-trace=FILE`), and `compare-traces.py` checks the whole
   architectural state (16 GPRs, the six defined flag bits, ymm0..15 as
   512-bit slots) after EVERY executed instruction. The sub-runner prints
@@ -346,7 +365,22 @@ How cases work:
   semantics the comparator ports (never-compared rip/rsp/rbp,
   stack-like rsi/rdi, the six flag bits, the NaN escape, the SDM
   undefined-flag table with a suppression window) are documented in
-  the comparator header.  Two diagnostics to know about: (1) the native
+  the comparator header.  One deliberately tolerated hardware
+  divergence to know about: SHLD/SHRD with a (masked) count GREATER
+  than the operand size -- only the 16-bit forms, counts 17..31 -- is
+  SDM-undefined end to end (the SHLD/SHRD Operation pseudocode's
+  "(* Bad parameters *)" branch: "DEST is undefined; CF, OF, SF, ZF,
+  AF, PF are undefined"), and the vendors genuinely disagree there:
+  Intel computes the swapped-pair result (dst:src pair shifted by the
+  count, CF from the swapped source -- the model the emulator
+  implements, calibrated on an i9-14900HX), while AMD Zen 5 computes
+  ROL16/ROR16(src, count-16) with CF=0 (probed deterministically,
+  558/558 (dst,src,count) shapes). The comparator therefore marks all
+  six flag bits UNDEFINED in the count>size regime and tolerates the
+  dest GPR slot persistently until it is redefined; ZF/SF/PF derived
+  from the divergent results are covered by the same tolerance. Do NOT
+  "fix" the emulator to either vendor's rule -- the corpus would then
+  fail on the other vendor's hardware.  Two diagnostics to know about: (1) the native
   oracle SELF-TESTS its signal-frame vector-state extraction before every
   guest run -- all 16 ymm registers are planted with distinct known
   256-bit probe patterns and the pre-entry trap verifies the frame
@@ -388,8 +422,9 @@ How cases work:
   sources change, cmp stamps when an output changes -- a no-change
   invocation costs ~0.1s. The cold suite is ~10-12 minutes because one
   emulated leg (`core_invhrss701`, ~10 min) dominates; its per-dir
-  `build.flags` raises that leg's emu bound via `emu-timeout:`. Per-test
-  artifacts (checksum outputs, stderr, build logs) live under
+  `build.flags` raises that leg's emu bound via `emu-timeout:` (base
+  seconds, scaled by `ZEG_HOST_SLOWDOWN` like every other timeout).
+  Per-test artifacts (checksum outputs, stderr, build logs) live under
   `supercop-tests/test-output/<dir>/`.
 
 `./check-isa.sh [binary...]` objdumps binaries (default: `./hello`, the
@@ -1345,6 +1380,119 @@ ELF loader (`elf_loader.cpp`):
   `62 f3 7d 58 25 07 80`; the emulator executes it correctly through the
   generic broadcast path -- belem 4 matches exec_evex_ternlog's elem 4).
   The same is true of VPTERNLOGQ's m64bcst `{1to8}`.
+  HARDWARE-PROBED UPDATE (Zen 5, the first AVX-512 host): of the
+  fabricated list only VPERMD actually survives.  With EVEX.B=1,
+  hardware EXECUTES `vpermd zmm2, zmm1, m512` as a real m32bcst
+  broadcast (probed with distinct data and index vectors: the result is
+  element 0 replicated, not the index permutation), and Zydis decodes it
+  as 1_TO_16 -- so the emulator's fabricated-broadcast path matches
+  hardware exactly and needs no change.  EVERY other probed B=1 illegal
+  encoding #UDs on hardware AND decode-fails in this Zydis build, so the
+  emulator's existing "bad instruction encoding (decode failed)" fault is
+  identical guest-visible behavior with zero code: the shift family
+  (VPSRLD's imm8 form and its xmm/m128 count form -- the count form does
+  NOT fabricate in this Zydis, correcting the older claim above),
+  VPERMB (reg and mem forms, and reg-form B=1 of VPERMD itself),
+  VPADDD/VPANDD/VPTERNLOGD/VPSHUFD reg-forms, VPAVGB, VPSADBW, VPABSD,
+  VPMOVSXBW, all the VMOV* moves (DQA/DQU/APS/UPS, reg and mem forms),
+  VMOVDDUP, VEXPANDPD/VCOMPRESSPD, VPMOVDB stores, the float
+  gathers/scatters, VINSERTF32X4, and -- important for the FP family --
+  the scalar MEMORY forms (vaddss/vaddsd xmm, xmm, m32/m64 with B=1).
+  The scalar REG-REG B=1 encodings are legal (see the ER bullet below).
+
+- **EVEX float add/sub/mul (the FV/T1S packed + scalar family)**:
+  `exec_evex_fp` implements VADDPS/VADDPD/VSUBPS/VSUBPD/VMULPS/VMULPD and
+  the EVEX VADDSS/VADDSD/VSUBSS/VSUBSD/VMULSS/VMULSD scalar forms --
+  all widths, {k1} merge/{z}, {1toN} broadcast memory sources, and the
+  {er} static rounding control -- hardware-validated against Zen 5 with a
+  ~100-probe differential battery (raw-byte stub guests run natively and
+  under the emulator, results compared byte-for-byte) and corpus-pinned by
+  x86sem-tests/vaddps-er/ (packed ER in all four RC modes + scalar
+  {rn-sae}/{rd-sae}/{ru-sae}/{rz-sae} forms + the MXCSR.RC interaction):
+  * NaN delivery follows the family rule (first-NaN-wins, payload+sign
+    preserved, SNaN quieted), resolved by bits exactly like
+    exec_packed_fp/exec_sse_scalar, and is mode-independent: the {er}
+    rounding never changes which NaN is delivered, and inf-inf / inf*0
+    still deliver the x86 QNaN indefinite (sign bit SET: 0xffc00000 /
+    0xfff8000000000000 -- probed).
+  * Embedded rounding: EVEX.B=1 on the packed reg-reg encodings is the
+    {er} form for ALL L'L values (L'L is the RC, not the vector length:
+    L'L=00 is RNE, 01=RD, 10=RU, 11=RZ; the register encodings make the
+    operands zmm, so "128-bit-shaped" B=1 encodings are the 512-bit ER
+    form).  All four modes execute and differ on tie inputs; the er mode
+    OVERRIDES MXCSR.RC (probed: MXCSR.RC=RD + er-RN gives RNE bits).
+    Implemented by running the host arithmetic under fesetround()
+    (er_fenv_rc/er_f64/er_f32) -- the save/restore brackets each op and
+    the emulator never otherwise perturbs the host FP environment.
+  * SCALAR B=1 IS EMBEDDED ROUNDING, NOT MERE SAE: hardware executes all
+    four L'L encodings of `vaddss xmm2, xmm1, xmm3, B=1` and the results
+    differ per L'L (probed under MXCSR.RC=RD: L'L=00->RNE, 01->RD,
+    10->RU, 11->RZ) -- which is why gas refuses `{sae}` on vaddss (its
+    table knows scalar B=1 is {er}).  Zydis reports only has_sae for the
+    scalar definitions (rounding stays INVALID), so exec_evex_fp decodes
+    the RC from the raw L'L bits for scalars.
+  * Non-ER forms round per MXCSR.RC: the guest's LDMXCSR value changes
+    plain (B=0) vaddps/vaddss results (probed: MXCSR.RC=RD turns 1+(-1)
+    into -0 and rounds ties down).  exec_evex_fp therefore honors
+    (cpu->mxcsr >> 13) & 3 through the same fenv path, short-circuiting
+    at RNE (the reset value) so the common path has zero fenv traffic.
+    (The VEX/legacy exec_packed_fp/exec_sse_scalar handlers predate this
+    and still run at the host rounding mode; the corpus never changes
+    MXCSR.RC before FP adds, so they are unaffected.)
+  * Scalar masking: {k1} masks ONLY the low element.  DEST[127:elem] :=
+    SRC1[127:elem] ALWAYS -- even with {z} and a masked-off low element
+    (hardware-probed: k1=0 + {z} zeroes the low element but keeps SRC1's
+    upper 12 bytes) -- and DEST[MAXVL-1:128] := 0 per the usual zeroing
+    rule.  k1 bits 1-7 are ignored (probed k1=0x10 behaves like k1=0).
+  * The scalar memory source is ONE element: exec_evex_fp loads the m32/m64
+    operand at w=elem (4/8 bytes) -- evex_load with the full 16-byte width
+    would read past the operand.
+
+- **Masked memory-source fault classes (EVEX)** -- the deferred round-2
+  follow-up, now hardware-probed on Zen 5 and implemented in evex_load's
+  `whole` flag: which elements of an EVEX memory operand are actually
+  accessed (i.e. which faults fire) is PER INSTRUCTION CLASS, not uniform:
+  * Compute class (VADDPS-family, VPADDD, VPANDD, VPTERNLOGD, VPBLENDMD,
+    VPOPCNTD, the converts, VEXPAND/VCOMPRESS): per-element reads with
+    fault suppression for masked-off elements -- BUT with MERGING masking
+    and an ALL-ZERO mask hardware still reads the whole operand (the guest
+    faults on a bad address even though no lane is written), while {z}
+    with an all-zero mask touches nothing.  Both corners are probed
+    (vaddps zmm{k1}, m512 with k1=0: merge faults, {z} does not) and both
+    are implemented in evex_load.  Broadcast sources read the one element
+    iff any lane is enabled ({z} k1=0: no access) -- except the merge-k1=0
+    corner, which reads.  EXCEPTION (probed): the scalar T1S memory forms
+    (vaddss/vaddsd xmm{k1}, xmm, m32/m64) do NOT get the all-zero-merge
+    read -- a merge-masked-off scalar memory source touches nothing,
+    unlike the packed FV forms; exec_evex_fp therefore reads its scalar
+    memory source iff k1[0] and does not route it through the corner.
+  * Whole-load class (ALL the permutes/shuffles: VPERMD/Q, VPERMQ/VPERMPD
+    imm and vector forms, VPERMILPS/PD imm and variable, VSHUFPS/PD,
+    VPSHUFD, VPERMB/W, VPERMI2*/VPERMT2*, VALIGND/Q, VSHUFF32X4-family,
+    VPUNPCK*, VPSHUFB, VPALIGNR; plus the ALIGNED moves VMOVDQA32/64 and
+    VMOVAPS/APD): the FULL memory operand is accessed unconditionally,
+    mask-independent -- probed with a guard page behind a valid prefix
+    (k1=0x0F on an operand whose disabled upper half is unmapped:
+    vaddps does NOT fault, vshufpd/vpermd/vmovdqa32 DO; even
+    `{z}` with k1=0 faults for vshufpd).  A shuffle whose imm never
+    SELECTS a guard-page element still faults (VSHUFPD imm=0x00 reads only
+    SRC1 registers: still faults), and VPERMT2W faults even when no
+    enabled lane's index selects the bad element -- the load uop is
+    full-width before any selection.  evex_load(whole=true) implements
+    this; the whole-load handlers pass it for their memory sources.
+  * The UNALIGNED moves (VMOVDQU8/16/32/64, VMOVUPS/UPD) stay in the
+    compute class (classic suppressed masked loads: k1=0x0F over an
+    unmapped upper half does not fault) -- the DQA/DQU split is probed.
+  * Gathers/scatters are the canonical per-element suppressed class
+    (probed: disabled lanes indexing an unmapped page do not fault;
+    enabled lanes indexing it do).  NOTE: the FLOAT gathers
+    (VGATHERDPS/QS) and VEXPANDPD/VCOMPRESSPD are still unimplemented in
+    the emulator -- pre-existing EVEX-family gaps, separate from this
+    work item; their hardware behavior was probed natively only.
+  * VEXPANDPD's memory read is the compressed prefix: elements
+    0..popcount(k)-1 regardless of WHICH lanes are enabled (probed:
+    k1=0xF0 with a valid prefix and guard tail does not fault) --
+    exec_evex_compress's expand path already reads exactly that prefix.
 
 - **EVEX perm-family element granularity**: `exec_evex_perm`'s `elem`
   governs the write-mask/{z}/broadcast granularity AND the masked memory
@@ -1420,6 +1568,62 @@ ELF loader (`elf_loader.cpp`):
   granularity is unchanged. All widening/narrowing probes live in
   tests/shufpd_sdm.c's is_in_zegarmistrz battery.
 
+- **EVEX down-converts (VPMOVDB/DW/QB/QD/QW/WB and the S*/US* saturation
+  kinds) have a HALF-SIZE DEST and ELEMENT-GRANULAR masks and stores**:
+  the SOURCE is the full EVEX vector (the vector length), the converted
+  result is sw/s_lane elements of d_lane bytes, and a MEMORY dest stores
+  EXACTLY that (vpmovdw %ymm,mem stores 16 bytes -- the old code computed
+  the lane count from the vector length over the DEST lane size, converted
+  2x the elements reading past the source register image, and stored 2x
+  the architectural extent: correct bytes followed by register-image
+  zeros/garbage, silently corrupting memory past every down-convert store;
+  found by a gcc -march=native differential sweep of the supercop encode_*
+  cores whose AVX-512 NTT epilogues end in vpmovdw stores). REGISTER dests
+  get the converted bytes and zero everything above them (the result is a
+  smaller vector class: VPMOVDW zmm->ymm fills all 32 bytes and zeroes
+  bits 511:256; the EVEX.128 form fills 8 bytes of xmm and zeroes above).
+  Saturation semantics (Zen 5-probed): VPMOVWB TRUNCATES despite its WB
+  naming (only VPMOVSWB/VPMOVUSWB saturate); the VPMOVS* kinds clamp the
+  SIGNED source to the narrow type's SIGNED range -- GOTCHA: the int32 low
+  bound must be -2147483648, and writing it as (int64_t)0x80000000LL gives
+  POSITIVE 2^31, making lo > hi and clamping EVERY value (negative
+  overflow included) to +0x7fffffff; the VPMOVUS* kinds saturate the
+  UNSIGNED source UP to the narrow type's max (vpmovuswb word 0x8000 ->
+  0xff, vpmovusdb dword 0xffffffff -> 0xff -- there is NO negative->0
+  rule; the old code sign-tested the source and zeroed those lanes).
+  {k} on a memory store selects whole DEST elements and masked-off bytes
+  stay untouched; {k}{z} is not encodable for a memory destination (gas
+  rejects it, EVEX.z is reserved with mem dests). Regression dir:
+  x86sem-tests/vpmovdw/ (every store is followed by a wider load-back so
+  the register-only trace pins the store extents).
+
+- **VPMOVB2M/W2M/D2M/Q2M extract each element's MSB (sign bits), not an
+  !=0 test**: vpmovb2m sets bit i iff BYTE i has bit7 set (probed: bytes
+  {12,00,00,00,ff,...} -> exactly bits 4,12,...), w2m the words with
+  bit15, d2m the dwords with bit31, q2m the qwords with bit63. The old
+  code set a bit for any NONZERO element, which differs exactly on small
+  positive values (byte 0x12, word 0x0012, ...). VPMOVM2B/W2M/D2M/Q2M
+  (mask -> vector) fill whole elements with 0xff/0x00 from the mask bit
+  and were already correct.
+
+- **EVEX VMOVSD/VMOVSS need their own handler (exec_evex_movs_scalar) --
+  the VEX path never sees them**: every EVEX form of both mnemonics used
+  to fall out of exec_evex into "unimplemented vmovsd (EVEX (phase 2:
+  unsupported EVEX form))" exit 132 (gcc -march=native scalar double
+  code lives in high xmm16-31; onetimeauth_poly1305_53 hit it). Zen
+  5-probed shapes: the mem load writes the scalar element under k1[0]
+  (merge keeps the old low element, {z} zeroes it) and zeroes
+  DEST[MAXVL-1:elem*8] UNCONDITIONALLY -- merging masking does NOT
+  preserve the old upper half, the dest is a scalar entity (unlike the
+  packed ops); the mem store (gas only accepts the 2-op spelling; the 3-op
+  mem spelling is rejected) writes the source's low element when k1[0]=1
+  and performs NO memory access at all when k1[0]=0; the 3-op reg form
+  sets DEST[elem*8-1:0] = SRC2's low element (SRC2 = the rm slot = the
+  FIRST AT&T operand, hardware-verified with distinct sources),
+  DEST[127:elem*8] = SRC1's upper half UNMASKED (written even when
+  k1[0]=0), DEST[MAXVL-1:128] = 0; VMOVSS is identical with elem = 4.
+  Regression dir: x86sem-tests/vmovsd-evex/.
+
 - **Narrowing packed converts have an xmm DEST regardless of the vector
   width**: `vec_width()` is the DEST operand's size, so for
   CVTPD2DQ/VCVTPD2DQ (and any other F2/66 0F E6-style narrowing convert)
@@ -1466,7 +1670,81 @@ ELF loader (`elf_loader.cpp`):
   legacy PEXTRW (0F C5) and the SSE4.1/VEX forms all take imm8 % 8 for
   words (% 16 bytes, % 4 dwords, % 2 qwords), and pextrq's qword[1] of
   {d0=0xCAFEBABE, d1=0x12345678, d2=3, d3=4} is 0x0000000400000003 --
-  the qword index spans dword pairs.
+  the qword index spans dword pairs. The EVEX forms of the insert/extract
+  family (EVEX VPEXTRW, EVEX VPINSRB/W/D/Q, EVEX VINSERTPS) have the same
+  shapes as their VEX forms with NO write-mask operand (Zydis reports
+  [dst, src..., imm] -- gas's `{evex}` prefix forces the encodings), so
+  `exec_pinsr`/`exec_extractps` serve them through the same 3/4-operand
+  paths; VINSERTPS's 3-operand forms (VEX and EVEX) additionally zero the
+  dest's upper bits like every VEX/EVEX.128 register write (hardware
+  probe: an EVEX.128 `vinsertps` into a register holding dirty upper bits
+  zeroes bytes 16..63, the legacy `66 0F3A 21` form keeps them), and
+  `exec_vextract` (VEXTRACTF128/I128) zeroes the upper bits only for a
+  REGISTER destination -- the memory form stores 16 bytes and touches no
+  register (hardware-verified via the /tmp/inv653 min2 trace: ymm0's
+  upper half is zero after `vextracti128 $0x0,%ymm4,%xmm0`).
+
+- **PACK* packs PER 128-BIT LANE, never across the whole register**: the
+  SDM restarts the concat(SRC1, SRC2)-then-pack at every 128-bit lane
+  boundary (e.g. VPACKUSWB ymm1, ymm2, ymm3/m256: dst[127:0] =
+  pack(SRC1[127:0], SRC2[127:0]) and dst[255:128] = pack(SRC1[255:128],
+  SRC2[255:128])) -- there is no whole-register pack form on any x86
+  hardware.  The emulator's `exec_pack` used to concatenate the two
+  whole registers and then pack, silently mispacking every VEX.256
+  vpacksswb/vpackuswb/vpackssdw/vpackusdw (found via djb's supercop
+  crypto_encode/653x3 family: the avx implementation's
+  _mm256_packus_epi16 AND the ref builds auto-vectorized at -mavx2 both
+  hit it; native vs emulated traces diverged at the first 256-bit vpack).
+  `exec_pack` now iterates `for (lbase = 0; lbase < w; lbase += 16)` with
+  per-lane src1/src2 halves -- bit-identical for the 128-bit forms (one
+  lane) and structurally correct for 256/512.  Regression corpus:
+  x86sem-tests/vpackuswb/, vpacksswb/, vpackusdw/, vpackssdw/ (each
+  covers the VEX.256 reg-reg bug shape, dst==src1, saturation edges per
+  lane, legacy 128-bit forms, and memory sources).
+
+- **VPERMT2*/VPERMI2* swap which operand supplies the indexes**: both are
+  "full permute from two tables" ternary permutes implemented by one
+  `exec_evex_permt2(cpu, d, elem, t2)` (B/W/D/Q via the shared W1/W0
+  opcodes 7D/75 for B/W and 7E/76 for D/Q), with the table-select bit =
+  index bit log2(KL), the offset = the index element's low log2(KL) bits
+  (so table 1 is entries 0..KL-1 and SRC2 = table 2 is entries
+  KL..2*KL-1), and the remaining index bits ignored.  The variants differ
+  in the index source: VPERMT2* reads the indexes from SRC1 (EVEX.vvvv)
+  with the DEST's OLD value as table 1 (in place; the SDM's
+  `SRC1[j*8+id+1] ? SRC2[off] : TMP_DEST[off]`), while VPERMI2* reads the
+  indexes from the OLD DEST with SRC1 as table 1.  The I2 rule is easy to
+  get wrong from the (garbled) online pseudo-code renderings -- it was
+  hardware-pinned on Zen 5 with a DEST deliberately unrelated to the
+  index vector (gcc maps _mm512_permutex2var_epi8(a, idx, b) to
+  dst=idx-preloaded, vvvv=a, rm=b, so compiled code hides the
+  distinction).  Hardware-validated with full 0..2*KL-1 index sweeps at
+  128/256/512 bits, {k1} merge/{k1}{z}, and memory-source forms (the
+  corpus's vpermt2w/ dir covers the traceable EVEX.128/256 forms; there
+  are no VEX forms -- VBMI is EVEX-only).
+
+- **VPTERNLOGD/Q's truth-table index has the DEST as its HIGH bit**: the
+  per-bit LUT index is `(DEST << 2) | (SRC1 << 1) | SRC2` where DEST is
+  the register's pre-instruction value (it doubles as the ternary input),
+  SRC1 = EVEX.vvvv and SRC2 = ModRM.rm, for BOTH the VEX and EVEX
+  encodings.  `exec_evex_ternlog` used to put the DEST in the LOW bit and
+  SRC1 in the high bit, silently permuting every LUT that is not
+  symmetric under that role swap (imm 0xf8 = DEST | (SRC1 AND SRC2)
+  diverged on Zen 5; the common `vpternlogd same,same,same,$imm` idiom
+  and symmetric imms hide the bug, which is how it survived).  Validated
+  with a differential guest sweeping non-symmetric immediates at
+  128/256/512 bits plus masked merge/{z} and memory sources.
+
+- **EVEX multiply-high forms share the VEX semantics handlers**: the EVEX
+  encodings of VPMULHW/VPMULHUW (66.0F.W0 F5 / 0F38.W0 40) and VPMULHRSW
+  (0F38.W0 0B) route through `exec_evex_pmulh`/`exec_evex_pmulhrsw` --
+  byte-for-byte copies of `exec_pmulh`/`exec_pmulhrsw`'s per-16-bit-lane
+  arithmetic wrapped in the standard EVEX mask/{z}/broadcast load-store
+  helpers.  gcc -march=native upgrades the _mm256_mulhi_epi16 and
+  _mm256_mulhrs_epi16 intrinsics to EVEX (djb's supercop
+  mult3sntrup653/multsntrup653 avx kernels die on them), and EVEX
+  VINSERTPS/VPEXTRW/VPINSR* (see the VPINSR bullet above) plus
+  VPERMT2B/W and VPERMI2B/W cover the rest of what the 653x3 supercop
+  family reaches at -march=native.
 
 - **EVEX write masks are explicit operands**, even `{k0}` when
   unmasked (`vpaddd` decodes as `[dst, k, src1, src2]`);
@@ -1588,14 +1866,22 @@ ELF loader (`elf_loader.cpp`):
 
 - **RCPSS/RSQRTSS (and the packed forms) are hardware approximations, not
   IEEE ops** (qemu's exact-division emulation does NOT match hardware). On
-  this host the result depends only on the exponent and the top 12 mantissa
-  bits (the low 12 are ignored), reproduced bit-exactly by the generated
+  this host the result depends only on the sign, the exponent, and the top
+  12 mantissa bits (table index `m >> 11`, 4096-entry tables; the low 11
+  mantissa bits are ignored), reproduced bit-exactly by the generated
   `zeg_rcp_table`/`zeg_rsqrt_table_{126,127}` lookup tables plus the
   exponent rules (RCP: `253 - e`, underflowing to zero; RSQRT:
   `190 - ceil(e/2)`, odd/even exponent selects the table half) and the
   special cases (0/denormal -> inf, inf -> 0, -inf/negative finite ->
-  the QNaN indefinite for RSQRT, NaN -> quieted). Calibrated by sweeping the
-  hardware with the x86sem native oracle.
+  the QNaN indefinite for RSQRT, NaN -> quieted). Calibrated bit-exactly on
+  AMD Zen 5 (Ryzen AI MAX+ 395) by exhaustive hardware probing over all 2^32
+  float inputs: zero intra-group variance at the 12-bit index, and packed
+  RCPPS/RSQRTPS plus VEX vrcpps/vrsqrtps (128- and 256-bit) match the
+  scalar results per lane. Note Zen 5 distinguishes one mantissa bit MORE
+  than the previous Intel i9-14900HX silicon, whose tables were 2048
+  entries indexed `m >> 12`. The tables are HOST-RELATIVE: recalibrate by
+  full-domain hardware probing before trusting rcp/rsqrt results on a
+  different CPU (the x86sem rcp/ and rsqrt/ dirs pin this).
 
 - **CVTSD2SI/CVTSS2SI (non-truncating)** round per MXCSR.RC -- implemented
   as round-to-nearest-even (`__builtin_roundeven`) followed by the
@@ -1613,7 +1899,26 @@ ELF loader (`elf_loader.cpp`):
   ptrace-stepped execve (the upstream oracle) sees a clean zero stack there.
   The entry-trap handler zeroes [rsp-512, rsp) once before the first guest
   instruction; later deliveries never touch the guest stack (frames go to
-  the sigaltstack).
+  the sigaltstack). The ptrace mode does the same: its child enters via a
+  TF-less `gogo_ptrace` (same residue shape) and the parent zeroes
+  [rsp-512, rsp) at the entry stop.
+
+- **The x86sem native oracle's entry-frame XSTATE_BV rewrite must only
+  claim xsave features the host kernel supports**: sigreturn hands the
+  rewritten frame's xsave header straight to XRSTOR, which faults #GP on
+  any XSTATE_BV bit outside the CPU's XCR0; restore_sigcontext has then
+  already loaded the frame's rip, so the kernel force_sigsegv()s the
+  process with rip = the guest entry and si_addr 0 before ANY guest
+  instruction ran (`guest fault sig=11 rip=<entry> addr=0 after 0
+  steps`). The old hard-coded XSTATE_BV = x87|SSE|PKRU hit exactly that
+  on PKU-less hosts (djb's Zen 2 box: bit 9 is not in those CPUs' XCR0)
+  while PKU-equipped hosts accepted it. fixup_entry_frame now computes
+  the rewritten XSTATE_BV as the frame's delivered
+  `fpx_sw_bytes.xfeatures` (the kernel's sw_reserved mask) with the AVX
+  bit cleared, falling back to XCR0 & the delivered XSTATE_BV, and
+  leaves the fpx_sw_bytes block itself exactly as the kernel delivered
+  it. `NT_DEBUG_BV=1` prints the delivered/new values; the oracle
+  prints a diagnostic hint when it sees the failure signature.
 
 ## Unsupported instructions (clean guest errors)
 
@@ -1622,7 +1927,7 @@ These fail as `unimplemented <mnemonic>` guest errors (in
 first): AMX tiles, CET shadow stack (`RSTORSSP`/`SAVEPREVSSP` would
 `#UD` natively without CET), Intel TSX (no host RTM), AVX512-FP16
 (`...PH`/`...SH`), AVX512 VNNI follow-ons (`VPDP*`, `VPMULTISHIFTQB`,
-`VPERMI2/T2`, `VRANGE*`, `VSCALEF*`, `VFIXUPIMM*`), SHA512, `XSAVE`
+`VRANGE*`, `VSCALEF*`, `VFIXUPIMM*`), SHA512, `XSAVE`
 supervisor states beyond AVX, `fork`, guest signal delivery. The exit
 status for all of these is **132 (SIGILL)** — the unimplemented-instruction
 class, distinct from the poison violations' 139 — and the poison-only
