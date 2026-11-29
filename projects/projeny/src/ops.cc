@@ -7518,7 +7518,18 @@ int run_multi(const char* verb, const char* verb_phrase,
     // candidate (url, hash) pairs and the directory the snapshot belongs
     // in. All empty for a plan package: the retry spec is rebuilt from the
     // plan itself.
-    std::vector<bool> blocked(projects.size(), false);
+    //
+    // char, NOT bool: std::vector<bool> is a bitset — adjacent slots share
+    // one machine word, so two workers writing their own slots concurrently
+    // do a non-atomic read-modify-write of the shared word, and one write
+    // can be silently lost (a real lost-update race observed in practice:
+    // one project's blocked bit dropped, so the coordinated retry stage
+    // below skipped that project while the summary still counted it as
+    // failed — with -j2, the two failing projects write adjacent slots).
+    // Distinct char slots have distinct addresses, so per-index writes from
+    // different workers are safe without locking; the main thread reads
+    // them only after run_parallel joins.
+    std::vector<char> blocked(projects.size(), false);
     std::vector<std::string> blocked_archives(projects.size());
     std::vector<std::vector<std::pair<std::string, std::string>>>
         blocked_urls(projects.size());

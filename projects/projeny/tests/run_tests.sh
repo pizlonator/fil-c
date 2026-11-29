@@ -352,7 +352,12 @@ run_in() {
     return $_rc
 }
 
-ROOT="$(pwd)/.projeny-test-tmp"
+ROOT="$(pwd)/.projeny-test-tmp.$$"
+# The scratch root carries the suite's PID: two suite runs started in the
+# same checkout concurrently (the suite runs on build hosts doing many
+# builds at once) then work in independent trees instead of clobbering each
+# other's fixtures. The rm -rf here and the one in the summary below still
+# clean it up.
 rm -rf "$ROOT"
 mkdir -p "$ROOT"
 
@@ -422,6 +427,25 @@ check_deps() {
 }
 
 check_deps
+
+# wait_for_server <portfile> <server-pid>: wait up to 20 seconds for the
+# fixture server's port file to appear. python3 startup plus bind can take
+# seconds on a heavily loaded machine (the suite is run on build hosts doing
+# many builds at once), so the old 20x0.05s (1s) bound produced spurious
+# "port file never appeared" failures under load. Fails fast (returns 1)
+# when the server process dies before writing the port file, so a crashed
+# fixture is reported immediately instead of after the full bound.
+wait_for_server() {
+    _wfs_file="$1"
+    _wfs_pid="$2"
+    _wfs_i=0
+    while [ ! -s "$_wfs_file" ] && [ "$_wfs_i" -lt 200 ]; do
+        kill -0 "$_wfs_pid" 2>/dev/null || return 1
+        sleep 0.1
+        _wfs_i=$((_wfs_i + 1))
+    done
+    [ -s "$_wfs_file" ]
+}
 
 # The URL retry tests below override this; every pre-existing section pins
 # byte-identical output for the no-retry behavior, so the suite runs with
@@ -11070,10 +11094,9 @@ PYEOF
 python3 "$T220B/serv.py" "$T220B/big-1.0.tar.gz" "$T220B/port" &
 srvpid=$!
 port220b=""
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    if [ -s "$T220B/port" ]; then port220b="$(cat "$T220B/port")"; break; fi
-    sleep 0.05
-done
+if wait_for_server "$T220B/port" "$srvpid"; then
+    port220b="$(cat "$T220B/port")"
+fi
 if [ -z "$port220b" ]; then
     kill "$srvpid" 2>/dev/null
     fail "the no-Content-Length fixture server starts" "port file never appeared"
@@ -11199,10 +11222,9 @@ PYEOF
 python3 "$T220C/serv.py" "$T220C/big-1.0.tar.gz" "$T220C/port" &
 srvpid=$!
 port220c=""
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    if [ -s "$T220C/port" ]; then port220c="$(cat "$T220C/port")"; break; fi
-    sleep 0.05
-done
+if wait_for_server "$T220C/port" "$srvpid"; then
+    port220c="$(cat "$T220C/port")"
+fi
 if [ -z "$port220c" ]; then
     kill "$srvpid" 2>/dev/null
     fail "the redirect fixture server starts" "port file never appeared"
@@ -12880,10 +12902,9 @@ PYEOF
 python3 "$T242U/serv.py" "$T242U/slow-1.0.tar.gz" "$T242U/port" &
 srvpid=$!
 port242u=""
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    if [ -s "$T242U/port" ]; then port242u="$(cat "$T242U/port")"; break; fi
-    sleep 0.05
-done
+if wait_for_server "$T242U/port" "$srvpid"; then
+    port242u="$(cat "$T242U/port")"
+fi
 if [ -z "$port242u" ]; then
     kill "$srvpid" 2>/dev/null
     fail "the slow no-Content-Length fixture server starts" \
@@ -13900,10 +13921,11 @@ python3 "$T255/serv.py" die "$T255/pd-1.0.tar.gz" "$T255/port1" &
 srv1=$!
 python3 "$T255/serv.py" slow "$T255/pd-1.0.tar.gz" "$T255/port2" &
 srv2=$!
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    if [ -s "$T255/port1" ] && [ -s "$T255/port2" ]; then break; fi
-    sleep 0.05
-done
+# Each server gets its own 20-second bound; the servers were started in
+# parallel, so the two waits mostly overlap. On a helper failure the port
+# cat below yields "" and the site's existing failure handling runs.
+wait_for_server "$T255/port1" "$srv1"
+wait_for_server "$T255/port2" "$srv2"
 p255a="$(cat "$T255/port1" 2>/dev/null)"
 p255b="$(cat "$T255/port2" 2>/dev/null)"
 if [ -z "$p255a" ] || [ -z "$p255b" ]; then
@@ -14425,10 +14447,11 @@ python3 "$T258/serv.py" unknown "$T258/uk-1.0.tar.gz" "$T258/port1" &
 srv1=$!
 python3 "$T258/serv.py" slow "$T258/wk-1.0.tar.gz" "$T258/port2" &
 srv2=$!
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    if [ -s "$T258/port1" ] && [ -s "$T258/port2" ]; then break; fi
-    sleep 0.05
-done
+# Each server gets its own 20-second bound; the servers were started in
+# parallel, so the two waits mostly overlap. On a helper failure the port
+# cat below yields "" and the site's existing failure handling runs.
+wait_for_server "$T258/port1" "$srv1"
+wait_for_server "$T258/port2" "$srv2"
 p258u="$(cat "$T258/port1" 2>/dev/null)"
 p258k="$(cat "$T258/port2" 2>/dev/null)"
 if [ -z "$p258u" ] || [ -z "$p258k" ]; then
@@ -15747,10 +15770,9 @@ PYEOF
 python3 "$T279/serv.py" "$T279/fake-2.0.tar.gz" "$T279/port" &
 srvpid=$!
 port279=""
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    if [ -s "$T279/port" ]; then port279="$(cat "$T279/port")"; break; fi
-    sleep 0.05
-done
+if wait_for_server "$T279/port" "$srvpid"; then
+    port279="$(cat "$T279/port")"
+fi
 if [ -z "$port279" ]; then
     kill "$srvpid" 2>/dev/null
     fail "the HTTP rebase fixture server starts" "port file never appeared"
@@ -19529,15 +19551,6 @@ while time.time() < deadline:
 EOF
 }
 
-# wait_for_file <outfile>: bounded wait for a background helper's output.
-wait_for_file() {
-    for _i in $(seq 1 100); do
-        [ -s "$1" ] && return 0
-        sleep 0.1
-    done
-    return 1
-}
-
 # run_as_nobody <tmpdir> <command...>: run <command...> as the unprivileged
 # `nobody` user with TMPDIR set to <tmpdir> in the child's environment —
 # the only way a chmod a-w directory can actually stop the suite (root
@@ -19802,7 +19815,7 @@ make_tarballs "$T332" fake
 h332="$("$PROJENY" hash "$T332/fake-1.0.tar.gz")"
 start_hung_http_server "$T332/port"
 SRV332=$!
-if wait_for_file "$T332/port"; then
+if wait_for_server "$T332/port" "$SRV332"; then
     ok "332 hung server started"
 else
     fail "332 hung server started" "no port file"
@@ -19857,7 +19870,7 @@ make_tarballs "$T333" fake
 h333="$("$PROJENY" hash "$T333/fake-1.0.tar.gz")"
 start_hung_http_server "$T333/port"
 SRV333=$!
-wait_for_file "$T333/port" || fail "333 hung server started" "no port file"
+wait_for_server "$T333/port" "$SRV333" || fail "333 hung server started" "no port file"
 PORT333="$(cat "$T333/port")"
 printf 'URL: http://127.0.0.1:%s/x.tar.gz %s\nOrigname: fake-1.0\nName: fake\n\n    Never answers.\n\n' \
     "$PORT333" "$h333" > "$T333/fake.projeny"
@@ -25231,7 +25244,7 @@ rm -rf "$ROOT/t377-ref"
 # override. Two sub-blocks follow: the same wait-and-retry covers `projeny
 # download` (three flavors mirroring the first three), and two flavors pin
 # that an INVALID or above-INT_MAX variable value falls back to the
-# 60-second default — each run under `timeout 5` and killed during its
+# 60-second default — each run under `timeout 30` and killed during its
 # 60-second sleep, which pins the effective value from the waiting note
 # alone (the note prints before the sleep) without costing the suite a real
 # minute.
@@ -25285,11 +25298,7 @@ retry_round_378() {
     rm -f "$T378/port-$1"
     python3 "$T378/serv.py" "$T378" "$T378/port-$1" "$2" &
     SRV378=$!
-    _i378=0
-    while [ ! -s "$T378/port-$1" ] && [ "$_i378" -lt 20 ]; do
-        sleep 0.05
-        _i378=$((_i378 + 1))
-    done
+    wait_for_server "$T378/port-$1" "$SRV378"
     P378="$(cat "$T378/port-$1" 2>/dev/null)"
     printf 'URL: http://127.0.0.1:%s/fake-1.0.tar.gz %s\nOrigname: fake-1.0\nName: urlu\n\n    The URL project.\n\n' \
         "$P378" "$h378" > "$_d378/urlu.projeny"
@@ -25482,11 +25491,7 @@ download_round_378() {
     rm -f "$T378/port-dl-$1"
     python3 "$T378/serv.py" "$T378" "$T378/port-dl-$1" "$2" &
     SRV378=$!
-    _i378=0
-    while [ ! -s "$T378/port-dl-$1" ] && [ "$_i378" -lt 20 ]; do
-        sleep 0.05
-        _i378=$((_i378 + 1))
-    done
+    wait_for_server "$T378/port-dl-$1" "$SRV378"
     P378="$(cat "$T378/port-dl-$1" 2>/dev/null)"
     if [ -z "$P378" ]; then
         fail "the download_round_378 server starts (flavor $1)" \
@@ -25622,14 +25627,17 @@ fi
 # PROJENY_URL_RETRY_SECONDS must fall back to the 60-second default — but
 # pinning that with a plain run would cost the suite a real 60-second wait
 # per flavor. The waiting note prints BEFORE the sleep, so running each
-# flavor under `timeout 5` and letting the kill land during that sleep pins
+# flavor under `timeout 30` and letting the kill land during that sleep pins
 # the effective value from the note alone (it names "waiting 60 second(s)")
 # without costing the suite a real minute; only the exit code is pinned
 # loosely (nonzero, never an exact rc — SIGTERM handling may surface as
-# timeout's 124 or anything else nonzero).
+# timeout's 124 or anything else nonzero). The 30-second bound is still well
+# under the pinned 60-second sleep, so the kill still lands during the wait;
+# the extra margin over the old 5 seconds covers a loaded machine's slow
+# first pass (python3 startup, the first two failing URL walks).
 # fallback_round_378 <tag> <env value>: a fresh fixture directory with the
 # same urlu.projeny shape retry_round_378 generates, one fail-first server,
-# and one `timeout 5`-wrapped `projeny setup urlu.projeny` with the
+# and one `timeout 30`-wrapped `projeny setup urlu.projeny` with the
 # requested variable value. Leaves RC378/OUT378 and the fixture in
 # "$ROOT/t378-fb-<tag>".
 fallback_round_378() {
@@ -25640,11 +25648,7 @@ fallback_round_378() {
     rm -f "$T378/port-fb-$1"
     python3 "$T378/serv.py" "$T378" "$T378/port-fb-$1" 1000 &
     SRV378=$!
-    _i378=0
-    while [ ! -s "$T378/port-fb-$1" ] && [ "$_i378" -lt 20 ]; do
-        sleep 0.05
-        _i378=$((_i378 + 1))
-    done
+    wait_for_server "$T378/port-fb-$1" "$SRV378"
     P378="$(cat "$T378/port-fb-$1" 2>/dev/null)"
     printf 'URL: http://127.0.0.1:%s/fake-1.0.tar.gz %s\nOrigname: fake-1.0\nName: urlu\n\n    The URL project.\n\n' \
         "$P378" "$h378" > "$_d378/urlu.projeny"
@@ -25654,7 +25658,7 @@ fallback_round_378() {
         OUT378="(the section 378 fallback server never started; the port file never appeared)"
         RC378=1
     else
-        OUT378="$(cd "$_d378" && timeout 5 \
+        OUT378="$(cd "$_d378" && timeout 30 \
             env PROJENY_URL_RETRY_SECONDS=$2 \
             "$PROJENY" setup urlu.projeny 2>&1)"
         RC378=$?
@@ -25894,11 +25898,7 @@ cp "$T380/fake-1.0.tar.gz" "$T380/fake-2.0.tar.gz" "$T380A/"
 rm -f "$T380/port380a"
 python3 "$T380/serv.py" "$T380" "$T380/port380a" 2 &
 srv380=$!
-i380=0
-while [ ! -s "$T380/port380a" ] && [ "$i380" -lt 20 ]; do
-    sleep 0.05
-    i380=$((i380 + 1))
-done
+wait_for_server "$T380/port380a" "$srv380"
 p380="$(cat "$T380/port380a" 2>/dev/null)"
 printf 'URL: http://127.0.0.1:%s/fake-1.0.tar.gz %s\nOrigname: fake-1.0\nName: urlbase\n\n    The shared base.\n\n' \
     "$p380" "$h380" > "$T380A/urlbase.projeny"
@@ -26032,11 +26032,7 @@ mkdir -p "$T380B"
 rm -f "$T380/port380b"
 python3 "$T380/serv.py" "$T380" "$T380/port380b" 4 &
 srv380=$!
-i380=0
-while [ ! -s "$T380/port380b" ] && [ "$i380" -lt 20 ]; do
-    sleep 0.05
-    i380=$((i380 + 1))
-done
+wait_for_server "$T380/port380b" "$srv380"
 p380="$(cat "$T380/port380b" 2>/dev/null)"
 printf 'URL: http://127.0.0.1:%s/fake-1.0.tar.gz %s\nOrigname: fake-1.0\nName: apkg\n\n    A.\n\n' \
     "$p380" "$h380" > "$T380B/apkg.projeny"
@@ -26149,11 +26145,7 @@ mkdir -p "$T381A"
 rm -f "$T381/port381a"
 python3 "$T381/serv.py" "$T381" "$T381/port381a" 2 &
 srv381=$!
-i381=0
-while [ ! -s "$T381/port381a" ] && [ "$i381" -lt 20 ]; do
-    sleep 0.05
-    i381=$((i381 + 1))
-done
+wait_for_server "$T381/port381a" "$srv381"
 p381="$(cat "$T381/port381a" 2>/dev/null)"
 chainlinks_381 "$T381A" "$p381"
 if [ -z "$p381" ]; then
@@ -26216,11 +26208,7 @@ mkdir -p "$T381B"
 rm -f "$T381/port381b"
 python3 "$T381/serv.py" "$T381" "$T381/port381b" 1000 &
 srv381=$!
-i381=0
-while [ ! -s "$T381/port381b" ] && [ "$i381" -lt 20 ]; do
-    sleep 0.05
-    i381=$((i381 + 1))
-done
+wait_for_server "$T381/port381b" "$srv381"
 p381="$(cat "$T381/port381b" 2>/dev/null)"
 chainlinks_381 "$T381B" "$p381"
 if [ -z "$p381" ]; then
@@ -26298,11 +26286,7 @@ mkdir -p "$T381C"
 rm -f "$T381/port381c"
 python3 "$T381/serv.py" "$T381" "$T381/port381c" 1 &
 srv381=$!
-i381=0
-while [ ! -s "$T381/port381c" ] && [ "$i381" -lt 20 ]; do
-    sleep 0.05
-    i381=$((i381 + 1))
-done
+wait_for_server "$T381/port381c" "$srv381"
 p381="$(cat "$T381/port381c" 2>/dev/null)"
 chainlinks_381 "$T381C" "$p381"
 python3 - "$T381C/broken.projeny" <<'EOF'
@@ -26654,11 +26638,7 @@ rebase_round_383() {
     rm -f "$T383/port-$1"
     python3 "$T383/serv.py" "$T383" "$T383/port-$1" "$2" &
     SRV383=$!
-    _i383=0
-    while [ ! -s "$T383/port-$1" ] && [ "$_i383" -lt 20 ]; do
-        sleep 0.05
-        _i383=$((_i383 + 1))
-    done
+    wait_for_server "$T383/port-$1" "$SRV383"
     P383="$(cat "$T383/port-$1" 2>/dev/null)"
     if [ -z "$P383" ]; then
         fail "the rebase_round_383 server starts (flavor $1)" \
