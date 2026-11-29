@@ -101,3 +101,20 @@ enable-animations=false
 EOF
 glib-compile-schemas /usr/share/glib-2.0/schemas/
 gsettings get org.gnome.desktop.interface enable-animations
+
+# Default background: project2030.jpg (the weston stage already installs it
+# at /usr/share/weston/project2030.jpg).  Copy it to the standard backgrounds
+# location and set it as the compiled-in default for both color schemes via a
+# second schema override -- the 81_ pattern above, so no dbus session is
+# needed at build time, it applies to every user, and a user can still change
+# the wallpaper with gnome-control-center afterwards.
+install -D -m644 /usr/share/weston/project2030.jpg /usr/share/backgrounds/project2030.jpg
+cat > /usr/share/glib-2.0/schemas/82_pizlix-background.gschema.override <<'EOF'
+[org.gnome.desktop.background]
+picture-uri='file:///usr/share/backgrounds/project2030.jpg'
+picture-uri-dark='file:///usr/share/backgrounds/project2030.jpg'
+picture-options='zoom'
+EOF
+glib-compile-schemas /usr/share/glib-2.0/schemas/
+gsettings get org.gnome.desktop.background picture-uri
+gsettings get org.gnome.desktop.background picture-uri-dark

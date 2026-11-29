@@ -1,6 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Terminal
-Exec=weston-terminal
+# gnome-terminal is D-Bus-activated: this client entry just triggers
+# org.gnome.Terminal.service (gnome-terminal-server).
+Exec=gnome-terminal
 X-GNOME-Autostart-Phase=Applications
 NoDisplay=true

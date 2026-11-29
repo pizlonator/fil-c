@@ -271,6 +271,22 @@ test -x /usr/bin/pizlix-gnome
 grep -q "GNOME_SHELL_SESSION_MODE" /usr/bin/pizlix-shell || true
 ls /etc/xdg/autostart/org.gnome.Shell.desktop
 
+echo "=== gate: the hicolor icon-theme.cache (refreshed post-LibreOffice) ==="
+
+# LibreOffice's distro-pack-install (the first build in this stage's chroot
+# script) lands AFTER the hicolor icon-theme.cache was built, and GTK trusts
+# the cache without rescanning (its staleness check compares only the theme
+# root dir's mtime): LibreOffice's icons sit in the cache directories but not
+# in the cache, so every LO icon lookup falls back to the generic icon.  This
+# setup script is the last thing postlc5 runs, i.e. it runs after every
+# icon-installing package, so refresh the cache here.  If the tool is ever
+# unavailable, drop the cache instead: GTK then rescans the directory rather
+# than trusting the stale cache.
+/usr/bin/gtk4-update-icon-cache -f /usr/share/icons/hicolor || \
+    rm -f /usr/share/icons/hicolor/icon-theme.cache
+ls -la /usr/share/icons/hicolor/icon-theme.cache || \
+    echo "no hicolor icon-theme.cache (the refresh tool was unavailable; GTK rescans)"
+
 hash -r
 
 echo "postlc5 gdm boot wiring: ALL GATES GREEN"
