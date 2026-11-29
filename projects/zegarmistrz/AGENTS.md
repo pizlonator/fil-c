@@ -356,7 +356,22 @@ How cases work:
   (`x86sem-tests/testmakefile`, regenerated per run): emu traces
   rebuild when ../zegarmistrz changes, native traces when the corpus or
   the oracle changes, cmp stamps when a trace or the comparator changes
-  -- a no-change invocation costs ~0.2s. This case FAILS while emulator
+  -- a no-change invocation costs ~0.2s. The runner also gates the corpus
+  host-relative: a dir whose guest contains an EVEX-encoded instruction
+  is SKIPped with `(needs host AVX-512)` on an AVX-512-less host (the
+  native oracle leg would SIGILL there). The EVEX need is detected from
+  the assembled guest and the detection is UNIVERSAL for EVEX encodings:
+  every EVEX instruction begins with the 0x62 EVEX-prefix byte and in a
+  64-bit guest nothing else can, so an `objdump -d` line whose first
+  opcode byte is 62 proves EVEX (anchored to instruction-start lines --
+  the line must carry disassembly text after the hex byte field, since
+  byte-continuation lines can legitimately begin with 62 from immediate
+  data) with a zmm/`{1to}`/k-reg/vmovdqa32... token regex alongside as a
+  second net; new EVEX corpus dirs are therefore gated with no runner
+  edit. `ZEG_X86SEM_ASSUME_AVX512=1` (set it to exactly 1 to force it;
+  any other value, e.g. 0, is a no-op) overrides the detection to ON --
+  the non-vacuity knob for proving the gate does real work. See
+  `x86sem-tests/README.md` for the full story. This case FAILS while emulator
   divergences remain; the running inventory is
   `x86sem-tests/TRIAGE.md` (regenerate with
   `python3 x86sem-tests/triage.py`), and per-test artifacts (traces,
@@ -1865,23 +1880,41 @@ ELF loader (`elf_loader.cpp`):
   FMA bullet above is the same rule for the fused forms.
 
 - **RCPSS/RSQRTSS (and the packed forms) are hardware approximations, not
-  IEEE ops** (qemu's exact-division emulation does NOT match hardware). On
-  this host the result depends only on the sign, the exponent, and the top
-  12 mantissa bits (table index `m >> 11`, 4096-entry tables; the low 11
-  mantissa bits are ignored), reproduced bit-exactly by the generated
-  `zeg_rcp_table`/`zeg_rsqrt_table_{126,127}` lookup tables plus the
-  exponent rules (RCP: `253 - e`, underflowing to zero; RSQRT:
-  `190 - ceil(e/2)`, odd/even exponent selects the table half) and the
-  special cases (0/denormal -> inf, inf -> 0, -inf/negative finite ->
-  the QNaN indefinite for RSQRT, NaN -> quieted). Calibrated bit-exactly on
-  AMD Zen 5 (Ryzen AI MAX+ 395) by exhaustive hardware probing over all 2^32
-  float inputs: zero intra-group variance at the 12-bit index, and packed
-  RCPPS/RSQRTPS plus VEX vrcpps/vrsqrtps (128- and 256-bit) match the
-  scalar results per lane. Note Zen 5 distinguishes one mantissa bit MORE
-  than the previous Intel i9-14900HX silicon, whose tables were 2048
-  entries indexed `m >> 12`. The tables are HOST-RELATIVE: recalibrate by
-  full-domain hardware probing before trusting rcp/rsqrt results on a
-  different CPU (the x86sem rcp/ and rsqrt/ dirs pin this).
+  IEEE ops** (qemu's exact-division emulation does NOT match hardware). The
+  result depends only on the sign, the exponent, and the top mantissa bits,
+  reproduced bit-exactly by the `zeg_rcp_table`/`zeg_rsqrt_table_{126,127}`
+  lookup tables plus the exponent rules (RCP: `253 - e`, underflowing to
+  zero; RSQRT: `190 - ceil(e/2)`, odd/even exponent selects the table half)
+  and the special cases (0/denormal -> inf, inf -> 0, -inf/negative finite
+  -> the QNaN indefinite for RSQRT, NaN -> quieted). The tables are
+  HOST-RELATIVE and are CALIBRATED AUTOMATICALLY AT RUNTIME, lazily at the
+  first rcp/rcpps/rsqrt/rsqrtps execution (`zeg_calibrate_fp_tables` /
+  `zeg_ensure_fp_tables` in src/decode_exec.cpp): the host's rcpss/rsqrtss
+  is probed on one representative input per (mantissa-prefix x
+  exponent-parity) group, the granularity is verified with 8 random
+  low-mantissa variants per group (auto-refining the index width -- tables
+  start at the 12-bit index `m >> 11`, 4096 entries, the finest any
+  calibrated silicon has needed -- down to an 8-bit-index floor if any
+  silicon ever distinguishes more low-mantissa bits), and the assembled
+  model is then verified against the host bit-exactly at every exponent
+  1..254 (the last two exercise the RCP underflow-to-zero branch against
+  the host) with uniform-random mantissas and both signs. Probes are
+  fixed-seed deterministic and cost ~0.7ms, so calibration is stable run
+  to run. There
+  is no committed table and NO MANUAL RECALIBRATION STEP: a binary moved to
+  a different CPU re-probes that CPU (the x86sem rcp/ and rsqrt/ dirs pin
+  this; they pass on any x86-64 host). Historically: the Intel i9-14900HX
+  silicon's tables were 2048 entries indexed `m >> 12` (it ignores mantissa
+  bit 11), AMD Zen 5 (Ryzen AI MAX+ 395) distinguishes bit 11 -- the two
+  vendors' lookups genuinely differ in 31/140 of the x86sem corpus's rcp
+  results and 20/306 of its rsqrt results, which is exactly why committed
+  per-vendor tables were replaced by startup probing. `ZEG_DUMP_FP_TABLES=
+  <path>` dumps the calibrated tables for cross-host comparison. If the
+  probes ever contradict the model (variance at the index floor or an
+  exponent-rule mismatch), calibration fails LOUDLY (stderr report; the
+  exec sites turn it into a guest_error) -- no x86-64 host has ever shown
+  this. Packed RCPPS/RSQRTPS and VEX vrcpps/vrsqrtps (128- and 256-bit)
+  match the scalar results per lane on all calibrated silicon.
 
 - **CVTSD2SI/CVTSS2SI (non-truncating)** round per MXCSR.RC -- implemented
   as round-to-nearest-even (`__builtin_roundeven`) followed by the

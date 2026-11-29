@@ -51,6 +51,20 @@
 # loaded host -- values below 1 shrink the bounds (not recommended), a
 # bad value warns and uses 1.
 #
+# Host-relative gating: a corpus dir whose guest contains AVX-512/EVEX-only
+# instructions is SKIPped with an explicit reason on an AVX-512-less host.
+# The differential needs the native oracle leg, and the guest's first
+# EVEX/opmask instruction SIGILLs there -- the emulator implements AVX-512
+# in software on any host, so its leg alone proves nothing. The need is
+# auto-detected per dir from the assembled guest (new EVEX corpus dirs are
+# gated with no runner edit; see the detection below), and the host
+# capability check mirrors ../run-tests's `SKIP avx512-smoke (no host
+# AVX512)` idiom. ZEG_X86SEM_ASSUME_AVX512=1 overrides the host detection
+# to ON -- the non-vacuity knob for proving the gate does real work on an
+# AVX-512-less host (the gated dirs then run and FAIL on their native-leg
+# SIGILLs). It must be set to exactly 1 to force it: any other value (0,
+# false, empty) is a no-op and the host detection stands.
+#
 # Caching: native traces are make targets depending on the guest binary
 # and the oracle (they survive emulator rebuilds); emu traces depend on
 # the guest binary AND ../zegarmistrz (re-traced whenever the emulator
@@ -125,6 +139,82 @@ if [ "${#tests[@]}" -eq 0 ]; then
     exit 2
 fi
 
+# Host EVEX/AVX-512 capability -- the same idiom ../run-tests uses for its
+# avx512-smoke gating (grep avx512f in /proc/cpuinfo). ZEG_X86SEM_ASSUME_
+# AVX512=1 overrides the detection to ON (see the header comment); any
+# other value (0/false/empty) is a no-op.
+HAVE_AVX512=""
+if grep -q avx512f /proc/cpuinfo 2>/dev/null; then
+    HAVE_AVX512=1
+fi
+if [ "${ZEG_X86SEM_ASSUME_AVX512:-}" = 1 ]; then
+    echo "run-x86sem-tests: ZEG_X86SEM_ASSUME_AVX512=1: treating the host as AVX-512-capable" >&2
+    HAVE_AVX512=1
+fi
+
+# Per-dir AVX-512 (EVEX/opmask) need, auto-detected from the ASSEMBLED
+# guest so EVEX corpus dirs imported on an AVX-512 host are gated with no
+# runner edit. The universal check is the ENCODING itself: every
+# EVEX-encoded instruction begins with the 0x62 EVEX-prefix byte, and in a
+# 64-bit guest nothing else can (0x62 is BOUND's opcode, invalid in 64-bit
+# mode), so an "objdump -d" line whose first opcode byte is 62 proves EVEX
+# regardless of mnemonic or operand text -- forms like `vpmovdw
+# %xmm0,(%rax)` / `vpmovdb %xmm1,%xmm2` (EVEX.128 down-conversions) carry
+# no distinctive tokens and are still caught. The check anchors to
+# instruction-START lines: after the hex byte field the line must carry
+# the disassembled instruction text (its first character is neither a hex
+# digit nor whitespace). That anchor matters -- byte-continuation lines
+# (objdump wraps instructions longer than 7 bytes) DO carry an interior
+# "addr:" prefix on binutils 2.38, and a wrapped tail can legitimately
+# begin with 62 (e.g. the imm8 of `pcmpestri $0x62,-0x80(%rsp),%xmm1`
+# lands at the wrap point, and `movabs $0x62...` puts a 62 at byte 7), so
+# anchoring on the trailing text is what keeps immediates from
+# false-matching. The mnemonic/operand token regex below (zmm registers,
+# {1toN} broadcast operands, k0-k7 opmask registers, the EVEX-only
+# vmovdqa32/64 & vmovdqu8/16/32/64 moves) is kept as a second net: it
+# matches nothing the byte check misses, but it survives objdump format
+# drift. Together the checks are universal for EVEX encodings -- validated
+# against the whole corpus (they match exactly the EVEX dirs and none of
+# the VEX/legacy-only ones, including the vpackss*/vpackus* family). The
+# verdict is cached in test-output/x86sem/<d>/evex, refreshed when
+# <d>/test.s changes; guests that do not assemble get the VEX verdict
+# (their SKIP-as-assembler-error path is decided in the makefile as
+# before). The detection costs one objdump per changed dir.
+ZEG_EVEX_RE='\bzmm|\{1to|k[0-7]\b|vmovdqa(32|64)|vmovdqu(8|16|32|64)'
+# 62 as an instruction's first opcode byte, on a line that then carries
+# disassembly text after the hex byte field (the [^[:xdigit:][:space:]]
+# tail -- objdump separates the bytes from the mnemonic with a tab, while
+# byte-continuation lines end after the bytes).
+ZEG_EVEX_62_RE='^[[:space:]]*[0-9a-f]+:[[:space:]]+62[[:xdigit:][:space:]]*[^[:xdigit:][:space:]]'
+if ! command -v objdump >/dev/null 2>&1; then
+    echo "run-x86sem-tests: no objdump; cannot detect EVEX guests (not gating)" >&2
+else
+    for d in "${tests[@]}"; do
+        out="test-output/x86sem/$d"
+        stamp="$out/evex"
+        if [ -s "$stamp" ] && [ "$d/test.s" -ot "$stamp" ]; then
+            continue
+        fi
+        mkdir -p "$out"
+        o="$out/x.o"
+        if [ ! -f "$o" ] || [ "$d/test.s" -nt "$o" ]; then
+            # Same assemble step the makefile's guest rule runs, so the
+            # detection never disagrees with what actually executes.
+            if ! as "$d/test.s" -o "$o" 2>/dev/null; then
+                echo vex > "$stamp"
+                continue
+            fi
+        fi
+        dis=$(objdump -d "$o" 2>/dev/null)
+        if printf %s "$dis" | grep -qE "$ZEG_EVEX_62_RE" \
+           || printf %s "$dis" | grep -qE "$ZEG_EVEX_RE"; then
+            echo evex > "$stamp"
+        else
+            echo vex > "$stamp"
+        fi
+    done
+fi
+
 # Generate the makefile. Targets (all paths relative to this directory):
 #   native-trace                          the ptrace-free oracle binary
 #   test-output/x86sem/<d>/test           as+ld of <d>/test.s
@@ -154,6 +244,18 @@ fi
         nat="$out/native.strace"
         emu="$out/emu.strace"
         cmp="$out/cmp"
+        # Host-relative gate: an EVEX/opmask guest on an AVX-512-less host
+        # cannot produce a native trace (its first EVEX instruction SIGILLs
+        # and the oracle dies), so the whole differential is skipped with
+        # an explicit reason, counted in the tally, and decided at
+        # generation time (the phony target is all that is emitted; no
+        # nat/emu/cmp rules, so make stays green and no stale artifacts
+        # from a previous AVX-512-capable run are consulted). On an
+        # AVX-512 host the dir runs normally.
+        if [ -s "$out/evex" ] && grep -qx evex "$out/evex" && [ -z "$HAVE_AVX512" ]; then
+            printf 't-%s:\n\t@echo "SKIP x86/%s (needs host AVX-512)"\n\n' "$d" "$d"
+            continue
+        fi
         printf '%s: %s/test.s\n' "$bin" "$d"
         printf '\t@mkdir -p %s\n' "$out"
         printf '\t@as %s/test.s -o %s/x.o 2>%s/as.err || { sed "s/^/SKIP x86\/%s: as: /" %s/as.err | head -2; exit 1; }\n' "$d" "$out" "$out" "$d" "$out"

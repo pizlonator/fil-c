@@ -340,21 +340,70 @@ default 1; below 1 shrinks -- not recommended; a bad value warns and
 uses 1), and the generated `testmakefile` records the scaled numbers.
 
 One line per test: `PASS x86/<dir>` / `FAIL x86/<dir>: <first
-divergence>` / `SKIP x86/<dir>: <assembler error>`, then
-`x86sem: N passed, M failed, K skipped`. Exit nonzero iff M > 0.
-`ZEG_X86SEM_QUIET=1` limits output to the verdict lines and the tally
-(this is what run-tests uses). Auto-collection: every `<dir>/test.s`
-is picked up automatically; new corpus imports need no runner edit.
+divergence>` / `SKIP x86/<dir>: <assembler error>` / `SKIP x86/<dir>
+(needs host AVX-512)`, then `x86sem: N passed, M failed, K skipped`.
+Exit nonzero iff M > 0. `ZEG_X86SEM_QUIET=1` limits output to the
+verdict lines and the tally (this is what run-tests uses).
+Auto-collection: every `<dir>/test.s` is picked up automatically; new
+corpus imports need no runner edit.
 
 HOST-RELATIVE: the suite is calibrated to the LOCAL host, not bit-
-portable across CPUs for the approximation instructions: the emulator's
-RCPSS/RSQRTSS-style polynomial tables (and any other op whose hardware
-behavior is implementation-defined, e.g. the undefined-bit garbage the
-model above tolerates) match THIS machine's silicon (currently AMD Zen 5,
-Ryzen AI MAX+ 395 -- the rcp/rsqrt tables were re-calibrated on it by
-exhaustive hardware probing; a previous calibration was done on an Intel
-i9-14900HX, whose approximation hardware ignores one more mantissa bit).
-A different CPU may legitimately diverge in those slots.
+portable across CPUs for the approximation instructions -- but the
+calibration is now automatic. The emulator's RCPSS/RSQRTSS (and packed/
+VEX rcp/rsqrt) mantissa tables are probed out of the LOCAL CPU lazily at
+the first rcp/rcpps/rsqrt/rsqrtps execution (fixed-seed deterministic
+probes; per-group invariance verified with 8 random low-mantissa
+variants, auto-refining the index width if the silicon ever distinguishes
+more low-mantissa bits; the assembled model is then verified against the
+host over every exponent 1..254 (the last two exercise the RCP
+underflow-to-zero branch) with random mantissas and both signs).
+No committed table and no manual recalibration step: a binary moved to a
+different machine re-probes that machine (this was the pain point that
+the Intel i9-14900HX -> AMD Zen 5 migration hit -- the two vendors'
+lookup tables genuinely differ in 31/140 of the corpus's rcp results and
+20/306 of its rsqrt results). `ZEG_DUMP_FP_TABLES=<path>` (emulator env)
+dumps the calibrated tables for cross-host comparison. Ops outside the
+rcp/rsqrt tables whose hardware behavior is implementation-defined (e.g.
+the undefined-bit garbage the model above tolerates) still follow THIS
+machine's silicon and may legitimately diverge on a different CPU.
+
+HOST-CAPABILITY GATING (EVEX/AVX-512): a corpus dir whose guest contains
+an EVEX-encoded instruction is skipped with `SKIP x86/<dir> (needs host
+AVX-512)` on a host without AVX-512 (detected the same way
+`../run-tests` gates avx512-smoke: `grep avx512f /proc/cpuinfo`). The
+need is auto-detected per dir from the ASSEMBLED guest, and the
+detection is universal for EVEX encodings: every EVEX instruction begins
+with the 0x62 EVEX-prefix byte, and in a 64-bit guest nothing else can
+(0x62 is BOUND's opcode, invalid in 64-bit mode), so an `objdump -d`
+line whose first opcode byte is 62 proves EVEX regardless of mnemonic or
+operand text. That check anchors to instruction-START lines -- after the
+hex byte field the line must carry disassembly text: objdump wraps
+instructions longer than 7 bytes and the byte-continuation lines DO
+carry an interior `addr:` prefix on binutils 2.38, and a wrapped tail
+can legitimately begin with 62 (the imm8 of
+`pcmpestri $0x62,-0x80(%rsp),%xmm1` lands at the wrap point, and
+`movabs $0x62...` puts a 62 at byte 7), so the anchor is what keeps
+immediates from false-matching. A mnemonic/operand token regex (zmm
+registers, `{1to}` broadcast operands, k0-k7 opmask registers, the
+EVEX-only vmovdqa32/64 / vmovdqu8/16/32/64 moves) runs alongside as a
+second net against objdump format drift. Validated against the whole
+corpus: the checks match exactly the EVEX dirs -- including guests whose
+EVEX lines match none of the tokens (e.g. `vpmovdw %xmm0,(%rax)` /
+`vpmovdb %xmm1,%xmm2`, EVEX.128 down-conversions) -- and none of the
+VEX/legacy-only ones (including the vpackss*/vpackus* family); the
+verdict is cached in `test-output/x86sem/<dir>/evex`, refreshed when
+`test.s` changes. So EVEX dirs imported on an AVX-512 host are gated
+with no runner edit, and the VEX/legacy-only dirs still run everywhere.
+The skip is honest, not a coverage hole: the differential needs the
+native oracle leg, and the guest's first EVEX instruction SIGILLs on an
+AVX-512-less host (the emulator implements AVX-512 in software on any
+host, so its leg alone proves nothing). `ZEG_X86SEM_ASSUME_AVX512=1`
+forces the gating to treat the host as AVX-512-capable -- the
+non-vacuity knob for proving the gate does real work on an AVX-512-less
+host (the gated dirs then run and FAIL on their native-leg SIGILLs); it
+must be set to exactly 1 to force it -- any other value (0, false,
+empty) is a no-op and the host detection stands. On an AVX-512 host, EVEX
+dirs run normally.
 
 The suite is wired into `../run-tests` as the `x86sem-suite` case.
 Everything lives under `test-output/x86sem/<dir>/`: `test` (the linked
