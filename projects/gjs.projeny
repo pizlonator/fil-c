@@ -4,6 +4,67 @@ Origname: gjs-1.80.2
 Name: gjs
 
     gjs 1.80.2 (GNOME 46 JavaScript bindings), the JS runtime for gnome-shell. Needs mozjs-115 (any 115.x), glib, gobject-introspection, libffi, cairo (optional), readline (optional); build with -Dprofiler=disabled to drop sysprof-capture-4 and -Dbsymbolic_functions=false (no -Wl,-Bsymbolic-functions under Fil-C).
+diff --git a/gjs/gi/arg-cache.cpp b/gjs/gi/arg-cache.cpp
+--- a/gjs/gi/arg-cache.cpp
++++ b/gjs/gi/arg-cache.cpp
+@@ -793,15 +793,18 @@
+     };
+ };
+
+-struct CallbackIn : SkipAll, Callback {
++struct CallbackIn : SkipAll, Positioned, Callback {
+     using Callback::Callback;
+     bool in(JSContext*, GjsFunctionCallState*, GIArgument*,
+             JS::HandleValue) override;
+
+     bool release(JSContext*, GjsFunctionCallState*, GIArgument*,
+                  GIArgument*) override;
+- private:
+-    ffi_closure *m_ffi_closure;
++    // Fil-C: the ffi closure for this argument is stored per call, in
++    // GjsFunctionCallState::ffi_cvalue(m_arg_pos), and not in this argument
++    // object: this object is cached for the callable's lifetime, so a member
++    // would be aliased by every nested/re-entrant invocation of the same
++    // function (the outer call would then unref an already freed closure).
+ };
+
+ using CArrayIn = ExplicitArrayIn;
+@@ -1027,7 +1030,7 @@
+     if (value.isNull() && m_nullable) {
+         closure = nullptr;
+         trampoline = nullptr;
+-        m_ffi_closure = nullptr;
++        state->ffi_cvalue(m_arg_pos) = nullptr;  // Fil-C: per-call slot
+     } else {
+         if (JS_TypeOfValue(cx, value) != JSTYPE_FUNCTION) {
+             gjs_throw(cx, "Expected function for callback argument %s, got %s",
+@@ -1052,7 +1055,8 @@
+                 return false;
+         }
+         closure = trampoline->closure();
+-        m_ffi_closure = trampoline->get_ffi_closure();
++        state->ffi_cvalue(m_arg_pos) =
++            trampoline->get_ffi_closure();  // Fil-C: per-call slot
+     }
+
+     if (has_callback_destroy()) {
+@@ -1616,9 +1620,14 @@
+ }
+
+ GJS_JSAPI_RETURN_CONVENTION
+-bool CallbackIn::release(JSContext*, GjsFunctionCallState*, GIArgument* in_arg,
++bool CallbackIn::release(JSContext*, GjsFunctionCallState* state,
++                         GIArgument* in_arg,
+                          GIArgument* out_arg [[maybe_unused]]) {
+-    ffi_closure *closure = m_ffi_closure;
++    // Fil-C: read this call's slot and clear it, so that a re-entrant call
++    // cannot make us unref its closure again. The slot is nullptr if this
++    // argument never created a callback in this invocation.
++    ffi_closure *closure = state->ffi_cvalue(m_arg_pos);
++    state->ffi_cvalue(m_arg_pos) = nullptr;
+     if (!closure)
+         return true;
+
 diff --git a/gjs/gi/arg-inl.h b/gjs/gi/arg-inl.h
 --- a/gjs/gi/arg-inl.h
 +++ b/gjs/gi/arg-inl.h
@@ -44,6 +105,44 @@ diff --git a/gjs/gi/function.cpp b/gjs/gi/function.cpp
      }
  }
 
+diff --git a/gjs/gi/function.h b/gjs/gi/function.h
+--- a/gjs/gi/function.h
++++ b/gjs/gi/function.h
+@@ -98,6 +98,15 @@
+     GjsAutoCppPointer<GIArgument[]> m_in_cvalues;
+     GjsAutoCppPointer<GIArgument[]> m_out_cvalues;
+     GjsAutoCppPointer<GIArgument[]> m_inout_original_cvalues;
++    /* Fil-C: ffi closures created for callback arguments must live here, in
++     * the per-call state, and not in the cached argument object (which is
++     * shared by every invocation of the callable): two nested calls to the
++     * same function would otherwise alias the closure pointer and the outer
++     * call's release() would unref the inner call's (possibly already freed)
++     * ffi closure. Indexed like the cvalue arrays; nullptr unless the
++     * corresponding argument's in() created a callback.
++     */
++    std::vector<ffi_closure*> m_ffi_closures;
+
+  public:
+     std::unordered_set<GIArgument*> ignore_release;
+@@ -123,6 +132,7 @@
+         m_in_cvalues = new GIArgument[size];
+         m_out_cvalues = new GIArgument[size];
+         m_inout_original_cvalues = new GIArgument[size];
++        m_ffi_closures.resize(size);
+     }
+
+     GjsFunctionCallState(const GjsFunctionCallState&) = delete;
+@@ -147,6 +157,10 @@
+
+     constexpr GIArgument& inout_original_cvalue(int index) const {
+         return m_inout_original_cvalues[index + first_arg_offset()];
++    }
++
++    constexpr ffi_closure*& ffi_cvalue(int index) {
++        return m_ffi_closures[index + first_arg_offset()];
+     }
+
+     constexpr bool did_throw_gerror() const {
 diff --git a/gjs/gi/gtype.cpp b/gjs/gi/gtype.cpp
 --- a/gjs/gi/gtype.cpp
 +++ b/gjs/gi/gtype.cpp
