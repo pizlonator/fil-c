@@ -1,0 +1,23 @@
+URL: https://download.gnome.org/sources/libnotify/0.8/libnotify-0.8.4.tar.xz 1c749e4f1cc85f88348bb363b6d78c8373baa19a6db4d2b3a4cf537c1af6b929
+Origname: libnotify-0.8.4
+Name: libnotify
+
+    libnotify 0.8.4 (the desktop notification library: libnotify.so.4 + notify-send, the client side of the org.freedesktop.Notifications D-Bus API).  Built as a gnome-settings-daemon dependency: gsd 46.0's top-level meson.build declares dependency('libnotify', version '>= 0.7.3') unconditionally and half of the plugins (power, media-keys, color, datetime, housekeeping, sharing, usb-protection) link it, so the pizlonated stack needs the real library.  Configured with -Dtests=false -Dman=false -Dgtk_doc=false -Ddocbook_docs=disabled (no xsltproc/xmlto in the pizlonated chroot); glib/gio/gdk-pixbuf and the introspection tools are already there.
+    Fil-C fix (see the patch): libnotify/libnotify.map (upstream's linker version script) gets pizlonated*; in its global: section -- with only `local: *;` the pizlonated_ forwarders the fil-C compiler emits into the shared object are hidden and every client (notify-send, gsd, the introspection machinery) fails to link on undefined pizlonated_notify_* symbols (house pattern: same fix as NM's libnm.ver, libnl's *.sym files and libnma's linker-script-binary.ver).
+diff --git a/libnotify/libnotify/libnotify.map b/libnotify/libnotify/libnotify.map
+--- a/libnotify/libnotify/libnotify.map
++++ b/libnotify/libnotify/libnotify.map
+@@ -1,6 +1,13 @@
+ {
+ global:
+     notify_*;
++    # Fil-C: the fil-C compiler wraps every function definition in a
++    # pizlonated_ function object and references functions through
++    # pizlonated_ forwarders; with only `local: *;` the forwarders were
++    # hidden and anything linking against the library failed on the
++    # missing pizlonated_* symbols (house pattern: same fix as NM's
++    # libnm.ver, libnl's *.sym files and libnma's linker-script-binary.ver).
++    pizlonated_*;
+ local:
+     *;
+ };
