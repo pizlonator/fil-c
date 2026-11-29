@@ -3369,6 +3369,21 @@ diff --git a/zunsafe-openssl3/engines/e_padlock.c b/zunsafe-openssl3/engines/e_p
  void padlock_sha1_oneshot(void *ctx, const void *inp, size_t len);
  void padlock_sha1(void *ctx, const void *inp, size_t len);
  void padlock_sha256_oneshot(void *ctx, const void *inp, size_t len);
+diff --git a/zunsafe-openssl3/include/crypto/aes_platform.h b/zunsafe-openssl3/include/crypto/aes_platform.h
+--- a/zunsafe-openssl3/include/crypto/aes_platform.h
++++ b/zunsafe-openssl3/include/crypto/aes_platform.h
+@@ -94,7 +94,10 @@
+ #endif /* PPC */
+
+ #if (defined(__arm__) || defined(__arm) || defined(__aarch64__) || defined(_M_ARM64))
+-#include "arm_arch.h"
++/* Fil-C: qualify the include so it also resolves for the asm-forward wrapper
++ * translation units, which are built without -Icrypto.  This matches what
++ * OpenSSL 3.6 and later do. */
++#include "crypto/arm_arch.h"
+ #if __ARM_MAX_ARCH__ >= 7
+ #if defined(BSAES_ASM)
+ #define BSAES_CAPABLE (OPENSSL_armcap_P & ARMV7_NEON)
 diff --git a/zunsafe-openssl3/include/crypto/md32_common.h b/zunsafe-openssl3/include/crypto/md32_common.h
 --- a/zunsafe-openssl3/include/crypto/md32_common.h
 +++ b/zunsafe-openssl3/include/crypto/md32_common.h
