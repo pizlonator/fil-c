@@ -389,7 +389,6 @@ public:
     
     bool isShuttingDown() const
     {
-        UNREACHABLE_FOR_PLATFORM();
         return false;
     }
 
