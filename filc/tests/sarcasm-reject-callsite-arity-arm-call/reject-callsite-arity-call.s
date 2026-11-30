@@ -1,16 +1,16 @@
-// The callsite signature packs 7 register argument words on arm64 (three pointers
-// at 2 words each + one long), but the arm64 fast CC packs argument words densely
-// into the SIX registers x2..x7. So sarcasm must reject this cleanly at the call:
-// "call to 'callee': >6 register argument words not yet supported". (On x86_64 the
-// same check trips at >4 words, so the x86 test only needs two pointer args.)
+// Callsite-signature FP-argument cap, arm64 edition. The callsite marshals every
+// GPR argument word beyond the six dense registers (x2..x7) into the outgoing
+// stack-arg window, so an integer-class call is no longer bounded — but float/double
+// arguments pass in v0..v7, so a call declaring more than 8 of them is still
+// rejected at the call: "call to 'callee': >8 floating-point arguments not yet
+// supported (this call's signature needs 9)".
 	.text
 	.global	g
 	.type	g, %function
 g:                              ;! long(ptr)
 	stp	x29, x30, [sp, -16]!
 	mov	x29, sp
-	mov	x1, x0
-	bl	callee          ;! long(ptr, ptr, ptr, long)
+	bl	callee          ;! long(double, double, double, double, double, double, double, double, double)
 	ldp	x29, x30, [sp], 16
 	ret
 	.size	g, .-g

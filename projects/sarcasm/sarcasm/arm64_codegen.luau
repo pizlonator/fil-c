@@ -30,22 +30,39 @@ M.strictBodyValidation = true
 -- x86_64 backend rejects every FP class at signature validation instead.
 M.fpSignatures = true
 
+-- This backend implements AAPCS/yolo STACK ARGUMENTS: at ENTRY the 9th and later
+-- integer-class arguments (which arrive at [sp, #8*i] relative to the caller's
+-- frame base — arm64 AAPCS places the first stack argument AT sp: no return
+-- address word, no dynamic alignment) are redirected to virtual slot webs fed
+-- from the incoming fast-CC dense stack words (arm64_frame + the transform's
+-- entry unpack), and at CALLSITES the outgoing stack arguments are ordinary
+-- frame slots the transform marshals into the outgoing stack-arg window.
+M.yoloStackArgs = true
+
 -- Calling convention. Fast entrypoint: x0=myth; GPR-class args are packed DENSELY
--- into the SIX registers x2..x7 (a pointer-class arg occupies two consecutive slots
--- -- intval, lower; a scalar-class arg occupies one slot, intval only), matching
--- pizlonated clang output. FLOAT/DOUBLE args do NOT consume GPR slots: they pass in
--- the vector registers v0..v7 in declaration order among the FP args alone (float in
--- the low 32 bits = sN, double in the full dN — two floats never pack one register),
--- exactly like pizlonated clang (verified: long(double,int,float,long) places the
--- double in v0, the int in x2, the float in v1, the long in x3). Arguments beyond the
--- sixth GPR word are passed on the stack, which sarcasm does not marshal. FP args
--- beyond the eighth (v0..v7) are likewise rejected. ret w0=flags, x1=iv, x2=lo, and
--- an FP return rides in v0 (s0/d0). An INDIRECT call passes the callee's function-
--- object lower in x1 (fo) — the same register the CC returns the result intval /
--- ret-size in (they are live on disjoint sides of the call, exactly like x86_64's
--- rsi/rdx overlap with the SysV argument registers). Runtime calls (AAPCS):
--- x0,x1,x2,...; result x0.  yolo params arrive in x{k-1} counting only GPR args (FP
--- yolo params arrive in their v registers and are not modeled as GPR webs).
+-- into the first SIX registers x2..x7 (a pointer-class arg occupies two consecutive
+-- slots -- intval, lower; a scalar-class arg occupies one slot, intval only),
+-- matching pizlonated clang output. FLOAT/DOUBLE args do NOT consume GPR slots:
+-- they pass in the vector registers v0..v7 in declaration order among the FP args
+-- alone (float in the low 32 bits = sN, double in the full dN — two floats never
+-- pack one register), exactly like pizlonated clang (verified:
+-- long(double,int,float,long) places the double in v0, the int in x2, the float in
+-- v1, the long in x3). Dense GPR words beyond the sixth travel on the stack as
+-- densely packed 8-byte slots ([entry_sp + 8*w], densely packed in declaration word
+-- order — pizlonated clang's exact placement) and sarcasm marshals them in both
+-- directions (the entry unpack's loadInArg reads + the callsite's outgoing
+-- stack-arg window), so arm64 has no marshalling-side GPR word limit. Signatures
+-- are still bounded overall by the signature-number encoding (sig.luau: the entry
+-- symbol embeds 1 + Ret + 133*Arg as a double — exact through 2^53, and rendered
+-- in scientific notation from 1e21 up, which fails at `as` time; ~19 all-scalar /
+-- 18 pointer argument words, both arches). FP args beyond
+-- the eighth (v0..v7) are rejected. ret w0=flags, x1=iv, x2=lo, and an FP return
+-- rides in v0 (s0/d0). An INDIRECT call passes the callee's function-object lower
+-- in x1 (fo) — the same register the CC returns the result intval / ret-size in
+-- (they are live on disjoint sides of the call, exactly like x86_64's rsi/rdx
+-- overlap with the SysV argument registers). Runtime calls (AAPCS):
+-- x0,x1,x2,...; result x0.  yolo params arrive in x{k-1} counting only GPR args
+-- (FP yolo params arrive in their v registers and are not modeled as GPR webs).
 local DENSE_ARG_REGS = { 2, 3, 4, 5, 6, 7 }
 local function denseArgSlot(argTypes, k)
 	local slot = 1
@@ -74,19 +91,25 @@ M.cc = {
 	fo = 1,                                       -- x1: callee function-object lower at an indirect call
 	argIv = function(argTypes, k) return DENSE_ARG_REGS[denseArgSlot(argTypes, k)] end,
 	argLo = function(argTypes, k) return DENSE_ARG_REGS[denseArgSlot(argTypes, k) + 1] end,  -- ptr args only
-	-- number of dense argument words that fit in registers; arm64 keeps its 6-word
-	-- limit (words beyond the sixth are still rejected), so no signature that
-	-- reaches the transform ever has a stack-resident dense word here.
+	-- number of dense argument words that fit in registers; dense word w (0-based)
+	-- with w >= argRegCount travels on the stack at [entry_sp + 8*w] and is
+	-- marshalled (the entry unpack's loadInArg reads + the callsite's outgoing
+	-- stack-arg window).
 	argRegCount = 6,
 	-- 0-based dense word index of argument k's intval word (a pointer's lower word
 	-- is at denseSlot+1). FP args consume no dense words.
 	denseSlot = function(argTypes, k) return denseArgSlot(argTypes, k) - 1 end,
-	-- yolo (AAPCS) integer-argument registers: arm64's callsite/entry checks cap
-	-- every signature at 3 integer args / 6 words, so SysV stack args never arise.
-	yoloRegCount = 6,
+	-- yolo (AAPCS) integer-argument registers: x0..x7 (EIGHT — the full AAPCS
+	-- integer-argument sequence; x8 is the sarcasm scratch register, never an
+	-- argument). The 9th and later integer-class arguments arrive on the stack at
+	-- [sp, #8*i] above the caller's frame (i = 0-based index past x7) and are
+	-- redirected to argument-slot webs (see M.yoloStackArgs).
+	yoloRegCount = 8,
 	-- yolo input-asm register for argument k. FP args pass in v registers (their
 	-- v-reg index is fpArgOrdinal) and consume no yolo GPR: arg k's yolo GPR
-	-- register is its 0-based ordinal among the NON-FP args (nil for an FP arg).
+	-- register is its 0-based ordinal among the NON-FP args (nil for an FP arg),
+	-- and nil for ordinals >= yoloRegCount — those arguments are yolo STACK
+	-- arguments (the shared transform's yslot machinery models them).
 	yoloArg = function(k, argTypes)
 		if argTypes and sig.isFpClass(argTypes[k]) then return nil end
 		local n = 0
@@ -97,6 +120,7 @@ M.cc = {
 		else
 			n = k - 1
 		end
+		if n >= 8 then return nil end
 		return n
 	end,
 	fpArgOrdinal = fpArgOrdinal,                  -- v-reg index (0-based) of FP arg k
@@ -107,26 +131,19 @@ M.cc = {
 
 -- Callsite signature validation (called by the shared transform for each `;! sig` call
 -- annotation). The arm64 fast CC packs GPR argument words densely into the SIX
--- registers x2..x7 (a pointer arg = 2 words); wider arguments are passed on the stack,
--- which sarcasm does not yet marshal. So a call needs at most 6 register argument
--- words. Float/double args are supported on arm64 (they pass in v0..v7, in
+-- registers x2..x7 (a pointer arg = 2 words); dense words beyond the sixth travel on
+-- the stack as densely packed 8-byte slots, and sarcasm marshals them (the
+-- transform's outgoing stack-arg window) — so a call is not bounded in its GPR
+-- argument words. Float/double args are supported on arm64 (they pass in v0..v7, in
 -- declaration order among FP args, and the return rides in v0), so at most 8 of them
 -- are allowed; long double and the vector classes are rejected by the arch-aware
 -- signature class check (same rejection shape as x86_64, which rejects every FP
 -- class).
 function M.checkCallsiteSig(cs, callee, st)
 	sig.checkSupportedClasses(cs, "call to '" .. callee .. "'", { arch = "arm64" }, st)
-	local words, fpArgs = 0, 0
+	local fpArgs = 0
 	for k = 1, cs.argWords do
-		if sig.isFpClass(cs.argTypes[k]) then
-			fpArgs += 1
-		else
-			words += (cs.argTypes[k] == 7) and 2 or 1
-		end
-	end
-	if words > 6 then
-		err.at(st, "call to '" .. callee .. "': >6 register argument words not yet supported"
-			.. " (this call's signature needs " .. tostring(words) .. ")")
+		if sig.isFpClass(cs.argTypes[k]) then fpArgs += 1 end
 	end
 	if fpArgs > 8 then
 		err.at(st, "call to '" .. callee .. "': >8 floating-point arguments not yet supported"
@@ -680,6 +697,90 @@ function M.make(ctx)
 		if scale and scale > 1 then build.withShift(idxOp, "lsl", math.floor(math.log(scale) / math.log(2))) end
 		emit(build.insn("str", { rt(src), build.mem(rt(base), idxOp) }, { uses = {src, base, idx} }))
 	end
+
+	-- INCOMING stack-argument load (entry side of the >6-word fast CC): dense GPR
+	-- argument word (argRegCount + wordIdx) arrives at [entry_sp + 8*wordIdx] —
+	-- arm64's `bl` pushes NO return-address word (it rides x30) and there is no
+	-- dynamic frame alignment, so the incoming dense words sit directly above the
+	-- entry sp, densely packed in declaration word order. The load renders AFTER
+	-- the prologue (`sub sp, sp, #layout.total`; the callee-saved pairs are saved
+	-- INSIDE the frame), when sp sits at the body frame base, so its displacement
+	-- is layout.total + 8*wordIdx from the FINAL frame layout: the node carries
+	-- inArgWord and arm64_render.renderInsn computes the real displacement at
+	-- render time (emit.luau passes it rc).
+	function cg.loadInArg(dst, wordIdx)
+		local n = build.insn("ldr", { rt(dst), build.mem(build.sp(), 0) },
+			{ defs = {dst} })
+		n.inArgWord = wordIdx
+		emit(n)
+	end
+
+	-- A plain [sp, #off] frame-slot load with no modeled base temp (the GC root
+	-- slots live at FIXED frame offsets — 16 + 8*index, an ABI constant — so the
+	-- displacement needs no layout fixup). Used by the callsite marshalling to
+	-- re-read a pointer argument's capability lower from its root slot instead of
+	-- keeping the lower web live up to the call.
+	function cg.loadFrameSlot(dst, off)
+		emit(build.insn("ldr", { rt(dst), build.mem(build.sp(), off) },
+			{ defs = {dst} }))
+	end
+
+	-- OUTGOING stack-argument window (callsite side of the >6-word fast CC):
+	-- dense argument words beyond argRegCount must sit at [sp + 8*j] AT the call,
+	-- densely packed in declaration word order (pizlonated clang's exact
+	-- placement; the callee reads them at its entry_sp + 8*w — `bl` pushes no
+	-- return-address word). sp is dropped over the outgoing area BEFORE the
+	-- marshalling stores and restored right after the call (before the
+	-- exception-flag test, whose flag rides the w0 result register, which
+	-- add/sub do not touch). The marshalling stores (and any spill reloads/stores
+	-- regalloc inserts for their sources) then execute INSIDE the adjusted
+	-- window: rewriteSpills stamps every spill node it creates there with the
+	-- window's shift (node.spillShift), which arm64_render.renderInsn adds back
+	-- so the spill still addresses the same frame slot. Only the call itself
+	-- (whose def/use temps are all precolored, never spill-rewritten) and the two
+	-- adjustments carry no shifted temps. N is a multiple of 16 so sp stays
+	-- 16-byte aligned at the call (the arm64 sp-alignment invariant).
+	function cg.beginStackArgs(N)
+		if N <= 0 or N % 16 ~= 0 then
+			err.plain("internal error: stack-arg window size " .. tostring(N)
+				.. " is not a positive multiple of 16")
+		end
+		-- `sub/add sp, sp, #imm` encodes imm12 unscaled: at most 4095, or a
+		-- 4096-multiple via the shifted form. Call windows are tiny (8 bytes per
+		-- argument word); reject anything larger instead of misencoding it.
+		local imm, shift = N, 0
+		if imm > 4095 then
+			if N % 4096 ~= 0 or (N / 4096) > 4095 then
+				err.plain("stack-argument window of " .. tostring(N)
+					.. " bytes does not fit the add/sub immediate encodings")
+			end
+			imm, shift = N / 4096, 12
+		end
+		local immOp = shift == 0 and build.imm(imm) or build.withShift(build.imm(imm), "lsl", shift)
+		local n = build.insn("sub", { build.rp(-2), build.rp(-2), immOp }, {})
+		n.shiftBegin = N
+		emit(n)
+	end
+	function cg.endStackArgs(N)
+		local imm, shift = N, 0
+		if imm > 4095 then
+			imm, shift = N / 4096, 12   -- beginStackArgs validated the encoding
+		end
+		local immOp = shift == 0 and build.imm(imm) or build.withShift(build.imm(imm), "lsl", shift)
+		local n = build.insn("add", { build.rp(-2), build.rp(-2), immOp }, {})
+		n.shiftEnd = true
+		emit(n)
+	end
+	-- Store one outgoing argument word at [sp, #off] inside the window.
+	function cg.storeStackArg(src, off)
+		emit(build.insn("str", { rt(src), build.mem(build.sp(), off) },
+			{ uses = {src} }))
+	end
+	-- Store a zero outgoing argument word (a pointer argument whose web carries no
+	-- capability marshals a null lower, exactly like emitCapMove's moveZero).
+	function cg.storeStackArgZero(off)
+		emit(build.insn("str", { build.xzr(), build.mem(build.sp(), off) }, {}))
+	end
 	-- dst = base + off + idx*scale  (add/sub; base/idx are temps, may be nil)
 	function cg.effAddr(dst, base, off, idx, scale)
 		if idx then
@@ -1020,13 +1121,25 @@ function M.make(ctx)
 	-- allocation pointer (gcc -O0 re-derives the buffer address per use). Returns true if it
 	-- replaced the node; a direct stack-relative *access* into a region is rejected.
 	-- All matching happens in ONE sp-relative coordinate space: an x29 (frame-pointer)
-	-- base is normalized via fpOffset when x29 is the frame pointer (see
-	-- arm64_frame.analyzeFrame), exactly like x86_64's rbp normalization (stackOff in
-	-- x86_64_codegen.regionRedirect).
+	-- base is normalized through the statement's fp ANCHOR coordinate — the frame
+	-- coordinate of the byte x29 names, derived from the body's own establishment
+	-- (arm64_frame.fpAnchorCoordOf; see arm64_frame.analyzeFrame) — exactly like
+	-- x86_64's rbp normalization (stackOff in x86_64_codegen.regionRedirect). The
+	-- anchor equals fpOffset + imm exactly when the establishment ran at the
+	-- deepest sp (the gcc/`add x29, sp, #imm` idioms — every shape this
+	-- normalization ever saw), and is nil when it is not provably numeric at this
+	-- statement (unreachable, synthesized-only, or poisoned by diverging
+	-- establishments): the redirect then stays sp-direct rather than guessing at
+	-- the fpOffset assumption.
+	local framePolicy = require("./arm64_frame")
 	local fctx = ctx.frameCtx
-	local function stackOff(baseName, imm)
+	local function stackOff(st, baseName, imm)
 		if baseName == "sp" then return imm end
-		if baseName == "x29" and fctx and fctx.usesFp then return fctx.fpOffset + imm end
+		if baseName == "x29" and fctx and fctx.usesFp then
+			local a = framePolicy.fpAnchorCoordOf(st)
+			if a then return a + imm end
+			return nil
+		end
 		return nil  -- not a stack base (e.g. x29 used as an ordinary GPR)
 	end
 	function cg.regionRedirect(node, regionOf)
@@ -1034,7 +1147,7 @@ function M.make(ctx)
 		local ops = node.stmt.operands
 		if m == "add" and ops[3] and ops[3].kind == "imm"
 			and ops[1] and ops[1].name ~= "sp" then
-			local off = ops[2] and stackOff(ops[2].name, ops[3].value or tonumber(ops[3].text))
+			local off = ops[2] and stackOff(node.stmt, ops[2].name, ops[3].value or tonumber(ops[3].text))
 			local r = off and regionOf(off)
 			if r then
 				local rd = node.defTemps[1]

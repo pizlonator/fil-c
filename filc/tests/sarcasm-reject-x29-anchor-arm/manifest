@@ -1,0 +1,7 @@
+return:
+  compileFailure
+only-on-platform:
+  aarch64
+output-includes:
+  - "x29-relative frame-slot accesses require the function to establish its own frame pointer (`mov x29, sp` or `add x29, sp, #imm`)"
+  - "x29's frame-pointer value is not provably consistent on all paths reaching this instruction"

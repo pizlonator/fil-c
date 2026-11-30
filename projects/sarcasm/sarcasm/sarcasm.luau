@@ -1634,33 +1634,25 @@ function sarcasm.compile(stmts, fileDirective, debug, target)
 		-- signature word 0 and NO fast CC) and so do the vector classes (a vec4
 		-- signature would need q-register / xmm-quad CC machinery).
 		sig.checkSupportedClasses(sigDesc, nil, { arch = target.arch }, fn.body[1])
-		-- Entry-signature arity limits. The fast CC packs GPR argument words DENSELY
-		-- (a pointer arg = 2 words); x86_64 packs the first FOUR into rdx,rcx,r8,r9
-		-- and passes the rest on the stack as densely packed 8-byte slots, which
-		-- sarcasm now marshals in both directions (entry unpack + yolo stack-arg
-		-- redirection; the SysV 7th+ integer arguments are read from 8+8i(%rsp) at
-		-- entry), so x86_64 signatures have NO GPR word limit. arm64 packs into the
-		-- SIX registers x2..x7 and keeps its 3-argument/6-word limit (stack words
-		-- are not marshalled there). FP args (float/double, both arches) pass in
-		-- the FP registers instead and are bounded separately (at most 8:
-		-- xmm0..xmm7 on x86_64, v0..v7 on arm64).
-		if target.arch ~= "x86_64" then
-			local gprArgs, words = 0, 0
-			for k = 1, sigDesc.argWords do
-				if not sig.isFpClass(sigDesc.argTypes[k]) then
-					gprArgs += 1
-					words += (sigDesc.argTypes[k] == 7) and 2 or 1
-				end
-			end
-			if gprArgs > 3 then
-				err.at(fn.body[1], ">3 register args not yet supported")
-			end
-			if words > 6 then
-				err.at(fn.body[1], "function '" .. fn.name
-					.. "': >6 register argument words not yet supported (this signature needs "
-					.. tostring(words) .. ")")
-			end
-		end
+		-- Entry-signature arity limit: FP arguments only (the GPR side has no
+		-- marshalling cap; see the signature-number encoding note below). The fast
+		-- CC packs GPR argument words DENSELY (a pointer arg = 2 words); x86_64
+		-- packs the first FOUR into rdx,rcx,r8,r9 and arm64 the first SIX into
+		-- x2..x7, and BOTH arches marshal every further dense word through densely
+		-- packed 8-byte stack slots in both directions (the entry unpack's
+		-- cg.loadInArg reads + the callsites' outgoing stack-arg window, plus the
+		-- yolo incoming stack-argument redirection: SysV reads them at 8+8i(%rsp),
+		-- AAPCS at [sp, #frameSize + 8*i] above the caller's frame, sp-direct only)
+		-- -- so NEITHER arch caps GPR argument words at marshalling time.
+		-- Signatures are still bounded by the signature-number encoding (sig.luau:
+		-- 1 + Ret + 133*Arg, one base-11 digit per argument) that emit.luau embeds
+		-- in the entry symbol: the number is a double — exact through 2^53 (14
+		-- all-scalar / 13 pointer argument words), still assembling through 19
+		-- all-scalar / 18 pointer argument words, and rendered in scientific
+		-- notation from 1e21 up, which fails at `as` time (both arches,
+		-- pre-existing). FP args (float/double) pass in the FP registers
+		-- instead and are bounded separately (at most 8: xmm0..xmm7 on x86_64,
+		-- v0..v7 on arm64).
 		local fpArgs = 0
 		for k = 1, sigDesc.argWords do
 			if sig.isFpClass(sigDesc.argTypes[k]) then fpArgs += 1 end

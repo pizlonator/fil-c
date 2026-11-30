@@ -6,6 +6,7 @@
 -- epilogue / rootStore / renderInsn / isSelfMove.
 
 local isa = require("./arm64_isa")
+local err = require("./err")
 
 local arm64_render = {}
 
@@ -64,8 +65,61 @@ arm64_render.renderOperand = renderOperand
 -- Render a full instruction node. colorOf: tempId -> regNum (or nil). Handles both lifted
 -- nodes (node.stmt + node.opTemp) and synthesized nodes (node.mnemonic + node.operands with
 -- op.tempRef / op.fixedNum). The `syntax` arg is ignored (ARM has a single output syntax).
-function arm64_render.renderInsn(node, colorOf, syntax): string
+-- `rc` (optional) carries the final frame layout for two re-basings the renderer applies
+-- to synthesized stack addressing (see arm64_codegen.luau's cg.loadInArg /
+-- cg.beginStackArgs and sarcasm.luau's rewriteSpills):
+--   * node.inArgWord — an INCOMING fast-CC stack-argument load (cg.loadInArg). The
+--     incoming dense word w sits at [entry_sp + 8*w] — arm64's `bl` pushes NO
+--     return-address word (it rides x30) and there is no dynamic frame alignment.
+--     At render time the prologue has already dropped sp by layout.total, so the
+--     real displacement is layout.total + 8*node.inArgWord (static, always).
+--   * node.spillShift — a spill reload/store rewriteSpills created INSIDE an
+--     outgoing stack-arg window (cg.beginStackArgs/endStackArgs), where sp was
+--     dropped by N over the outgoing area: the spill's displacement gains the
+--     window's shift back (its spillOff slot key stays logical, unshifted).
+-- Both re-basings patch the node's single memory operand (a plain [sp, #disp]
+-- form: sp base, immediate index, no register index, no writeback).
+function arm64_render.renderInsn(node, colorOf, syntax, rc): string
 	local st = node.stmt or { mnemonic = node.mnemonic, operands = node.operands }
+	if (node.inArgWord ~= nil and node.inArgWord ~= false) or node.spillShift then
+		if node.stmt then
+			err.plain("internal error: stack re-basing on a lifted instruction node")
+		end
+		if node.inArgWord and node.spillShift then
+			-- loadInArg nodes are emitted only by the entry unpack (before any
+			-- call's beginStackArgs window opens), and rewriteSpills stamps
+			-- spillShift only on spill reload/store nodes it creates inside a
+			-- window — so the two can never co-occur (x86_64_render.renderInsn
+			-- proves the same invariant for its backend).
+			err.plain("internal error: inArgWord inside an outgoing stack-arg window")
+		end
+		local mem = nil
+		for _, o in st.operands do if o.kind == "mem" then mem = o end end
+		if not mem or mem.writeback or not mem.base or mem.base.kind ~= "reg"
+			or mem.base.fixedNum ~= -2 or (mem.index and mem.index.kind ~= "imm") then
+			err.plain("internal error: stack re-basing on a node without a plain [sp, #disp] operand")
+		end
+		local disp
+		if node.inArgWord then
+			if not rc or not rc.layout then
+				err.plain("internal error: renderInsn without a layout cannot re-base an inArgWord load")
+			end
+			disp = rc.layout.total + 8 * node.inArgWord
+			-- `ldr xT, [sp, #disp]` encodes disp/8 in imm12: at most 32760, 8-byte
+			-- aligned (frames this deep are far beyond anything sarcasm has ever
+			-- emitted; a frame-plus-words displacement past that is a loud error,
+			-- not a silently mis-encoded instruction).
+			if disp > 32760 or disp % 8 ~= 0 then
+				err.plain("incoming fast-CC stack-argument load needs displacement "
+					.. tostring(disp) .. ", beyond the ldr scaled-imm12 encoding "
+					.. "(frame too large)")
+			end
+		else
+			disp = (mem.index and (mem.index.value or tonumber(mem.index.text))) or 0
+			disp += node.spillShift
+		end
+		mem.index = { kind = "imm", text = tostring(disp), value = disp }
+	end
 	local function numOf(op)
 		if op.fixedNum ~= nil then return op.fixedNum end
 		if op.tempRef ~= nil then return colorOf and colorOf(op.tempRef) end

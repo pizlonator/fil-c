@@ -1,0 +1,18 @@
+return:
+  success
+only-on-platform:
+  aarch64
+libraries:
+  libbigsig8:
+    isBundle: false
+    files:
+      - ext.c
+      - extbig.s
+    extraLinkerArgs:
+      "--version-script=filc/tests/sarcasm-bigsig8-thunk-arm/ver.ld"
+extraLinkerArgs:
+  "-Lfilc/test-output/sarcasm-bigsig8-thunk-arm -lbigsig8"
+extraLDPath:
+  "filc/test-output/sarcasm-bigsig8-thunk-arm"
+output-includes:
+  - "289 289 289"

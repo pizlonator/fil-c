@@ -15,41 +15,39 @@ local dataobject = require("./dataobject")
 
 local FUNCTION_UPPER_FLAGS = "36873221949095936" -- 0x83 << 48
 
--- Dense fast-CC arg registers: (iv[, lo]) pairs packed consecutively from x2; a scalar
+-- Dense fast-CC arg locations: (iv[, lo]) packed consecutively from x2; a scalar
 -- arg consumes one slot, a pointer arg two. FLOAT/DOUBLE args consume NO GPR slot:
 -- they pass in the vector registers v0..v7, in declaration order among the FP args
 -- alone (float = low 32 bits = sN, double = full dN), matching pizlonated clang
 -- output (long(double,int,float,long): double->v0, int->x2, float->v1, long->x3).
--- The arm64 fast CC has SIX dense argument GPRs (x2..x7) -- wider arguments go on the
--- stack, which sarcasm does not marshal; signatures needing more than 6 register
--- argument words are rejected (FP args are bounded separately: at most 8, v0..v7).
+-- The arm64 fast CC has SIX dense argument GPRs (x2..x7); dense words beyond the
+-- sixth travel on the stack as densely packed 8-byte slots at [entry_sp + 8*j]
+-- (j = 0-based stack word index, densely packed in declaration word order) — the
+-- location tables carry { reg = N } or { stack = j } for each word, and BOTH thunk
+-- kinds marshal the stack words (the 2ET builds an outgoing window; the callsite
+-- resolver flows them through in place on its fast tail call and reads them back
+-- above its frame on the generic path).
 local DENSE_ARG_REGS = { 2, 3, 4, 5, 6, 7 }
-local function denseArgRegs(argTypes, argWords)
-	local ivReg, loReg = {}, {}
+local function denseArgLocs(argTypes, argWords)
+	local ivLoc, loLoc = {}, {}
 	local slot = 1
+	local function loc(s)
+		if s <= #DENSE_ARG_REGS then return { reg = DENSE_ARG_REGS[s] } end
+		return { stack = s - 1 - #DENSE_ARG_REGS }
+	end
 	for k = 1, argWords do
 		if sig.isFpClass(argTypes[k]) then
 			-- FP arg: passes in a v register, consumes no GPR slot
 		elseif argTypes[k] == 7 then   -- TYPE_PTR
-			ivReg[k] = DENSE_ARG_REGS[slot]
-			loReg[k] = DENSE_ARG_REGS[slot + 1]
+			ivLoc[k] = loc(slot)
+			loLoc[k] = loc(slot + 1)
 			slot += 2
 		else
-			ivReg[k] = DENSE_ARG_REGS[slot]
+			ivLoc[k] = loc(slot)
 			slot += 1
 		end
 	end
-	return ivReg, loReg
-end
-
--- Number of fast-CC register argument words a signature needs (ptr args = 2; FP args
--- pass in the v registers and consume none).
-local function argRegWords(argTypes, argWords)
-	local words = 0
-	for k = 1, argWords do
-		if not sig.isFpClass(argTypes[k]) then words += (argTypes[k] == 7) and 2 or 1 end
-	end
-	return words
+	return ivLoc, loLoc
 end
 
 -- v-register name of FP argument k (sN = low 32 bits for float, dN for double; N =
@@ -91,14 +89,48 @@ end
 -- float in the low 4 bytes), with a zero lower word at [myth+384] — the ret size
 -- stays 8, exactly like filcc's own generic thunks.
 function glue.genericThunk(out, signature: number, argWords: number, retWords: number, retIsPtr: boolean, argTypes, retTypes)
-	assert(argRegWords(argTypes, argWords) <= 6, "sarcasm: >6 register argument words not yet supported")
 	local sym = "pizlonated2ET" .. tostring(signature)
 	local argBytes = argWords * 8
 	local retBytes = retWords * 8
 	local lend = ".LBB_2ET" .. signature
-	-- dense CC iv/lo registers for arg k (1-based); lo only for pointer args. FP args
-	-- have no GPR register (they load straight into their v registers).
-	local ivReg, loReg = denseArgRegs(argTypes, argWords)
+	-- dense CC iv/lo locations for arg k (1-based); lo only for pointer args. FP args
+	-- have no GPR location (they load straight into their v registers).
+	local ivLoc, loLoc = denseArgLocs(argTypes, argWords)
+	-- outgoing stack words needed (dense words beyond the six CC registers), and
+	-- the window size (a 16-byte multiple so sp stays 16-aligned at the call).
+	local stackWords, winN = 0, 0
+	for k = 1, argWords do
+		for _, lc in { ivLoc[k], loLoc[k] } do
+			if lc and lc.stack then stackWords = math.max(stackWords, lc.stack + 1) end
+		end
+	end
+	if stackWords > 0 then winN = math.ceil(8 * stackWords / 16) * 16 end
+	-- The window (`sub/add sp, sp, #winN`) and the argument-size compare
+	-- (`cmp x2, #argBytes`) encode plain imm12 fields; the add/sub form also
+	-- admits a 4096-multiple via the lsl-12 shifted form. This is the same
+	-- guard beginStackArgs applies to the callsite-side window
+	-- (arm64_codegen.luau). Sane signatures sit far below the limit (8 bytes
+	-- per argument word); an absurd one would otherwise emit an unencodable
+	-- immediate that only fails later at `as` time — reject it cleanly here,
+	-- before anything is emitted.
+	local winImm, winShift = winN, 0
+	if winImm > 4095 then
+		if winN % 4096 ~= 0 or (winN / 4096) > 4095 then
+			err.plain("stack-argument window of " .. tostring(winN)
+				.. " bytes does not fit the add/sub immediate encodings in the generic thunk")
+		end
+		winImm, winShift = winN / 4096, 12
+	end
+	local winSuffix = (winShift == 12) and ", lsl #12" or ""
+	local cmpImm, cmpShift = argBytes, 0
+	if cmpImm > 4095 then
+		if argBytes % 4096 ~= 0 or (argBytes / 4096) > 4095 then
+			err.plain("generic thunk argument-size compare of " .. tostring(argBytes)
+				.. " bytes does not fit the cmp immediate encodings in the generic thunk")
+		end
+		cmpImm, cmpShift = argBytes / 4096, 12
+	end
+	local cmpSuffix = (cmpShift == 12) and ", lsl #12" or ""
 	local retFpName = (retTypes and retTypes[1] and sig.isFpClass(retTypes[1]))
 		and ((retTypes[1] == sig.TYPE_FLOAT) and "s0" or "d0") or nil
 	table.insert(out, "\t.text")
@@ -107,7 +139,7 @@ function glue.genericThunk(out, signature: number, argWords: number, retWords: n
 	table.insert(out, "\t.type\t" .. sym .. ",@function")
 	table.insert(out, sym .. ":")
 	table.insert(out, "\tstp\tx30, x19, [sp, #-16]!")
-	table.insert(out, "\tcmp\tx2, #" .. tostring(argBytes))
+	table.insert(out, "\tcmp\tx2, #" .. tostring(cmpImm) .. cmpSuffix)
 	table.insert(out, "\tb.lo\t" .. lend .. "_fail")
 	-- load args from the per-argument buffer slots (iv at 128+8i, lower at 384+8i)
 	-- into the densely packed CC registers; FP args load into their v registers
@@ -117,15 +149,36 @@ function glue.genericThunk(out, signature: number, argWords: number, retWords: n
 		if sig.isFpClass(argTypes[k]) then
 			table.insert(out, "\tldr\t" .. fpArgName(argTypes, k) .. ", [x0, #" .. tostring(128 + 8 * i) .. "]")
 		else
-			table.insert(out, "\tldr\tx" .. tostring(ivReg[k]) .. ", [x0, #" .. tostring(128 + 8 * i) .. "]")
-			if loReg[k] then
-				table.insert(out, "\tldr\tx" .. tostring(loReg[k]) .. ", [x0, #" .. tostring(384 + 8 * i) .. "]")
+			if ivLoc[k] and ivLoc[k].reg then
+				table.insert(out, "\tldr\tx" .. tostring(ivLoc[k].reg) .. ", [x0, #" .. tostring(128 + 8 * i) .. "]")
+			end
+			if loLoc[k] and loLoc[k].reg then
+				table.insert(out, "\tldr\tx" .. tostring(loLoc[k].reg) .. ", [x0, #" .. tostring(384 + 8 * i) .. "]")
+			end
+		end
+	end
+	-- stack-resident dense words: drop an outgoing window over sp and store each
+	-- one there (the buffer reads stay x0-relative — unaffected by the sub; x8 is
+	-- dead scratch until the target load below). The window closes right after
+	-- the call, BEFORE the exception-flag test, so both paths leave sp balanced.
+	if winN > 0 then
+		table.insert(out, "\tsub\tsp, sp, #" .. tostring(winImm) .. winSuffix)
+		for i = 0, argWords - 1 do
+			local k = i + 1
+			if ivLoc[k] and ivLoc[k].stack then
+				table.insert(out, "\tldr\tx8, [x0, #" .. tostring(128 + 8 * i) .. "]")
+				table.insert(out, "\tstr\tx8, [sp, #" .. tostring(8 * ivLoc[k].stack) .. "]")
+			end
+			if loLoc[k] and loLoc[k].stack then
+				table.insert(out, "\tldr\tx8, [x0, #" .. tostring(384 + 8 * i) .. "]")
+				table.insert(out, "\tstr\tx8, [sp, #" .. tostring(8 * loLoc[k].stack) .. "]")
 			end
 		end
 	end
 	table.insert(out, "\tmov\tx19, x0")
 	table.insert(out, "\tldr\tx8, [x1]")
 	table.insert(out, "\tblr\tx8")
+	if winN > 0 then table.insert(out, "\tadd\tsp, sp, #" .. tostring(winImm) .. winSuffix) end
 	table.insert(out, "\ttbnz\tw0, #0, " .. lend .. "_exc")
 	if retWords >= 1 then
 		if retFpName then
@@ -352,42 +405,54 @@ function glue.callsiteThunk(out, callee: string, sigDesc)
 	local sym = "pizlonatedFI" .. tostring(signum) .. "_" .. callee
 	local L = ".Lcsr_" .. callee .. "_" .. tostring(signum)
 
-	-- incoming fast-call args arrive densely packed in x2..x7; lo registers only for
-	-- pointer args. FP args arrive in their v registers (fpArgName) and pass through
-	-- unmodeled — ivReg[k] is nil for them.
-	local ivReg, loReg = denseArgRegs(sigDesc.argTypes, sigDesc.argWords)
+	-- incoming fast-call args arrive densely packed; lo words only for pointer
+	-- args. FP args arrive in their v registers (fpArgName) and pass through
+	-- unmodeled -- ivLoc[k] is nil for them. Dense words beyond the six CC
+	-- registers arrive on the stack at [entry_sp + 8*j] (stack word j), densely
+	-- packed in declaration word order -- exactly as the callee's canonical fast
+	-- entrypoint expects them -- so the fast tail call needs NO marshalling for
+	-- them (they flow through in place: the getter call between touches no stack
+	-- above its own frame).
+	local ivLoc, loLoc = denseArgLocs(sigDesc.argTypes, sigDesc.argWords)
 
-	-- register save plan: x19 = myth; then per-arg iv (+ lo if pointer) from x20 up.
-	-- Stashing the incoming CC across the resolver call takes one callee-saved hold per
-	-- argument word (two per pointer arg: intval + lower). The CC has at most 6 argument
-	-- words (x2..x7), so the holds top out at x20..x25, well within x19..x28; a signature
-	-- needing more than 6 words goes on the stack, which sarcasm does not marshal --
-	-- reject it cleanly. (FP args need no hold: they stay in the v registers.)
-	local holdWords = argRegWords(sigDesc.argTypes, sigDesc.argWords)
-	if holdWords > 6 then
-		err.plain("callsite thunk for '" .. callee .. "': >6 register argument words not yet supported"
-			.. " (this call's signature needs " .. tostring(holdWords) .. ")")
+	-- register save plan: x19 = myth; then one callee-saved HOLD per
+	-- REGISTER-resident argument word (two per pointer arg whose intval and
+	-- lower are both register-resident: intval + lower), from x20 up. Stashing
+	-- the incoming CC across the resolver call takes at most 6 holds (the whole
+	-- dense register file x2..x7), so the pool tops out at x20..x25, well within
+	-- x19..x28. Stack-resident words need no hold (they stay on the stack), and
+	-- FP args need none either (they stay in the v registers).
+	local holdWords = 0
+	for k = 1, sigDesc.argWords do
+		if ivLoc[k] and ivLoc[k].reg then holdWords += 1 end
+		if loLoc[k] and loLoc[k].reg then holdWords += 1 end
 	end
-	-- The fast tail call loads the canonical entrypoint into the first register past the
-	-- dense argument words (x2..x(1+holdWords)) -- exactly pizlonated clang's choice
-	-- (x4 for 2 words, x6 for 4, x8 for 6) -- so it can never clobber an argument.
+	assert(holdWords <= 6, "sarcasm: internal error: callsite thunk hold pool overflow")
+	-- The fast tail call loads the canonical entrypoint into the first register
+	-- past the register-resident dense argument words (x2..x(1+holdWords)) --
+	-- exactly pizlonated clang's choice (x4 for 2 words, x6 for 4, x8 for 6) --
+	-- so it can never clobber an argument.
 	local entryReg = 2 + holdWords
 	local myth = 19
-	local nextReg = 20
-	local args = {}  -- k -> { iv = reg, lo = reg|nil, isPtr = bool } (GPR args only)
+	local nextHold = 20
+	local args = {}  -- k -> { iv = hold?, ivStack?, lo = hold?, loStack?, isPtr } (GPR args only)
 	for k = 1, sigDesc.argWords do
-		if ivReg[k] then
+		if ivLoc[k] then
 			local isPtr = sigDesc.argTypes[k] == 7
-			local ent = { iv = nextReg, isPtr = isPtr }
-			nextReg += 1
-			if isPtr then ent.lo = nextReg; nextReg += 1 end
+			local ent = { isPtr = isPtr }
+			if ivLoc[k].reg then ent.iv = nextHold; nextHold += 1
+			else ent.ivStack = ivLoc[k].stack end
+			if isPtr then
+				if loLoc[k] and loLoc[k].reg then ent.lo = nextHold; nextHold += 1
+				else ent.loStack = loLoc[k].stack end
+			end
 			args[k] = ent
 		end
 	end
 	local saved = { myth }
 	for k = 1, sigDesc.argWords do
 		if args[k] then
-			table.insert(saved, args[k].iv)
+			if args[k].iv then table.insert(saved, args[k].iv) end
 			if args[k].lo then table.insert(saved, args[k].lo) end
 		end
 	end
@@ -407,19 +472,20 @@ function glue.callsiteThunk(out, callee: string, sigDesc)
 	e("\tsub\tsp, sp, #" .. total)
 	e("\tstr\tx30, [sp, #0]")
 	for i, r in saved do e("\tstr\tx" .. r .. ", [sp, #" .. (8 * i) .. "]") end
-	-- save incoming CC registers into callee-saved (FP args stay in the v registers)
+	-- save incoming CC registers into callee-saved (FP args stay in the v
+	-- registers; stack-resident words stay on the stack)
 	e("\tmov\tx" .. myth .. ", x0")
 	for k = 1, sigDesc.argWords do
 		if args[k] then
-			e("\tmov\tx" .. args[k].iv .. ", x" .. ivReg[k])
-			if args[k].lo then e("\tmov\tx" .. args[k].lo .. ", x" .. loReg[k]) end
+			if args[k].iv then e("\tmov\tx" .. args[k].iv .. ", x" .. ivLoc[k].reg) end
+			if args[k].lo then e("\tmov\tx" .. args[k].lo .. ", x" .. loLoc[k].reg) end
 		end
 	end
 	-- resolve the function object. The getter takes (my_thread, origin): on the
 	-- slow path (first initialization of a data object) the runtime swaps the
 	-- origin argument into my_thread's top filc_frame, so a stale x1 would
 	-- corrupt that frame's origin (and later panic dumps with it). This thunk is
-	-- shared by all callers, so it has no single origin to pass — pass NULL,
+	-- shared by all callers, so it has no single origin to pass -- pass NULL,
 	-- exactly like pizlonated clang's own FI thunk (x86_64 emits xorl %esi, %esi).
 	e("\tmov\tx1, xzr")
 	e("\tbl\tpizlonated_" .. callee)
@@ -481,8 +547,11 @@ function glue.callsiteThunk(out, callee: string, sigDesc)
 	e("\tmov\tx0, x" .. myth)
 	for k = 1, sigDesc.argWords do
 		if args[k] then
-			e("\tmov\tx" .. ivReg[k] .. ", x" .. args[k].iv)
-			if args[k].lo then e("\tmov\tx" .. loReg[k] .. ", x" .. args[k].lo) end
+			if args[k].iv then e("\tmov\tx" .. ivLoc[k].reg .. ", x" .. args[k].iv) end
+			if args[k].lo then e("\tmov\tx" .. loLoc[k].reg .. ", x" .. args[k].lo) end
+			-- stack-resident words flow through in place: the tail call restores
+			-- sp to the thunk's entry sp (and the incoming words above it)
+			-- exactly as the caller left them.
 		end
 	end
 	for i, r in saved do e("\tldr\tx" .. r .. ", [sp, #" .. (8 * i) .. "]") end
@@ -490,8 +559,12 @@ function glue.callsiteThunk(out, callee: string, sigDesc)
 	e("\tldr\tx30, [sp, #0]")
 	e("\tadd\tsp, sp, #" .. total)
 	e("\tbr\tx" .. entryReg)
-	-- generic buffer call
+	-- generic buffer call. A stack-resident incoming word j sits at
+	-- [entry_sp + 8*j]; sp here is entry_sp - total, so it is read back at that
+	-- offset from the current sp (x0 is dead scratch: it held the incoming myth,
+	-- which the generic arm re-movs into x0 only after these stores).
 	e(L .. "_generic:")
+	local stackAdj = total
 	for k = 1, sigDesc.argWords do
 		if sig.isFpClass(sigDesc.argTypes[k]) then
 			-- FP arg: still live in its v register (nothing clobbered the v file);
@@ -500,9 +573,17 @@ function glue.callsiteThunk(out, callee: string, sigDesc)
 			e("\tstr\t" .. fpArgName(sigDesc.argTypes, k) .. ", [x" .. myth .. ", #" .. (128 + 8 * (k - 1)) .. "]")
 			e("\tstr\txzr, [x" .. myth .. ", #" .. (384 + 8 * (k - 1)) .. "]")
 		else
-			e("\tstr\tx" .. args[k].iv .. ", [x" .. myth .. ", #" .. (128 + 8 * (k - 1)) .. "]")
+			if args[k].iv then
+				e("\tstr\tx" .. args[k].iv .. ", [x" .. myth .. ", #" .. (128 + 8 * (k - 1)) .. "]")
+			else
+				e("\tldr\tx0, [sp, #" .. (stackAdj + 8 * args[k].ivStack) .. "]")
+				e("\tstr\tx0, [x" .. myth .. ", #" .. (128 + 8 * (k - 1)) .. "]")
+			end
 			if args[k].lo then
 				e("\tstr\tx" .. args[k].lo .. ", [x" .. myth .. ", #" .. (384 + 8 * (k - 1)) .. "]")
+			elseif args[k].loStack then
+				e("\tldr\tx0, [sp, #" .. (stackAdj + 8 * args[k].loStack) .. "]")
+				e("\tstr\tx0, [x" .. myth .. ", #" .. (384 + 8 * (k - 1)) .. "]")
 			else
 				e("\tstr\txzr, [x" .. myth .. ", #" .. (384 + 8 * (k - 1)) .. "]")
 			end

@@ -372,10 +372,16 @@ Per-architecture backends (`arm64_*` / `x86_64_*` pairs):
   x86_64 an escaping FIXED frame is instead promoted to a GC region — see the
   frame section's escape-promotion subsection). (arm64
   also virtualizes NEON/FP stack slots into the raw-byte GPR slot webs — including
-  the AAPCS callee-saved d8-d15 writeback save/restore forms — and derives the
-  frame geometry that normalizes x29-relative offsets into the
-  sp-relative coordinate space; see the arm64 NEON subsection of the frame
-  section.)
+  the AAPCS callee-saved d8-d15 writeback save/restore forms — and keys
+  x29-relative frame-slot accesses at `fpAnchorCoord + off`, where the fp anchor
+  coordinate `fpAnchorCoord = frameSize - establishmentDepth + delta` is the frame
+  coordinate of the byte x29 names, derived per-statement from the body's own
+  frame-pointer establishment (the CFG fixpoint tracks it alongside the net sp
+  adjustment); the establishment must be stable and dominating, and unprovable
+  anchors (conflicts, path divergence, synthesized-only, unreachable
+  establishment, register-delta establishment) reject fail-closed — see the x29
+  anchor rule in the arm64 stack-words subsection; see also the arm64 NEON
+  subsection of the frame section.)
 - `*_codegen.luau` — per-arch instruction emitters (neutral micro-ops) for the transform.
   (arm64 includes the checked-access width/alignment model: NEON
   single-/multi-structure sizing with arrangement validation, pair forms, the
@@ -408,9 +414,16 @@ consumes one register slot, a pointer arg two consecutive slots. x86_64 packs fr
 across rdx,rcx,r8,r9 and passes further words on the stack as densely packed 8-byte
 slots in declaration word order (word w >= 4 at `8*(w-4)(%rsp)` in the caller's
 outgoing-args area), which sarcasm marshals in BOTH directions (see the entry-unpack
-and callsite-marshalling notes); arm64 packs from x2 across x2..x7 (6 words max) and
-keeps rejecting wider signatures —
-e.g. `long(long,long,ptr)` puts arg1 in x3 and arg2's intval/lower in x4/x5.
+and callsite-marshalling notes); arm64 packs from x2 across x2..x7 and passes further
+words on the stack the same way (word w >= 6 at `[sp, #8*(w-6)]` in the caller's
+outgoing window), which sarcasm marshals in BOTH directions too (see the arm64
+stack-words subsection below) — GPR argument-word marshalling is unbounded, but
+every signature is ultimately bounded by the signature-number encoding (the
+entry symbol embeds `1 + Ret + 133*Arg`, sig.luau, computed in double precision:
+past 2^53 it stops round-tripping, and from 1e21 up it renders in scientific
+notation and the file fails at `as` time — see the arm64 stack-words
+subsection's encoding-ceiling bullet); the FP caps (xmm0..xmm7 / v0..v7) still
+apply.
 
 NOTE (historical alloca regions): the `;! alloca`-driven GC-allocation regions
 (fixed-size `alloca result size=N` regions and dynamic `alloca size/result` regions,
@@ -485,8 +498,11 @@ boundary); argument words beyond the fourth travel on the stack as densely packe
 in the caller's outgoing-args area (verified against pizlonated clang callers,
 callees and 2ET thunks for 5..14-word signatures; the outgoing area is 16-byte
 aligned at the call, and clang reads incoming word pairs with movaps). sarcasm
-marshals those words in BOTH directions, so signatures have no GPR arity limit
-(FP args stay bounded at 8: xmm0..xmm7):
+marshals those words in BOTH directions, so there is no marshalling-side GPR
+arity limit (FP args stay bounded at 8: xmm0..xmm7); signatures are still
+bounded by the shared signature-number encoding — the ceiling is
+arch-independent (see the encoding-ceiling bullet in the arm64 stack-words
+subsection below):
 
 - **Entry unpack (transform).** Arg k's dense word index s (FP args consume no
   dense words) selects the source: s < 4 — the dense CC register, copied into the
@@ -568,6 +584,206 @@ marshals those words in BOTH directions, so signatures have no GPR arity limit
   (same signature, same placement, and the getter call touches no stack above
   its return address); on the generic buffer-CC path they are read back from
   the incoming stack area above the thunk's pushed saves.
+
+#### arm64: fast-CC stack argument words and AAPCS stack arguments
+
+The arm64 fast CC packs the first SIX GPR argument words into x2..x7 (a pointer arg is
+two words: intval + lower, and one can straddle the x7/stack boundary); argument words
+beyond the sixth travel on the stack as densely packed 8-byte slots in declaration
+word order — word w (0-based, w >= 6) at `[sp, #8*(w-6)]` in the caller's outgoing
+window. The geometry is simpler than x86_64's: `bl` pushes NO return-address word (it
+rides x30) and there is no dynamic frame alignment, so an incoming word sits at
+`[entry_sp + 8*w]` — after the synthesized prologue (`sub sp, sp, #layout.total`, the
+callee-saved pairs stored INSIDE the frame), at `[body_sp + layout.total + 8*w]`,
+static and always (the `ldr`'s scaled-imm12 encoding caps the displacement at 32760;
+deeper frames are a loud error). sarcasm marshals those words in BOTH directions, so
+arm64 signatures have no marshalling-side GPR arity limit either (FP args stay
+bounded at 8: v0..v7):
+
+- **Signature-number encoding ceiling (both architectures, pre-existing).**
+  Marshalling is unbounded, but every signature is ultimately bounded by the
+  signature-number encoding in sig.luau — `signature = 1 + Ret + 133 * Arg`,
+  with `Arg = enc(t1..tn) = sum_i 11^(i-1) * (1 + t_i)` over the argument TYPE
+  classes (int=1, float=2, double=3, ..., ptr=8), one base-11 digit per
+  ARGUMENT (a two-word pointer still contributes one digit) — which emit.luau
+  embeds in the entry symbol (`pizlonatedFIP<signature>_<name>`). The number is
+  a double: it stays an exact integer through 2^53 = 9007199254740992 — 14
+  all-`long` / 13 all-`ptr` argument words; past that it stops round-tripping
+  (two signatures can collide onto the same entry symbol) but the file still
+  assembles. `tostring` prints integral doubles as full decimal integers below
+  1e21, so files still assemble through 19 all-`long` / 18 all-`ptr` / 18
+  alternating `long`,`ptr` argument words and fail at ONE more word: `tostring`
+  switches to scientific notation (e.g. `pizlonatedFIP8.947574932603048e+21_f`)
+  and `as` rejects the symbol ("Error: junk at end of line, first unrecognized
+  character is `+'") while `sarcasm -S` itself still exits 0 (the default
+  driver mode, which runs `as`, fails). FP arguments DO count toward the number
+  (digit 3 per double), but only signatures with MORE THAN 8 FP arguments die at
+  the FP cap before the encoding ceiling matters — a `long(double*8, long*14)`
+  signature exits `sarcasm -S` 0 and only fails at `as` time on the ceiling. Together
+  with that FP cap, this encoding ceiling is the only signature limit on both
+  architectures — and it is arch-independent (verified identical on x86_64 with
+  a cross assembler) and pre-existing.
+
+- **Entry unpack (transform).** The SHARED machinery — s < 6 copies the dense CC
+  register into the arg's yolo AAPCS register web (x0..x7); s >= 6 loads the incoming
+  word at `[entry_sp + 8*(s-6)]` with `cg.loadInArg` (displacement
+  `layout.total + 8*(s-6)`, patched at render time via node.inArgWord). A pointer
+  straddling the boundary unpacks in both halves (register move + loadInArg) and
+  roots like any pointer argument.
+
+- **AAPCS stack arguments at entry (arm64_frame).** The 9th and later integer-class
+  yolo arguments arrive at `[entry_sp + 8*i]` (arm64 AAPCS places the first stack
+  argument AT sp — no return-address word) — ABOVE the caller's frame, which the
+  bounds check rejects. Their entry-time reads are redirected: a load-like
+  instruction reading `[sp, #frameSize + 8*i]` at the function's DEEPEST sp (or the
+  same argument word at ANY depth — see below) with i < the declared AAPCS
+  stack-argument count is rewritten to a VIRTUAL argument-slot web (the frame-shared
+  yolo band), which the entry unpack seeds from the same incoming fast-CC word —
+  capability lower included, so pointer flow propagates exactly like a register
+  argument. Full-width, word-aligned sub-width (extending — `ldrb [sp, #96]`
+  redirects when 96 is an argument word base, while `ldrb [sp, #97]` falls to the
+  bounds check and rejects) and whole-word pair loads redirect; stores, RMW and
+  NEON forms of the incoming area stay rejected, as do reads beyond the declared
+  arguments, and the shared pointer-flow annotations (`;! load ptr` and family) are
+  rejected on such a read (it is a virtual slot, not real memory). The redirect is
+  DEPTH-AWARE: every sp-based access carries a frame coordinate
+  `coord = off - cumAdj + frameSize` (off the statement's own sp-relative
+  displacement, cumAdj the net sp adjustment tracked up to the statement — `sub sp`
+  lowers, `add sp` raises, pre/post-index writeback pushes/pops count at their
+  architectural value), and an access whose coord is at or above the frame size is
+  an incoming/outgoing-band word at `entry + coord - frameSize` — recognized at
+  ANY depth. So the spelling is NOT tied to one provable frame base: a read before
+  the prologue works (`ldr x10, [sp]` first thing in a 9-argument function with
+  frameSize 16 — coord 16 = band word 0 = argument 9), and a read at a
+  mid-body depth keys by the byte it actually addresses (`ldr x10, [sp, #128]`
+  after `stp x29, x30, [sp, #-96]!` + `sub sp, sp, #32` + `add sp, sp, #24`
+  executes at net -104, so coord = 128 - 104 + 128 = 152 = band word 3 =
+  argument 12 — while the pre-depth-aware pass keyed the same instruction off the
+  plain displacement and read argument 9). At the deepest sp (cumAdj = frameSize)
+  coord is the raw displacement, so every deepest-sp spelling keys exactly as
+  before. A store into a DECLARED SCALAR band word redefines that argument's slot
+  web (the caller's outgoing-window word the argument rode in on — bounded memory
+  the function may lawfully reuse, e.g. as its own outgoing area for a call at a
+  shallower depth); a store into a pointer-class band word rejects fail-closed
+  (a raw store would leave the seeded capability lower stale), and band words past
+  the declared arguments reject (the caller's frame proper). This redirect is still
+  NARROW: it fires only for accesses spelled DIRECTLY against sp. Reads through
+  x29 — the common frame-pointer idiom
+  (`stp x29, x30, [sp, -16]!`; `mov x29, sp`; `ldr x0, [x29, #frameSize + 8*i]`,
+  as real wolfSSL/OpenSSL arm64 asm spells it) — are NOT redirected: x29 is
+  deliberately not a frame base for the incoming-argument probe (only sp is
+  unambiguously the frame; see the sarcasm-rbpgpr-arm shape), so such a read
+  fails the ordinary bounds check ("stack access outside the frame (sp offset
+  ..., frame size ...): ldr x0, [x29, #...]" — verified with a 10-argument
+  signature reading its 9th argument through x29). Reads through any other
+  sp-alias register have no supported spelling either: the alias itself is
+  rejected as a frame escape ("taking address of stack frame is not supported
+  (cannot prove safety): mov x20, sp" — verified). This is strictly narrower
+  than x86_64, which accepts reads through ANY register that parked the entry
+  rsp (the prologue rsp-save map; `movq %rsp,%rbx` + `movq 8(%rbx),%rdi`
+  redirects — verified). Read the 9th+ arguments sp-relative. There is no
+  materialized FP area on arm64:
+  FP/vector instructions can never read a yolo argument (all FP args ride v0..v7),
+  so analyzeFrame returns no yolo base and the transform's FP-fill loop no-ops.
+
+  **The x29 frame-slot keying rule (the fp anchor coordinate).** x29-based
+  frame-slot accesses INSIDE the frame (loads, stores, pairs, sub-width forms,
+  `.alloca` operands — every arm that used to key with the fpOffset assumption)
+  key at `fpAnchorCoord + off`, where the fp anchor coordinate
+  `fpAnchorCoord = frameSize - establishmentDepth + delta` is the frame
+  coordinate (relative to the deepest sp, `entry_sp - frameSize`) of the byte
+  x29 names: an establishment `mov x29, sp` executing at depth D sets
+  `x29 = entry_sp - D` (anchor `frameSize - D`), and `add x29, sp, #imm` at
+  depth D sets `x29 = entry_sp - D + imm` (anchor `frameSize - D + imm`). The
+  anchor is tracked PER-STATEMENT by the same CFG fixpoint that tracks each
+  statement's net sp adjustment (entry state: the synthesized prologue's fp;
+  an establishment redefines it; everything else inherits; a CFG merge keeps
+  equal anchors and POISONS differing ones or a synthesized-vs-body mix; poison
+  stays poison), and `mov sp, x29` leaves it untouched — the reset's own
+  post-reset depth is `frameSize - fpAnchorCoord`, the same value the reset
+  machinery derived as `establishmentDepth - delta`, now expressed through the
+  one anchor both consumers share. Guard rails, all fail-closed clean
+  rejections: an anchor POISONED by conflicting establishments or path
+  divergence ("x29's frame-pointer value is not provably consistent on all
+  paths reaching this instruction (the body's frame-pointer establishments
+  conflict across paths, or a path reaches here without establishing x29), so
+  the frame slot this access names cannot be keyed"); a SYNTHESIZED-ONLY
+  access (the body never establishes x29, so x29 still holds the synthesized
+  prologue's fp — which is derivable, `add x29, sp, layout.fpOff` with
+  `fpOff = layout.total - 16` puts it at `entry_sp - 16`, body coordinate
+  `frameSize - 16`, but no corpus shape relied on that, so the access rejects
+  instead of guessing) ("x29-relative frame-slot accesses require the function
+  to establish its own frame pointer (`mov x29, sp` or
+  `add x29, sp, #imm`), so the frame slot this access names cannot be keyed");
+  plus the
+  pre-existing establishment rejections (conflicting establishments, an
+  unreachable establishment, an unstable feedback loop, and the
+  register-valued `add x29, sp, <reg>` establishment whose delta is not
+  provable). The gcc/clang idioms are corpus-neutral BY CONSTRUCTION: an
+  establishment at the DEEPEST sp gives `fpAnchorCoord = 0` (`mov x29, sp`) or
+  `= imm` (`add x29, sp, #imm`) — exactly the fpOffset the pre-anchor pass
+  keyed with — so every currently-compiling establishment-at-deepest shape
+  keys byte-identically (the sarcasm-fpoff-arm `add`-idiom and
+  sarcasm-subword-frame-arm `fpgcc` shapes pin it). Only a body that
+  establishes x29 and THEN lowers sp further keys differently — and there the
+  fpOffset assumption was silently WRONG: it split the x29 and sp spellings of
+  one physical byte across two slot webs, so the round-4 repro printed stack
+  garbage with no diagnostic; keying at the anchor makes them ONE web
+  (sarcasm-x29-depth-arm-att pins the repro, the consistent-arithmetic
+  variant, and the gcc-idiom mixed-spelling shape; sarcasm-reject-x29-anchor-arm
+  pins the synthesized-only and divergent-establishment rejections). Band
+  reads via x29 STILL reject: the incoming-argument redirect stays sp-direct
+  (x29 is deliberately not a frame base for the incoming-argument probe — the
+  documented round-1/2 limitation, unchanged), so an x29-based access whose
+  coordinate reaches the band fails the bounds check computed on that
+  coordinate.
+
+- **Callsite marshalling (transform).** Mirror image, with the SAME shared
+  machinery: dense words 0..5 move into the CC registers; words 6+ are stored into
+  the outgoing window at `[sp, #8*j]` before the call (`cg.beginStackArgs(N)` /
+  `cg.endStackArgs(N)`, N a multiple of 16 so sp stays 16-aligned at the bl; the
+  window restores right after the call, BEFORE the exception-flag test — the flag
+  rides the w0 result register, which add/sub do not touch). Spill reloads/stores
+  regalloc inserts inside the window are stamped with the shift (node.spillShift)
+  and arm64_render.renderInsn re-bases them, exactly like x86_64. The 9th+
+  integer-class argument's VALUE comes from the body's own outgoing area — keyed
+  `SLOT_BASE + 8*(n-8) + (frameSize - cumAdj(call))` (the compiler-style placement:
+  outgoing argument o at `[sp, #8*o]` relative to the sp the CALL executes at, so
+  the outgoing word's frame coordinate is `8*o + frameSize - cumAdj` — arm64 has no
+  push/pop model or clone bands, but it DOES track each statement's net sp
+  adjustment (the same depth term the frame-coordinate keying uses), so the source
+  resolves against the call's own depth: stores and calls at different depths key
+  different slots, and a call at the function's entry depth sources its outgoing
+  words from the incoming argument band above its frame — a declared argument
+  sources its yolo slot web (the entry unpack seeded it and any body store into the
+  band redefined it, so e.g. a 9-argument asm function that stores 99 at
+  `[sp]` below a `sub sp, sp, #16`, calls, releases the sub, and calls again with
+  42 stored at `[sp]`, forwards 99 then 42 — not 99 twice). A band word PAST the
+  declared arguments is NOT rejected on this callsite-source path: only body-side
+  STORES past the declared arguments reject (the frame rewrite's bounds check —
+  "store into the caller's argument area / outside the frame"; band LOADS of
+  undeclared words reject the same way), while a callsite whose signature needs
+  band words the body never stored keeps the plain above-frame slot key and
+  marshals the undefined web — pre-existing shared behavior, identical to x86_64
+  and unchanged (sarcasm-call-big-arm/mismatch.s compiles on it). At the
+  deepest sp (cumAdj = frameSize) the depth term is 0, so deepest-sp callsites key
+  exactly as before. A stack-resident pointer LOWER word is re-read from the
+  argument's GC root slot via `cg.loadFrameSlot` (fixed frame offset 16 + 8*index),
+  exactly like x86_64.
+
+- **Glue (arm64_glue).** The 2ET generic-entry thunk loads words 6+ from the CC
+  buffer into the same outgoing window (buffer reads are x0-relative, unaffected by
+  the window's `sub sp`; x8 is the dead scratch; the window closes before the
+  exception-flag test). The callsite resolver thunk stashes only the
+  REGISTER-resident words in its hold pool (at most 6 — the whole dense file
+  x2..x7, well within the x20..x25 holds): on the fast path the incoming stack
+  words flow through to the callee IN PLACE (the tail call restores sp to the
+  thunk's entry sp — `bl` pushes no return address, so the incoming words sit
+  exactly where the canonical fast entrypoint expects them, and the getter call
+  touches no stack above its own frame); on the generic buffer-CC path they are
+  read back from `[sp, #total + 8*j]` (total = the thunk's saved-register frame).
+  A pointer straddling the boundary holds the intval and reads the lower from the
+  stack.
 
 #### x86_64: no mid-function stack-pointer movement
 Frame geometry is sound ONLY if every stack access executes with rsp at one known
@@ -1736,25 +1952,52 @@ command line; repeating the same option is harmless.
 Assembly that cannot be proven safe is rejected with a clean `sarcasm: <file>: <msg>`
 error (exit code 1). Current limitations, enforced on both architectures unless noted:- Every function declared `.type NAME, %function` and defined in the file MUST carry a
   signature annotation on its label; an unparseable signature is likewise rejected.
-- On arm64: at most 3 register arguments per function; the fixed x2..x7 arg pairs
-  already cap any 3-argument signature at 6 words, and callsite signatures are bounded
-  the same way (the arm64 callsite thunk's hold pool is also 6). On x86_64 there is NO
-  GPR arity limit: the fast CC packs the first four argument words into rdx,rcx,r8,r9
-  and passes the rest on the stack as densely packed 8-byte slots (a pointer arg
-  occupies two words — one can straddle the r9/stack boundary), and sarcasm marshals
-  the stack words in both directions. At ENTRY, the unpack loads words 4+ read-only
-  from the caller's outgoing-args area (`[rsp + frame + 8 + 8*w]`, remapping them onto
-  the SysV yolo register sequence — e.g. `void(ptr,ptr,size_t)` loads the size_t from
-  `[rsp+8]` into %rdx); the SysV 7th+ integer arguments (read at `8+8i(%rsp)` at
-  entry, directly or through a register that parked the entry `%rsp`) are redirected
-  to argument-slot webs (GPR reads) or a materialized frame area (FP/vector reads)
-  fed from the same incoming words. At a CALLSITE, dense words 0..3 marshal into the
-  CC registers and words 4+ are stored into the outgoing-args area at `8*j(%rsp)`
-  before the call (rsp dropped over them and restored right after), exactly like
-  pizlonated clang; the callsite resolver thunk flows its incoming stack words
-  through to the callee in place on the fast path and reads them back into the CC
-  buffer on the generic path. FP arguments are still bounded on both architectures:
-  at most 8 (xmm0..xmm7 / v0..v7).
+- GPR argument-word MARSHALLING is unbounded on EITHER architecture (FP arguments
+  are bounded at 8: xmm0..xmm7 / v0..v7), but every signature is ultimately
+  bounded by the signature-number encoding that names its entry symbol (see the
+  arm64 stack-words subsection's encoding-ceiling bullet): the number
+  (`1 + Ret + 133*Arg`, sig.luau, one base-11 digit per argument) is a double —
+  exact through 2^53 (14 all-scalar / 13 pointer argument words), still
+  assembling through 19 all-scalar / 18 pointer argument words, and rendered in
+  scientific notation — so the file fails at `as` time — at 1e21 and up;
+  identical on both architectures and pre-existing. The fast CC packs the first argument words
+  densely — x86_64: four into rdx,rcx,r8,r9; arm64: six into x2..x7 (a pointer arg
+  occupies two words — one can straddle the last register's stack boundary) — and
+  passes the rest on the stack as densely packed 8-byte slots, which sarcasm marshals
+  in both directions. At ENTRY, the unpack loads words 4+/6+ read-only from the
+  caller's outgoing-args area (`[rsp + frame + 8 + 8*w]` on x86_64, above the return
+  address; `[sp + frame + 8*w]` on arm64 — no return-address word — remapping them
+  onto the yolo register sequence — e.g. `void(ptr,ptr,size_t)` loads the size_t
+  from `[rsp+8]` into %rdx on x86_64); the SysV 7th+ / AAPCS 9th+ integer arguments
+  (read at `8+8i(%rsp)` on x86_64 — directly or through a register that parked the
+  entry `%rsp` — and at `[sp, #frameSize + 8*i]` on arm64, against the body's
+  frame base at its DEEPEST sp, or the same argument word at any other depth via
+  the tracked net sp adjustment — see the arm64 stack-words subsection;
+  sp-DIRECT reads only on arm64 — x29/alias spellings are neither
+  redirected nor accepted, see the arm64 stack-words subsection) are redirected to argument-slot webs (GPR reads) or a materialized frame
+  area (FP/vector reads; x86_64 only — arm64 FP args always ride v0..v7) fed from
+  the same incoming words. At a CALLSITE, dense words 0..3/0..5 marshal into the CC
+  registers and words 4+/6+ are stored into the outgoing-args area at `8*j(%rsp)` /
+  `[sp, #8*j]` before the call (the stack pointer dropped over them and restored
+  right after), exactly like pizlonated clang; the callsite resolver thunk flows its
+  incoming stack words through to the callee in place on the fast path and reads
+  them back into the CC buffer on the generic path (arm64's hold pool covers at most
+  the six register-resident words — stack words need no hold).
+- arm64 passes unknown/unmodeled mnemonics through to the assembler verbatim
+  (pre-existing leniency; the >3-argument gate removed for #369 used to pre-empt
+  some malformed files earlier, rejecting a wide signature before the body was
+  validated — such files now fail at `as` time instead, or pass through and let
+  the assembler speak).
+- The outgoing stack-argument window and the incoming-word loads are bounded by
+  the add/sub `imm12` encodings (at most 4095, or 4096-multiples via the `lsl
+  #12` form) and `ldr`'s scaled imm12 (displacement at most 32760; deeper frames
+  are a loud error) — fail-closed clean rejections, reachable only with absurd
+  signatures. The immediate-encoding constraint is pre-existing on both
+  architectures (it already bounded x86_64's window); on arm64 the outgoing
+  window itself is NEW (it arrived with #369's stack-argument marshalling — before
+  that, arm64 signatures were rejected above three register arguments and the
+  window could never be reached), so only the encoding bound, not the window,
+  is pre-existing there.
 - Indirect calls: on BOTH architectures a register-indirect call is supported
   when it carries a `;!` callsite signature and its target register's web is a
   known pointer value (`blr xN ;! sig(...)` on arm64 — validateBody delegates

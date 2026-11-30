@@ -52,17 +52,27 @@ Each defined function label carries its Fil-C signature in C style:
     hash: ;! unsigned(ptr)
 
 The signature controls the internal calling convention: non-FP arguments
-pack densely into GPRs (x86_64 `%rdx,%rcx,%r8,%r9` — further argument
-words travel on the stack and are marshalled both ways, so signatures
-are not arity-limited there; arm64 packs into six registers and keeps
-its 3-argument/6-word limit), `float`/`double` arguments pass in
-`%xmm0`-`%xmm7` (arm64 `v0`-`v7`) in declaration order among the FP
-arguments, and a `float`/`double` result returns in `%xmm0`/`v0`. `ptr`
-is the pointer type; `long double` and vector types are rejected. On
-x86_64, SysV stack arguments (the 7th and later integer-class
-arguments, read at `8+8i(%rsp)` at entry — directly, or through a
-register that parked the entry `%rsp` with `movq %rsp,%reg` /
-`leaq 0(%rsp),%reg`) are redirected to argument slots fed from the
+pack densely into GPRs (x86_64 `%rdx,%rcx,%r8,%r9`, arm64 `x2`-`x7` —
+further argument words travel on the stack as densely packed slots and
+are marshalled both ways on BOTH architectures, so GPR arity is not
+capped at marshalling time; signatures are still ultimately bounded by
+the signature-number encoding that names the entry symbol — the number
+`1 + Ret + 133*Arg` (sig.luau, one base-11 digit per argument) is a
+double: past 2^53 it stops round-tripping, and at 1e21 and up it
+renders in scientific notation and the file fails to assemble (~19
+all-scalar / 18 pointer argument words, identically on both
+architectures)), `float`/`double` arguments pass in `%xmm0`-`%xmm7`
+(arm64 `v0`-`v7`) in declaration order among the FP arguments (at most
+8), and a `float`/`double` result returns in `%xmm0`/`v0`. `ptr`
+is the pointer type; `long double` and vector types are rejected. SysV
+(x86_64) and AAPCS (arm64) stack arguments — the 7th/9th and later
+integer-class arguments, read at `8+8i(%rsp)` on x86_64 (directly, or
+through a register that parked the entry `%rsp` with `movq %rsp,%reg` /
+`leaq 0(%rsp),%reg`) and at `[sp, #frameSize + 8*i]` on arm64 (sp-direct
+reads only — at the frame base's deepest sp, or at any other depth via the
+pass's tracked net sp adjustment; reads through `x29` or any other sp-alias
+register are not redirected: the former fail the bounds check, the latter are
+rejected as frame escapes) — are redirected to argument slots fed from the
 incoming words.
 
 ### Pointer annotations
@@ -727,7 +737,13 @@ file-wide canonical table from there:
   virtualized into register-allocated locals with compile-time bounds —
   the 128-byte SysV red zone is legal. Accesses
   outside the frame, caller-argument-area writes, and taking the frame's
-  address are rejected. The one x86_64 exception: when the FIXED frame's
+  address are rejected. On arm64 an x29-based frame-slot access keys at
+  `fpAnchorCoord + off` (`fpAnchorCoord = frameSize - establishmentDepth +
+  delta`, tracked per-statement from the body's own `mov x29, sp` /
+  `add x29, sp, #imm` — establishment-at-deepest-sp shapes key exactly as
+  before, non-deepest ones key the byte x29 truly names, and conflicting,
+  divergent, or synthesized-only anchors reject fail-closed); incoming-band
+  reads through `x29` still reject (the redirect stays sp-direct). The one x86_64 exception: when the FIXED frame's
   address escapes (a `lea` computes an address inside the frame and the
   pointer can leave the function), the whole frame ABOVE the outgoing
   stack-argument band is promoted to a garbage-collected region — its slots

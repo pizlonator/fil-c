@@ -1142,6 +1142,55 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 		-- fctx is in scope: it is created before this definition and fully
 		-- populated long before the marshal runs.
 		local key = framePass.SLOT_BASE + 8 * (n - cc.yoloRegCount)
+		-- ARM64 DEPTH-AWARE OUTGOING-WORD RESOLUTION. The arm64 frame pass tracks
+		-- every statement's net sp adjustment (arm64_frame's cumAdj) and exposes
+		-- the depth term through the yolo context it returns (yolo.stackBase(stmt)
+		-- = frameSize - cumAdj(stmt) — the statement's net sp elevation above the
+		-- deepest sp). The call executes at ITS OWN depth, so the callee's stack
+		-- word w (o = n - cc.yoloRegCount 0-based) sits at frame coordinate
+		-- 8*o + stackBase(stmt) — not the plain 8*o. At the deepest sp
+		-- (cumAdj = frameSize) the term is 0: the arm64 callsite keys are
+		-- identical to the pre-depth-aware pass. x86_64's yolo info (x86_64_frame's
+		-- 5th return) carries NO stackBase, so `base` stays 0 there and every
+		-- x86_64 key — and byte of emitted output — is unchanged. When the
+		-- coordinate resolves at or above the frame size, the word sits in the
+		-- caller's INCOMING stack-argument band (entry + coord - frameSize): a
+		-- DECLARED incoming argument sources its yolo slot web (mirroring the
+		-- frame rewrite's band-read redirect; the entry unpack seeds the web and
+		-- the body's band stores redefine it, so the call sees exactly the memory
+		-- content the callee would read — e.g. a 9-argument function that stores
+		-- 42 into its own argument-9 word and then calls at its entry depth
+		-- forwards 42), while a word past the declared arguments keeps the plain
+		-- above-frame slot key (SLOT_BASE + coord) — an unstored outgoing word
+		-- there marshals an undefined web, exactly as the plain key did. Only
+		-- the body-side STORES to such words reject (the frame rewrite's bounds
+		-- check — "store into the caller's argument area / outside the frame";
+		-- band LOADS of undeclared words reject the same way): this
+		-- callsite-source path never rejects, pre-existing shared behavior,
+		-- identical to x86_64.
+		local yctx = fctx and fctx.yolo
+		if yctx and yctx.stackBase and stmt then
+			local sb = yctx.stackBase(stmt)
+			if sb then
+				local ocoord = 8 * (n - cc.yoloRegCount) + sb
+				if ocoord >= fctx.frameSize then
+					local d = ocoord - fctx.frameSize
+					if d % 8 == 0 then
+						local i = d / 8
+						local bandArg = nil
+						local ord = 0
+						for kk, ty in sigDesc.argTypes do
+							if not isFp(ty) then
+								if ord == cc.yoloRegCount + i then bandArg = kk break end
+								ord += 1
+							end
+						end
+						if bandArg then return framePass.yoloSlotNum(i) end
+					end
+				end
+				key = key + sb
+			end
+		end
 		if stmt and not stmt.x86_prologue then
 			local d = stmt.x86_depth
 			if d ~= nil and type(d) ~= "table" and d ~= "dyn"
