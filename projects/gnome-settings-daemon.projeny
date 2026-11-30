@@ -1,0 +1,318 @@
+URL: https://download.gnome.org/sources/gnome-settings-daemon/46/gnome-settings-daemon-46.0.tar.xz 2fbcaf6311f54e031bede6f16ba5641ca33dc4939be8bda4ee417517d05e3d12
+Origname: gnome-settings-daemon-46.0
+Name: gnome-settings-daemon
+
+    gnome-settings-daemon 46.0 (the GNOME session daemon: the per-plugin
+    /usr/libexec/gsd-* daemons).  Built for three things the pizlonated
+    desktop was missing: (1) the org.gnome.settings-daemon.plugins.power +
+    plugins.media-keys GSettings schemas, which gnome-control-center's
+    power/keyboard panels open and which had to be vendored until now
+    (commit cda6247b37fa) -- gsd now provides them canonically, together
+    with peripherals, plugins.color, plugins.xsettings and the
+    org.gnome.settings-daemon.enums.xml generated from data/gsd-enums.h;
+    (2) gsd-media-keys, whose relocatable custom-keybinding schema backs
+    the Super-T "open a terminal" binding (seeded as a dconf system db by
+    build_postlc5_chroot_setup_scripts_for_gdm.sh -- relocatable schemas
+    cannot be set through a gschema.override); and (3) the notification
+    daemons (gsd-power et al) that talk to org.freedesktop.Notifications.
+    gsd installs its own /etc/xdg/autostart/org.gnome.SettingsDaemon.*.desktop
+    entries (Real ones for enabled plugins, Hidden dummies for disabled
+    ones), so no vendored autostart files are needed; the plugins register
+    on the session bus gnome-session creates.
+    Meson options: -Dalsa=false (no ALSA in the pizlonated chroot; the
+    assert claiming otherwise is dropped -- media-keys' volume control
+    rides libpulse through the gvc subproject, built with the same option),
+    -Dcups=false -Dsmartcard=false -Dwwan=false (no cups/mm-glib .pc),
+    -Dsystemd=false (elogind, no libsystemd); network_manager, colord,
+    gudev, wayland stay enabled (libnm/colord/gudev/gdk-wayland are all
+    present).  libgvc builds as the meson subproject shipped in the
+    tarball's subprojects/gvc (no network fetch needed).
+    Fil-C fixes (see the patch): #1 gtk+-x11-3.0 is required:false -- the
+    pizlonated gtk3 is built targets=broadway,wayland (no gtk+-x11-3.0.pc,
+    no gdk/gdkx.h); plugins/common only consumes the dependency when found,
+    and the X11-only code is guarded on GDK_WINDOWING_X11 (gsd-input-helper.c,
+    gpm-common.c's X screensaver helpers, gsd-keyboard-manager.c's bell)
+    following the libcanberra port precedent; #2 the wacom plugin is forced
+    off (gsd 46.0 auto-enables it on non-s390 Linux with no option and
+    hard-requires libwacom.pc, absent here); #3 the xsettings plugin is
+    disabled (its main.c hardcodes gdk_set_allowed_backends ("x11"), which
+    cannot initialize against an X11-less gtk3; the session reads
+    GtkSettings from GSettings); #4 plugins/sharing links libelogind for
+    sd_pid_get_user_unit when libsystemd is missing (elogind's sd-login is
+    a drop-in and always fails there, leaving the manager unmanaged).
+    gsd's `gnome.post_install (glib_compile_schemas: true)` recompiles the
+    schema db at install time, so the build script removes the leftover
+    g-c-c/gnome-shell vendored copies of the four gsd schemas first (the
+    dedup that used to live in those two packages).
+diff --git a/gnome-settings-daemon/meson.build b/gnome-settings-daemon/meson.build
+--- a/gnome-settings-daemon/meson.build
++++ b/gnome-settings-daemon/meson.build
+@@ -74,7 +74,16 @@
+     '-Wno-sign-compare',
+     '-Wpointer-arith',
+     '-DGLIB_VERSION_MIN_REQUIRED=' + glib_version_def,
+-    '-DGLIB_VERSION_MAX_ALLOWED=' + glib_version_def,
++    # Fil-C: upstream caps MAX_ALLOWED at the glib_min_version (2.70), but
++    # the pizlonated glib's GType is a pointer and G_DEFINE_TYPE only
++    # routes through the pointer-safe g_once_init_enter_pointer/
++    # g_once_init_leave_pointer when GLIB_VERSION_MAX_ALLOWED >= 2.80
++    # (gobject/gtype.h gate) -- with the classic gsize-based once-init
++    # every G_DEFINE_TYPE in the plugins fails to compile with
++    # "incompatible integer to pointer conversion returning 'gsize' from a
++    # function with result type 'GType'".  House pattern (same fix as every
++    # other glib consumer in this port).
++    '-DGLIB_VERSION_MAX_ALLOWED=GLIB_VERSION_2_80',
+   ]
+
+   compiler_flags = cc.get_supported_arguments(test_cflags)
+@@ -98,7 +107,13 @@
+ gnome_desktop_dep = dependency('gnome-desktop-3.0', version: '>= 3.37.1')
+ gsettings_desktop_dep = dependency('gsettings-desktop-schemas', version: '>= 46.beta')
+ gtk_dep = dependency('gtk+-3.0', version: '>= 3.15.3')
+-gtk_x11_dep = dependency('gtk+-x11-3.0')
++# Fil-C: the pizlonated gtk3 (3.24.52) is built with targets=broadway,wayland
++# -- there is no X11 backend and no gtk+-x11-3.0.pc in the chroot.  Only
++# plugins/common asks for it, and its meson.build guards the not-found
++# dependency now (the X11-only code in plugins/common is guarded on
++# GDK_WINDOWING_X11, mirroring the libcanberra port precedent), so make it
++# optional instead of aborting meson setup.
++gtk_x11_dep = dependency('gtk+-x11-3.0', required: false)
+ gweather_dep = dependency('gweather4')
+ libcanberra_gtk_dep = dependency('libcanberra-gtk3')
+ libgeoclue_dep = dependency('libgeoclue-2.0', version: '>= 2.3.1')
+@@ -122,8 +137,11 @@
+ m_dep = cc.find_library('m')
+
+ # ALSA integration (default enabled)
++# Fil-C: dropped the "ALSA is not optional on Linux platforms" assert --
++# Pizlix builds with -Dalsa=false (the pizlonated chroot has no ALSA
++# headers or libasound.so; media-keys' volume control rides libpulse
++# through the gvc subproject, which receives the same alsa option below).
+ enable_alsa = get_option('alsa')
+-assert(enable_alsa or not host_is_linux, 'ALSA is not optional on Linux platforms')
+
+ libgvc = subproject(
+   'gvc',
+@@ -157,11 +175,12 @@
+ config_h.set10('HAVE_WAYLAND', enable_wayland)
+
+ # wacom (disabled for s390/s390x and non Linux platforms)
+-enable_wacom = host_is_linux_not_s390
+-if enable_wacom
+-  assert(enable_gudev, 'GUDev support is required for wacom support.')
+-  libwacom_dep = dependency('libwacom', version: '>= 0.7')
+-endif
++# Fil-C: gsd 46.0 has no meson option for the wacom plugin -- it is
++# auto-enabled on every non-s390 Linux and hard-requires libwacom.pc, which
++# the pizlonated chroot does not ship (and QEMU VMs have no Wacom tablet).
++# Force the plugin off; plugins/meson.build already skips disabled plugins
++# and installs a Hidden dummy autostart file for them.
++enable_wacom = false
+ config_h.set10('HAVE_WACOM', enable_wacom)
+
+ # smartcard section
+diff --git a/gnome-settings-daemon/plugins/common/gsd-input-helper.c b/gnome-settings-daemon/plugins/common/gsd-input-helper.c
+--- a/gnome-settings-daemon/plugins/common/gsd-input-helper.c
++++ b/gnome-settings-daemon/plugins/common/gsd-input-helper.c
+@@ -22,7 +22,15 @@
+ #include <string.h>
+
+ #include <gdk/gdk.h>
++/* Fil-C: the pizlonated gtk3 is built with targets=broadway,wayland, so
++   gdk/gdkx.h does not exist here; guard the X11-only display helpers below
++   on GDK_WINDOWING_X11 (defined by gdkconfig.h when the X11 backend is
++   compiled in) and degrade to a NULL device node on wayland -- the callers
++   treat that as "unknown device" (the libcanberra port precedent).  The
++   plain X11 client headers stay unguarded: libX11/libXi are in the chroot. */
++#ifdef GDK_WINDOWING_X11
+ #include <gdk/gdkx.h>
++#endif
+
+ #include <sys/types.h>
+ #include <X11/Xatom.h>
+@@ -33,6 +41,7 @@
+ char *
+ xdevice_get_device_node (int deviceid)
+ {
++#ifdef GDK_WINDOWING_X11
+         Atom           prop;
+         Atom           act_type;
+         int            act_format;
+@@ -76,4 +85,7 @@
+ out:
+         XFree (data);
+         return NULL;
++#else /* !GDK_WINDOWING_X11 */
++        return NULL;
++#endif /* GDK_WINDOWING_X11 */
+ }
+diff --git a/gnome-settings-daemon/plugins/common/meson.build b/gnome-settings-daemon/plugins/common/meson.build
+--- a/gnome-settings-daemon/plugins/common/meson.build
++++ b/gnome-settings-daemon/plugins/common/meson.build
+@@ -17,11 +17,19 @@
+
+ deps = plugins_deps + [
+   gnome_desktop_dep,
+-  gtk_x11_dep,
+   x11_dep,
+   dependency('kbproto'),
+   dependency('xi')
+ ]
++
++# Fil-C: gtk+-x11-3.0 is required:false (the pizlonated gtk3 has no X11
++# backend), so only pull it into the dependency list when it was actually
++# found.  Nothing in libcommon needs X11-only gtk symbols: the gdk/gdkx.h
++# users in gsd-input-helper.c are guarded on GDK_WINDOWING_X11, and the
++# plain X11 client headers it still uses come from x11_dep + xi.
++if gtk_x11_dep.found()
++  deps += gtk_x11_dep
++endif
+
+ ldflags = []
+ if host_is_darwin
+diff --git a/gnome-settings-daemon/plugins/keyboard/gsd-keyboard-manager.c b/gnome-settings-daemon/plugins/keyboard/gsd-keyboard-manager.c
+--- a/gnome-settings-daemon/plugins/keyboard/gsd-keyboard-manager.c
++++ b/gnome-settings-daemon/plugins/keyboard/gsd-keyboard-manager.c
+@@ -34,7 +34,13 @@
+ #include <glib.h>
+ #include <glib/gi18n.h>
+ #include <gdk/gdk.h>
++/* Fil-C: the pizlonated gtk3 is built with targets=broadway,wayland, so
++   gdk/gdkx.h does not exist; the bell below is an X11-only feature and is
++   guarded on GDK_WINDOWING_X11 (the wayland check in apply_bell already
++   returns early).  */
++#ifdef GDK_WINDOWING_X11
+ #include <gdk/gdkx.h>
++#endif
+ #include <gtk/gtk.h>
+
+ #include "gnome-settings-bus.h"
+@@ -134,6 +140,16 @@
+ static void
+ apply_bell (GsdKeyboardManager *manager)
+ {
++        if (gnome_settings_is_wayland ())
++                return;
++
++        /* Fil-C: the pizlonated gtk3 has no X11 backend, so gdk/gdkx.h does
++           not exist here.  The bell parameters are set through
++           XChangeKeyboardControl, which only exists on an X11 display;
++           with GDK_WINDOWING_X11 undefined there is no X display to talk
++           to, so compile the body out entirely (the XKeyboardControl type
++           comes from gdkx.h's Xlib include). */
++#ifdef GDK_WINDOWING_X11
+         GdkDisplay      *gdisplay;
+ 	GSettings       *settings;
+         XKeyboardControl kbdcontrol;
+@@ -144,9 +160,6 @@
+         GsdBellMode      bell_mode;
+         int              click_volume;
+
+-        if (gnome_settings_is_wayland ())
+-                return;
+-
+         gdisplay = gdk_display_get_default ();
+
+         g_debug ("Applying the bell settings");
+@@ -178,6 +191,7 @@
+
+         XSync (GDK_DISPLAY_XDISPLAY (gdk_display_get_default ()), FALSE);
+         gdk_x11_display_error_trap_pop_ignored (gdisplay);
++#endif /* GDK_WINDOWING_X11 */
+ }
+
+ static void
+diff --git a/gnome-settings-daemon/plugins/meson.build b/gnome-settings-daemon/plugins/meson.build
+--- a/gnome-settings-daemon/plugins/meson.build
++++ b/gnome-settings-daemon/plugins/meson.build
+@@ -52,6 +52,14 @@
+   disabled_plugins += ['print-notifications']
+ endif
+
++# Fil-C: the xsettings plugin cannot run on Pizlix at all: its main.c
++# hardcodes `#define GDK_BACKEND "x11"` (daemon-skeleton-gtk.h then calls
++# gdk_set_allowed_backends ("x11")), and the pizlonated gtk3 has no X11
++# backend, so the daemon would fail GDK initialization before reaching any
++# code path.  Ship the Hidden dummy autostart stub instead (the session
++# reads its GtkSettings straight from GSettings on wayland).
++disabled_plugins += ['xsettings']
++
+ # Specify futher required units, 'before' or 'after' may be specified if ordering is needed
+ plugin_gate_units = {
+     'xsettings': [
+diff --git a/gnome-settings-daemon/plugins/power/gpm-common.c b/gnome-settings-daemon/plugins/power/gpm-common.c
+--- a/gnome-settings-daemon/plugins/power/gpm-common.c
++++ b/gnome-settings-daemon/plugins/power/gpm-common.c
+@@ -27,8 +27,16 @@
+ #include <math.h>
+ #include <glib.h>
+ #include <glib/gi18n.h>
++/* Fil-C: the pizlonated gtk3 has no X11 backend, so gdk/gdkx.h does not
++   exist; the two X screensaver helpers below are guarded on
++   GDK_WINDOWING_X11 and become no-ops on wayland (the screensaver timeouts
++   there belong to the wayland compositor).  dpms.h is a plain X11 client
++   header, but it needs the Xlib types (Display/Bool/Status) that
++   gdk/gdkx.h normally pulls in, so it is guarded the same way. */
++#ifdef GDK_WINDOWING_X11
+ #include <gdk/gdkx.h>
+ #include <X11/extensions/dpms.h>
++#endif
+ #include <canberra-gtk.h>
+
+ #define GNOME_DESKTOP_USE_UNSTABLE_API
+@@ -225,6 +233,7 @@
+ static gboolean
+ disable_builtin_screensaver (gpointer unused)
+ {
++#ifdef GDK_WINDOWING_X11
+         int current_server_timeout, current_server_interval;
+         int current_prefer_blank,   current_allow_exp;
+         int desired_server_timeout, desired_server_interval;
+@@ -276,6 +285,7 @@
+
+                 XSync (GDK_DISPLAY_XDISPLAY (gdk_display_get_default ()), FALSE);
+         }
++#endif /* GDK_WINDOWING_X11 */
+
+         return TRUE;
+ }
+@@ -289,10 +299,12 @@
+         /* Make sure that Xorg's DPMS extension never gets in our
+          * way. The defaults are now applied in Fedora 20 from
+          * being "0" by default to being "600" by default */
++#ifdef GDK_WINDOWING_X11
+         gdk_x11_display_error_trap_push (gdk_display_get_default ());
+         if (DPMSQueryExtension(GDK_DISPLAY_XDISPLAY (gdk_display_get_default ()), &dummy, &dummy))
+                 DPMSSetTimeouts (GDK_DISPLAY_XDISPLAY (gdk_display_get_default ()), 0, 0, 0);
+         gdk_x11_display_error_trap_pop_ignored (gdk_display_get_default ());
++#endif /* GDK_WINDOWING_X11 */
+         id = g_timeout_add_seconds (XSCREENSAVER_WATCHDOG_TIMEOUT,
+                                     disable_builtin_screensaver,
+                                     NULL);
+diff --git a/gnome-settings-daemon/plugins/sharing/meson.build b/gnome-settings-daemon/plugins/sharing/meson.build
+--- a/gnome-settings-daemon/plugins/sharing/meson.build
++++ b/gnome-settings-daemon/plugins/sharing/meson.build
+@@ -5,9 +5,21 @@
+
+ deps = plugins_deps + [
+   gio_unix_dep,
+-  libnotify_dep,
+-  libsystemd_dep
++  libnotify_dep
+ ]
++
++# Fil-C: Pizlix is an elogind system (no libsystemd.pc, so with
++# -Dsystemd=false libsystemd_dep is not found).  gsd-sharing-manager.c's
++# only libsystemd use is sd_pid_get_user_unit() from sd-login.h, which
++# libelogind ships as a drop-in (its .pc already adds
++# -I/usr/include/elogind, where <systemd/sd-login.h> lives): on elogind the
++# call always fails, leaving the manager unmanaged -- the systemd-managed
++# StartUnit/StopUnit path is dead code here.
++if libsystemd_dep.found()
++  deps += libsystemd_dep
++else
++  deps += dependency('libelogind')
++endif
+
+ if enable_network_manager
+   deps += libnm_dep
