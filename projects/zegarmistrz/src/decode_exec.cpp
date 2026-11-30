@@ -48,12 +48,10 @@
 #include "mem.h"
 #include "syscall.h"
 
+
 // --- engine-wide, taint-free state (moved out of the former anonymous
 // namespaces; shared verbatim by both Engine instantiations) ------
 namespace {
-// Magic client-request call target (see zegarmistrz.txt: poisoning).
-static const uint64_t kMagicAddr = 0x1410141014101410ULL;
-
 thread_local ZydisDecoder t_decoder;
 
 thread_local bool t_decoder_init = false;
@@ -92,24 +90,6 @@ constexpr size_t kDecCacheSize = 1u << kDecCacheBits;
 // creation).  4K slots are enough: the working set of even a hot loop over
 // hundreds of functions fits, and misses only cost a full Zydis decode.
 thread_local DecCacheEntry* t_dec_cache = nullptr;
-
-// zegarmistrz presence (see cpuid.txt): guests detect us via the CPUID
-// hypervisor convention — CPUID.1:ECX bit 31 ("hypervisor present", which
-// real silicon reserves as zero) plus the software-reserved hypervisor leaf
-// range 0x40000000-0x4000FFFF, where leaf 0x40000000 reports the max
-// hypervisor leaf in EAX and the 12-byte vendor signature "Zegarmistrz\0"
-// in EBX:ECX:EDX. Our leaves shadow the host's, so guests never see the
-// host hypervisor's signature through us; undefined leaves in the range
-// read as zero.
-static const unsigned kZegHypLeafBase = 0x40000000;
-
-static const unsigned kZegHypLeafEnd = 0x40010000;
-
-static const unsigned kZegSigEbx = 0x6167655Au; // "Zega"
-
-static const unsigned kZegSigEcx = 0x73696D72u; // "rmis"
-
-static const unsigned kZegSigEdx = 0x007A7274u; // "trz\0"
 
 // === dispatcher / loop / core dump ==========================================
 
@@ -1227,7 +1207,96 @@ struct Engine {
         return v.v;
     }
 
+    // === section-label host calls ==========================================
+    //
+    // Guest modules request host services with LABELED instructions instead
+    // of a magic call target: next to the instruction that carries the
+    // request sits a 4-byte back-reference in an ELF section named
+    // ".zegarmistrz_<request>" (emitted by include/zegarmistrz.h; scanned by
+    // zeg_sections.cpp, which fills the Emulator registry this dispatch
+    // reads). The labeled instruction itself is a no-op (a `movq %qN,%qN`
+    // self-move, or the `xorl %kN,%kN` self-xor for is-in), so native
+    // execution is unaffected; under the emulator, executing it fires the
+    // request. Guests without any labeled module never touch this code:
+    // every hook is gated on emu->has_specials (a relaxed atomic that is
+    // false until some module registers a label).
+
+    // Registry lookup by instruction RIP. Copies the hit into *out and
+    // returns true: the registry mutex is released before the request
+    // fires, so the caller must not hold on to registry-internal pointers
+    // (a concurrent dlopen/dlclose may replace the vector's contents).
+    static bool zeg_lookup(CPU* cpu, uint64_t rip, Emulator::ZegSpecial* out) {
+        if (!cpu->emu->has_specials.load(std::memory_order_relaxed))
+            return false;
+        std::lock_guard<std::mutex> l(cpu->emu->zeg_mu);
+        const std::vector<Emulator::ZegSpecial>& v = cpu->emu->zeg_specials;
+        size_t lo = 0, hi = v.size();
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (v[mid].addr < rip)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        if (lo >= v.size() || v[lo].addr != rip)
+            return false;
+        *out = v[lo];
+        return true;
+    }
+
+    // Fire a multi-argument group at its LAST labeled instruction: read
+    // every pre-resolved argument register (registration decoded them from
+    // the group's self-moves) and issue the request. zeg_history_pc is this
+    // firing instruction's PC (set pre-advance at exec_one entry), which is
+    // what the poison-history trails record as the poisoning call site.
+    static void zeg_fire_group(CPU* cpu, const Emulator::ZegSpecial& sp) {
+        uint64_t args[3] = {0, 0, 0};
+        for (uint32_t i = 0; i < sp.arity && i < 3; i++)
+            args[i] = cpu->gpr[sp.regs[i]].val;
+        zeg_fire_request(cpu, sp.kind, args);
+    }
+
+    // A MOV executed: is it one of ours? Only the exact labeled shape (a
+    // register==register self-move) can be, and the registry decides by
+    // RIP. Returns true when the instruction was a labeled one (the caller
+    // still runs the ordinary no-op move + RIP advance afterwards -- the
+    // self-move's architectural effect is exact either way).
+    static bool zeg_mov_special(CPU* cpu, const Dec& d) {
+        if (d.ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
+            d.ops[1].type != ZYDIS_OPERAND_TYPE_REGISTER ||
+            d.ops[0].reg.value != d.ops[1].reg.value)
+            return false;
+        Emulator::ZegSpecial sp;
+        if (!zeg_lookup(cpu, cpu->rip, &sp))
+            return false;
+        if (sp.kind == Emulator::ZEG_REQ_DEC) {
+            // Declassify: the whole GPR loses its taint (the value is
+            // untouched -- the self-move is a no-op). The defensive
+            // re-check just keeps registration and decode in agreement.
+            int idx, size, shift;
+            if (reg_to_gpr(d.ops[0].reg.value, idx, size, shift) &&
+                idx == (int)sp.regs[0])
+                cpu->gpr[idx].taint.clear();
+            return true;
+        }
+        if (sp.kind == Emulator::ZEG_REQ_POISON_RANGE ||
+            sp.kind == Emulator::ZEG_REQ_UNPOISON_RANGE) {
+            // Multi-argument requests are N consecutive self-moves per
+            // invocation and fire exactly once, at the group's last slot.
+            if (sp.slot + 1 == sp.arity)
+                zeg_fire_group(cpu, sp);
+            return true;
+        }
+        return false; // is-in labels live on the self-xor, not a move
+    }
+
     static void exec_mov(CPU* cpu, const Dec& d) {
+        // Section-label host calls: a labeled self-move fires its request
+        // (declassify / poison / unpoison) and then falls through to the
+        // exact no-op move below. Gated on has_specials so guests without
+        // labeled modules pay only one relaxed atomic load here.
+        if (cpu->emu->has_specials.load(std::memory_order_relaxed))
+            zeg_mov_special(cpu, d);
         Val s = op_load(cpu, d, 1);
         op_store(cpu, d, 0, s);
         cpu->rip = next_rip(cpu, d);
@@ -1437,6 +1506,23 @@ struct Engine {
         }
         case ZYDIS_MNEMONIC_XOR: {
             if (is_zero_idiom) {
+                // The labeled is-in self-xor (.zegarmistrz_is_in): instead
+                // of the hardware zero, the emulator produces 1 -- that is
+                // how is_in_zegarmistrz() reports presence (the same
+                // instruction natively is a plain xor and yields 0). Flags
+                // are computed from the produced result; op_store's 32-bit
+                // view zero-extends, so the full GPR reads exactly 1.
+                Emulator::ZegSpecial sp;
+                if (cpu->emu->has_specials.load(std::memory_order_relaxed) &&
+                    zeg_lookup(cpu, cpu->rip, &sp) &&
+                    sp.kind == Emulator::ZEG_REQ_IS_IN) {
+                    flags_logic(cpu, w, 1);
+                    out.v = 1;
+                    out.taint.clear();
+                    op_store(cpu, d, 0, out);
+                    cpu->rip = next_rip(cpu, d);
+                    return;
+                }
                 flags_logic(cpu, w, 0);
                 flags_clear(cpu);
                 out.v = 0;
@@ -2162,33 +2248,14 @@ struct Engine {
 // === control flow / strings / system ========================================
 
 
-// Poison client request via magic call target.
-    static void handle_magic_call(CPU* cpu, const Dec& d) {
-        // Convention: ((uint64_t(*)(uint64_t, void*, size_t, uint64_t))magic)(
-        //     op, ptr, size, flags)
-        // op 0 = no-op/query (returns 0), op 1 = poison with flags as a direct
-        // POISON_* bitmask (e.g. (1,ptr,size,1) poisons cannot-load only),
-        // op 2 = unpoison. Returns 0 in RAX.
-        uint64_t op = cpu->gpr[ZG_RDI].val;
-        uint64_t ptr = cpu->gpr[ZG_RSI].val;
-        uint64_t size = cpu->gpr[ZG_RDX].val;
-        uint64_t flags = cpu->gpr[ZG_RCX].val;
-        uint64_t ret = mem_client_request(cpu->emu, cpu, op, ptr, size, flags);
-        cpu->gpr[ZG_RAX].val = ret;
-        cpu->gpr[ZG_RAX].taint.clear();
-        // CALL semantics without touching the stack: RIP advances past CALL.
-        cpu->rip = next_rip(cpu, d);
-    }
-
     static void exec_call(CPU* cpu, const Dec& d) {
         // Far calls (ptr operands) are unsupported.
         if (d.ops[0].type == ZYDIS_OPERAND_TYPE_POINTER)
             guest_error(cpu, "far call unsupported");
+        // Resolve the target BEFORE pushing: an rsp-relative indirect call
+        // (`call *N(%rsp)`, the tail-call idiom) reads its target through
+        // the CALLER's RSP, so the push must not happen first.
         uint64_t target = branch_target(cpu, d, 0);
-        if (target == kMagicAddr) {
-            handle_magic_call(cpu, d);
-            return;
-        }
         push64(cpu, next_rip(cpu, d));
         cpu->rip = target;
     }
@@ -2547,31 +2614,23 @@ struct Engine {
         unsigned leaf = (unsigned)cpu->gpr[ZG_RAX].val;
         unsigned sub = (unsigned)cpu->gpr[ZG_RCX].val;
         unsigned a = 0, b = 0, c = 0, e = 0;
-        if (leaf >= kZegHypLeafBase && leaf < kZegHypLeafEnd) {
-            // Our own hypervisor leaves: never pass through to the host, so the
-            // host hypervisor's leaves (and signature) never leak. Leaf
-            // 0x40000000 is the vendor leaf; every other leaf in the range is
-            // undefined and reads as zero.
-            if (leaf == kZegHypLeafBase) {
-                a = kZegHypLeafBase; // max hypervisor leaf == the vendor leaf
-                b = kZegSigEbx;
-                c = kZegSigEcx;
-                e = kZegSigEdx;
-            }
-        } else {
-            __cpuid_count(leaf, sub, a, b, c, e);
-            // Phase 2 implements EVEX/AVX512 + AES/SHA/VAES/VPCLMUL/GFNI/FMA/F16C, so
-            // report host features truthfully. Still hide AMX (tile) state, CET, and
-            // UINTR, which the interpreter does not model (clean errors if used).
-            if (leaf == 7 && sub == 0) {
-                b &= ~((1u << 24) | (1u << 25)); // AMX-BF16, AMX-TILE
-                e &= ~((1u << 3) | (1u << 4) | (1u << 5)); // AMX-INT8, AVX-VNNI-INT8, AMX-FP16
-            }
-            if (leaf == 7 && sub == 1) {
-                a &= ~((1u << 3) | (1u << 4) | (1u << 5) | (1u << 21) | (1u << 22)); // AMX-FP16, HRESET, UINTR, CET...
-            }
-            if (leaf == 1)
-                c |= 1u << 31; // hypervisor present (cpuid.txt: guests check this first)
+        // Full passthrough: the emulator reports exactly what the host CPU
+        // reports, hypervisor leaves included (the host hypervisor's own
+        // signature shows through -- a guest can tell it is emulated by the
+        // labeled is-in instruction, not by a fake CPUID identity). The one
+        // deliberate lie is the feature masking below: we hide what the
+        // interpreter cannot EXECUTE (state it does not model would corrupt
+        // the guest), which is a capability report, not an identity claim.
+        __cpuid_count(leaf, sub, a, b, c, e);
+        // Hide AMX (tile) state, CET, and UINTR, which the interpreter does
+        // not model (clean errors if used). AVX-VNNI-INT8 and HRESET are in
+        // the same boat.
+        if (leaf == 7 && sub == 0) {
+            b &= ~((1u << 24) | (1u << 25)); // AMX-BF16, AMX-TILE
+            e &= ~((1u << 3) | (1u << 4) | (1u << 5)); // AMX-INT8, AVX-VNNI-INT8, AMX-FP16
+        }
+        if (leaf == 7 && sub == 1) {
+            a &= ~((1u << 3) | (1u << 4) | (1u << 5) | (1u << 21) | (1u << 22)); // AMX-FP16, HRESET, UINTR, CET...
         }
         cpu->gpr[ZG_RAX].val = a;
         cpu->gpr[ZG_RBX].val = b;
@@ -12454,8 +12513,7 @@ struct Engine {
         ZydisMnemonic m = d.insn.mnemonic;
         // 1. Branch family: CTRL dependencies are the existing cannot-branch
         //    checks (flags_taint on Jcc/JCXZ/LOOP, branch_target on indirect
-        //    JMP/CALL/RET). This also keeps the magic 0x1410141014101410
-        //    client call (a CALL) exempt.
+        //    JMP/CALL/RET).
         if (is_jcc(m) || m == ZYDIS_MNEMONIC_JMP || m == ZYDIS_MNEMONIC_CALL ||
             m == ZYDIS_MNEMONIC_RET || m == ZYDIS_MNEMONIC_JCXZ ||
             m == ZYDIS_MNEMONIC_JECXZ || m == ZYDIS_MNEMONIC_JRCXZ ||

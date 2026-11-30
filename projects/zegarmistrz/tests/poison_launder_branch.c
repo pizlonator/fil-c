@@ -9,18 +9,14 @@
 #include <stdio.h>
 
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static uint64_t clean_data = 0x1122334455667788ULL;
 
 int main(void) {
     static uint64_t volatile slot = 0;
     // (1) Poison CANNOT_BRANCH only: no CLEAR_BRANCH_ON_STORE.
-    magic(1, (void*)&slot, sizeof(slot), 4u);
+    zegarmistrz_poison_range((void*)&slot, sizeof(slot), 4u);
     // (2) Store clean data into the poisoned slot: must not fault and
     // must not clear the poison.
     slot = clean_data;

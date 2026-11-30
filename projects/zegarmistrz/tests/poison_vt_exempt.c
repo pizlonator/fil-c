@@ -8,11 +8,7 @@
 #include <stdio.h>
 #include <immintrin.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static volatile uint64_t clean_data = 0x1122334455667788ULL;
 static volatile uint64_t sink;
@@ -20,7 +16,7 @@ static volatile uint64_t sink;
 int main(void) {
     static uint64_t volatile slot = 0;
     // Poison CANNOT_VAR_TIME_OP only.
-    magic(1, (void*)&slot, sizeof(slot), 64u);
+    zegarmistrz_poison_range((void*)&slot, sizeof(slot), 64u);
     // Load the tainted value and materialize it in a GPR (kept live).
     uint64_t t = slot;
     __asm__ volatile("" : "+r"(t));

@@ -101,7 +101,7 @@ $(shell rm -f $(BFD_TMP))
 
 # generic rule below and no BFD_CFLAGS.
 
-SRCS := src/main.cpp src/mem.cpp src/elf_loader.cpp src/syscall.cpp src/decode_exec.cpp src/core_dump.cpp src/stack_trace.cpp src/dwarf_unwind.cpp
+SRCS := src/main.cpp src/mem.cpp src/elf_loader.cpp src/syscall.cpp src/zeg_sections.cpp src/decode_exec.cpp src/core_dump.cpp src/stack_trace.cpp src/dwarf_unwind.cpp
 OBJS := $(SRCS:.cpp=.o)
 
 .PHONY: all clean test

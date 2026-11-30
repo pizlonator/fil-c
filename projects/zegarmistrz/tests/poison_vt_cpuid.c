@@ -9,18 +9,14 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <cpuid.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static volatile uint64_t clean_data = 0x4000000dULL;
 
 int main(void) {
     static uint64_t volatile slot = 0;
     // Poison CANNOT_VAR_TIME_OP only.
-    magic(1, (void*)&slot, sizeof(slot), 64u);
+    zegarmistrz_poison_range((void*)&slot, sizeof(slot), 64u);
     // Load the tainted leaf.
     uint64_t v = slot;
     unsigned leaf = (unsigned)v;

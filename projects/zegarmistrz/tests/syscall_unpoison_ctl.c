@@ -8,8 +8,8 @@
 // (exit 139, core). Clearing the input would launder kernel-untouched
 // poison -- the old timerfd_settime extent bug modeled exactly that by
 // clearing the caller-provided new_value instead of the old_value
-// writeback. Mirrors syscall_unpoison.c: a magic-call guest that only
-// runs under the emulator (natively the magic address is not mapped).
+// writeback. Mirrors syscall_unpoison.c: a poisoning guest whose poison
+// only exists under the emulator (natively the calls are no-ops).
 #define _GNU_SOURCE
 #include <stdint.h>
 
@@ -20,17 +20,13 @@
 #include <time.h>
 
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 // The poisoned arena; the itimerspec lives at buf+64.
 static volatile char buf[256];
 
 int main(void) {
-    magic(1, (void*)buf, sizeof(buf), 1u << 2); // POISON_CANNOT_BRANCH
+    zegarmistrz_poison_range((void*)buf, sizeof(buf), 1u << 2); // POISON_CANNOT_BRANCH
 
     int tfd = timerfd_create(CLOCK_MONOTONIC, 0);
     if (tfd < 0)

@@ -30,18 +30,14 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static volatile int vslot = 666;
 
 // Poison with ALL THREE bits, then volatile-load: the value carries
 // cannot-branch + cannot-index + cannot-var-time-op.
 static int load_tainted(void) {
-    magic(1, (void*)&vslot, sizeof(vslot), 0x4Cu);
+    zegarmistrz_poison_range((void*)&vslot, sizeof(vslot), 0x4Cu);
     return vslot;
 }
 

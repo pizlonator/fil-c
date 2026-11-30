@@ -8,18 +8,14 @@
 
 #include <stdint.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static volatile uint64_t base_slot = 24;
 static volatile uint64_t idx_slot = 3;
 
 int main(void) {
-    magic(1, (void*)&base_slot, sizeof(base_slot), 8u); // op=poison, cannot-index
-    magic(1, (void*)&idx_slot, sizeof(idx_slot), 8u);
+    zegarmistrz_poison_range((void*)&base_slot, sizeof(base_slot), 8u); // op=poison, cannot-index
+    zegarmistrz_poison_range((void*)&idx_slot, sizeof(idx_slot), 8u);
     uint64_t t = base_slot; // tainted 24
     uint64_t i = idx_slot;  // tainted 3
     asm volatile("nopw 0x0(%0,%0,1)" :: "r"(t) : "memory");              // 66 0f 1f 44 00 00

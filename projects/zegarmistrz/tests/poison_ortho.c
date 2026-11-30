@@ -30,11 +30,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static volatile uint64_t counter;
 static void ok_inc(void) { counter++; } // real function: proves the call ran
@@ -49,14 +45,14 @@ static char dst_buf[64];
 // CANNOT_INDEX only (flags 8u): the memory-address dimension.
 static uint64_t tainted_u64(uint64_t v) {
     slot = v;
-    magic(1, (void*)&slot, sizeof(slot), 8u); // op=poison, cannot-index
+    zegarmistrz_poison_range((void*)&slot, sizeof(slot), 8u); // op=poison, cannot-index
     return slot; // volatile load: the value acquires the taint
 }
 
 int main(int argc, char** argv) {
     const char* which = argc > 1 ? argv[1] : "";
     if (strcmp(which, "jcc") == 0) {
-        magic(1, (void*)&islot, sizeof(islot), 8u); // cannot-index
+        zegarmistrz_poison_range((void*)&islot, sizeof(islot), 8u); // cannot-index
         int value = islot; // volatile load: the value acquires the taint
         // Branch on an address-tainted value: legal. (This is exactly the
         // shape that trapped inside glibc memcmp in the reporter repro:
@@ -80,7 +76,7 @@ int main(int argc, char** argv) {
         // Prove the copy really happened with the tainted count.
         if (memcmp(dst_buf, src_buf, 4) != 0) return 1;
     } else if (strcmp(which, "indirect-call") == 0) {
-        magic(1, (void*)&fslot, sizeof(fslot), 8u); // cannot-index
+        zegarmistrz_poison_range((void*)&fslot, sizeof(fslot), 8u); // cannot-index
         void (*g)(void) = fslot; // volatile load: the pointer is tainted
         g();
         // Prove the call really happened through the tainted pointer.
@@ -89,7 +85,7 @@ int main(int argc, char** argv) {
         // Reverse direction: a cannot-BRANCH-poisoned pointer is a fine
         // memory address (only cannot-index guards those).
         slot = (uint64_t)(uintptr_t)target_buf;
-        magic(1, (void*)&slot, sizeof(slot), 4u); // cannot-branch
+        zegarmistrz_poison_range((void*)&slot, sizeof(slot), 4u); // cannot-branch
         uint64_t tp = slot; // volatile load: the pointer acquires the taint
         uint64_t out;
         asm volatile("movq (%1), %0" : "=r"(out) : "r"(tp) : "memory");
@@ -98,7 +94,7 @@ int main(int argc, char** argv) {
         // Reverse direction: a cannot-BRANCH-poisoned index in a load
         // address is fine (only cannot-index guards those).
         slot = 2;
-        magic(1, (void*)&slot, sizeof(slot), 4u); // cannot-branch
+        zegarmistrz_poison_range((void*)&slot, sizeof(slot), 4u); // cannot-branch
         uint64_t ti = slot; // volatile load: the index acquires the taint
         uint32_t out32;
         asm volatile("movl (%1,%2,4), %0"
@@ -113,7 +109,7 @@ int main(int argc, char** argv) {
         // in the dispatch chain.
         static void* volatile ret_slot;
         ret_slot = &&ortho_ret_done;
-        magic(1, (void*)&ret_slot, sizeof(ret_slot), 8u); // cannot-index
+        zegarmistrz_poison_range((void*)&ret_slot, sizeof(ret_slot), 8u); // cannot-index
         uint64_t tv = (uint64_t)ret_slot; // volatile load: tainted
         asm volatile("pushq %0\n\tret" :: "r"(tv) : "memory");
     } else {

@@ -23,51 +23,59 @@
 
 // zegarmistrz guest client library (header-only C).
 //
-// zegarmistrz reveals its presence via the CPUID hypervisor convention
-// (see cpuid.txt in the repo root):
+// Host calls are issued with LABELED INSTRUCTIONS, not with a magic call
+// target: next to the instruction that carries a request, the snippets
+// below emit a 4-byte little-endian back-reference in an ELF section named
+// ".zegarmistrz_<request>" (SHT_PROGBITS, SHF_ALLOC|SHF_GNU_RETAIN, align
+// 4) holding `insn_addr - entry_addr`. The assembler/linker resolve that
+// difference statically, so it works unchanged in no-PIE executables, PIE
+// executables, and shared objects alike. The labeled instruction itself is
+// a no-op (a `movq %qN,%qN` self-move, or the `xorl %kN,%kN` self-xor for
+// the is-in probe), so native execution is exactly what it would be without
+// this header.
 //
-//   1. CPUID.1:ECX bit 31 — the "hypervisor present" bit. Real silicon
-//      keeps it zero; the emulator sets it.
-//   2. CPUID.0x40000000 (the software-reserved hypervisor leaf range)
-//      returns the max hypervisor leaf in EAX (0x40000000) and the
-//      12-byte vendor signature "Zegarmistrz\0" in EBX:ECX:EDX.
+// zegarmistrz scans the .zegarmistrz_* sections of every module it maps
+// (main executable, interpreter, and everything the guest ld.so maps) and
+// fires a request when a labeled instruction executes. Requests that take
+// multiple arguments are N consecutive self-moves per invocation; the
+// emulator fires the group once, at its last self-move, reading every
+// argument register:
 //
-// Detection is deliberately uncached: is_in_zegarmistrz() performs both
-// CPUID instructions (inline assembly, always both, on every call).
+//   .zegarmistrz_poison_range    3 self-moves (ptr, size, flags): poison
+//                                each byte of [ptr, ptr+size) with the
+//                                flags bitmask (see the ZEGARMISTRZ_POISON_*
+//                                bits).
+//   .zegarmistrz_unpoison_range  2 self-moves (ptr, size): unpoison
+//                                [ptr, ptr+size).
+//   .zegarmistrz_declassify      1 self-move (x): the register loses its
+//                                taint (its value is untouched) -- the
+//                                one-GPR form of unpoisoning a value that
+//                                never lived in memory (a checksum, a
+//                                decrypted key register).
+//   .zegarmistrz_is_in           1 self-xor (xorl %kN,%kN): the emulator
+//                                produces 1 in the register instead of the
+//                                hardware's 0. That is the whole presence
+//                                story: there is no CPUID vendor string or
+//                                hypervisor leaf any more -- CPUID passes
+//                                the host's leaves through unchanged, and
+//                                is_in_zegarmistrz() is true exactly when
+//                                the emulator is executing the guest.
 //
-// Service requests are issued by CALLing the magic address
-// 0x1410141014101410 as
-//
-//     ((uint64_t (*)(uint64_t op, const void* ptr, size_t size,
-//          uint64_t flags))0x1410141014101410)(op, ptr, size, flags)
-//
-// with RDI=op, RSI=ptr, RDX=size, RCX=flags (SysV AMD64) and the result in
-// RAX:
-//
-//   op 0: no-op/query, returns 0.
-//   op 1: poison [ptr, ptr+size) with the flags bitmask (see the
-//         ZEGARMISTRZ_POISON_* bits), returns 0.
-//   op 2: unpoison [ptr, ptr+size), returns 0.
-//
-// The service-call helpers below are no-ops when not running under
-// zegarmistrz. They are also written compiler-defensively: inline asm
-// opaques the call target and arguments, so the compiler can never see
-// that we are (from its point of view) calling a bogus pointer, and can
-// neither reject, elide, nor optimize around the call.
-//
-// Under Fil-C (i.e. when __FILC__ is defined), the magic call is not a real
-// function and pizlonated code must not execute it. Instead, the Fil-C
-// runtime (libpizlo) exposes is_in_zegarmistrz() and
-// zegarmistrz_client_request() as natives (see filc_native_is_in_zegarmistrz
-// and filc_native_zegarmistrz_client_request in
-// libpas/src/libpas/filc_runtime.c and the corresponding entries in
-// libpas/src/libpas/generate_pizlonated_forwarders.rb), and this header
-// declares them as extern functions. The runtime's client-request wrapper
-// checks read access on [ptr, ptr+size) before issuing the magic call, so
-// pizlonated code uses the exact same API as yolo code, safely: the Fil-C
-// memory safety checks wrap the poisoning service rather than bypassing it.
+// Under Fil-C (i.e. when __FILC__ is defined) this same header works
+// unchanged: FilPizlonator's inline-assembly checker (see
+// llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp) allowlists the
+// labeled-snippet pattern exactly as emitted here -- all operands and
+// results are integers, pointers are cast to integers before the asm, the
+// pushsection...popsection label emission is verbatim, the section name has
+// the ".zegarmistrz_" prefix, the self-moves take "+r" register operands
+// (the asm returns what it takes), and the only clobbers are the
+// clang-standard dirflag/fpsr/flags plus memory for the self-move snippets
+// and cc for the self-xor.  Anything that does not match the pattern
+// verbatim is rejected by the checker, so the snippets below must not be
+// edited casually.
 
 #ifndef ZEGARMISTRZ_H
+
 #define ZEGARMISTRZ_H
 
 #include <stddef.h>
@@ -79,18 +87,8 @@
 #define ZEGARMISTRZ_BOOL _Bool
 #endif
 
-// CPUID hypervisor signature (see cpuid.txt): CPUID.0x40000000 puts the
-// 12-byte vendor string "Zegarmistrz\0" in EBX:ECX:EDX (little-endian
-// 32-bit words, in that order).
-#define ZEGARMISTRZ_HYPERVISOR_LEAF 0x40000000u
-#define ZEGARMISTRZ_VENDOR_EBX 0x6167655Au /* "Zega" */
-#define ZEGARMISTRZ_VENDOR_ECX 0x73696D72u /* "rmis" */
-#define ZEGARMISTRZ_VENDOR_EDX 0x007A7274u /* "trz\0" */
-
-// Magic client-request call target.
-#define ZEGARMISTRZ_MAGIC_CALL_ADDR 0x1410141014101410ULL
-
-// Poisoning flags (op 1); matches the emulator's POISON_* bitmask.
+// Poisoning flags (poison_range's third self-move); matches the emulator's
+// POISON_* bitmask.
 #define ZEGARMISTRZ_POISON_CANNOT_LOAD 0x1u
 #define ZEGARMISTRZ_POISON_CANNOT_STORE 0x2u
 #define ZEGARMISTRZ_POISON_CANNOT_BRANCH 0x4u
@@ -110,93 +108,120 @@
 #define ZEGARMISTRZ_POISON_DEFAULT \
     (ZEGARMISTRZ_POISON_CANNOT_BRANCH | ZEGARMISTRZ_POISON_CANNOT_INDEX)
 
-// Detects zegarmistrz using the two-CPUID technique from cpuid.txt: gate
-// on CPUID.1:ECX bit 31 ("hypervisor present"), then match the vendor
-// signature at CPUID.0x40000000. No caching: both CPUID instructions run
-// (volatile inline assembly) on every call; only the final AND decides.
-//
-// Under Fil-C this is provided by the runtime instead (see the comment at
-// the top of this header); raw CPUID inline assembly is not available to
-// pizlonated code.
-#ifdef __FILC__
-extern ZEGARMISTRZ_BOOL is_in_zegarmistrz(void);
-#else
+// --- the section-label snippets ------------------------------------------
+
+// Detects zegarmistrz via the .zegarmistrz_is_in labeled self-xor: the
+// emulator produces 1 in the register; natively the same xorl yields 0.
+// "cc" is clobbered because xorl writes flags (native correctness, and it
+// keeps the compiler from assuming anything about them). Not cached: the
+// xorl runs on every call.
 static inline ZEGARMISTRZ_BOOL is_in_zegarmistrz(void) {
 #if defined(__x86_64__) || defined(__amd64__)
-    unsigned a, b, c, d;
-    // Call 1: the gate. On real silicon, bit 31 of ECX is reserved zero.
-    __asm__ __volatile__("cpuid"
-                         : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
-                         : "a"(1u), "c"(0u));
-    unsigned hypervisor_present = (c >> 31) & 1u;
-    // Call 2: the signature. Always executed, even if the gate is clear.
-    __asm__ __volatile__("cpuid"
-                         : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
-                         : "a"(ZEGARMISTRZ_HYPERVISOR_LEAF), "c"(0u));
-    return (ZEGARMISTRZ_BOOL)(hypervisor_present && b == ZEGARMISTRZ_VENDOR_EBX &&
-                              c == ZEGARMISTRZ_VENDOR_ECX && d == ZEGARMISTRZ_VENDOR_EDX);
+    unsigned xi = 0;
+    __asm__ __volatile__(
+        "0:\n\t"
+        ".pushsection .zegarmistrz_is_in,\"aR\"\n\t"
+        ".balign 4\n\t"
+        ".long 0b - .\n\t"
+        ".popsection\n\t"
+        "xorl %k0, %k0"
+        : "+r"(xi)
+        :
+        : "cc");
+    return (ZEGARMISTRZ_BOOL)xi;
 #else
     return 0;
 #endif
 }
-#endif // !__FILC__
 
-// Raw client request (op 0 = query, 1 = poison, 2 = unpoison). Returns the
-// RAX result of the magic call, or 0 without doing anything when not
-// running under zegarmistrz.
-//
-// Under Fil-C this is provided by the runtime (which performs the magic
-// call from yolo code on behalf of the pizlonated caller, after checking
-// read access on [ptr, ptr+size)); see the comment at the top of this
-// header.
-#ifdef __FILC__
-extern uint64_t zegarmistrz_client_request(uint64_t op, const void* ptr,
-                                           size_t size, uint64_t flags);
-#else
-static inline uint64_t zegarmistrz_client_request(uint64_t op,
-                                                  const void* ptr, size_t size,
-                                                  uint64_t flags) {
-    if (!is_in_zegarmistrz())
-        return 0;
-    uint64_t (*request)(uint64_t, const void*, size_t, uint64_t) =
-        (uint64_t (*)(uint64_t, const void*, size_t, uint64_t))
-            (uintptr_t)ZEGARMISTRZ_MAGIC_CALL_ADDR;
-    // Compiler defense: the opaquing asm below makes the compiler forget
-    // everything it knows about the call target and the arguments, so it
-    // cannot discover that "request" is a bogus pointer and can neither
-    // reject, elide, nor reason about the call.
-    __asm__ __volatile__("" : "+r"(request), "+r"(op), "+r"(ptr),
-                         "+r"(size), "+r"(flags));
-    uint64_t ret = request(op, ptr, size, flags);
-    // Second defense: an opaque asm consumes the result, so the compiler
-    // cannot turn the call into a tail call (jmp *target). The magic
-    // address is only meaningful as a *CALL* target — the emulator
-    // intercepts CALL there (RIP advances past the call, no push), while a
-    // jmp would just fault. The barrier must run after the call returns,
-    // which forces a real call + return at every optimization level.
-    __asm__ __volatile__("" : "+r"(ret) : : "memory");
-    return ret;
-}
-#endif // !__FILC__
-
-// op 0: no-op/query. Returns 0.
-static inline uint64_t zegarmistrz_query(void) {
-    return zegarmistrz_client_request(0, NULL, 0, 0);
-}
-
-// op 1: poison each byte of [ptr, ptr+size) with the flags bitmask
+// Poison each byte of [ptr, ptr+size) with the flags bitmask
 // (ZEGARMISTRZ_POISON_*; ZEGARMISTRZ_POISON_DEFAULT is the recommended
-// combo). Returns 0. No-op when not under zegarmistrz.
-static inline uint64_t zegarmistrz_poison_range(const void* ptr, size_t size,
-                                                unsigned flags) {
-    return zegarmistrz_client_request(1, ptr, size, (uint64_t)flags);
+// combo). The three self-moves are one invocation's argument group: the
+// emulator fires the request once, at the last self-move, reading all
+// three registers. Pointers are cast to integers first: that is what the
+// Fil-C inline-assembly checker wants, and it makes no difference for
+// yolo C.
+static inline void zegarmistrz_poison_range(const void* ptr, size_t size,
+                                            unsigned flags) {
+#if defined(__x86_64__) || defined(__amd64__)
+    unsigned long long p = (unsigned long long)(uintptr_t)ptr;
+    unsigned long long s = (unsigned long long)size;
+    unsigned long long f = (unsigned long long)flags;
+    __asm__ __volatile__(
+        "0:\n\t"
+        ".pushsection .zegarmistrz_poison_range,\"aR\"\n\t"
+        ".balign 4\n\t"
+        ".long 0b - .\n\t"
+        ".popsection\n\t"
+        "movq %q0, %q0\n\t"
+        "1:\n\t"
+        ".pushsection .zegarmistrz_poison_range,\"aR\"\n\t"
+        ".balign 4\n\t"
+        ".long 1b - .\n\t"
+        ".popsection\n\t"
+        "movq %q1, %q1\n\t"
+        "2:\n\t"
+        ".pushsection .zegarmistrz_poison_range,\"aR\"\n\t"
+        ".balign 4\n\t"
+        ".long 2b - .\n\t"
+        ".popsection\n\t"
+        "movq %q2, %q2"
+        : "+r"(p), "+r"(s), "+r"(f)
+        :
+        : "memory");
+#else
+    (void)ptr;
+    (void)size;
+    (void)flags;
+#endif
 }
 
-// op 2: unpoison [ptr, ptr+size). Returns 0. No-op when not under
-// zegarmistrz.
-static inline uint64_t zegarmistrz_unpoison_range(const void* ptr,
-                                                  size_t size) {
-    return zegarmistrz_client_request(2, ptr, size, 0);
+// Unpoison [ptr, ptr+size). Two self-moves per invocation, fired once at
+// the second. No-op when not running under zegarmistrz.
+static inline void zegarmistrz_unpoison_range(const void* ptr, size_t size) {
+#if defined(__x86_64__) || defined(__amd64__)
+    unsigned long long p = (unsigned long long)(uintptr_t)ptr;
+    unsigned long long s = (unsigned long long)size;
+    __asm__ __volatile__(
+        "0:\n\t"
+        ".pushsection .zegarmistrz_unpoison_range,\"aR\"\n\t"
+        ".balign 4\n\t"
+        ".long 0b - .\n\t"
+        ".popsection\n\t"
+        "movq %q0, %q0\n\t"
+        "1:\n\t"
+        ".pushsection .zegarmistrz_unpoison_range,\"aR\"\n\t"
+        ".balign 4\n\t"
+        ".long 1b - .\n\t"
+        ".popsection\n\t"
+        "movq %q1, %q1"
+        : "+r"(p), "+r"(s)
+        :
+        : "memory");
+#else
+    (void)ptr;
+    (void)size;
+#endif
+}
+
+// Declassify one value: the register carrying x loses its taint (its value
+// is untouched), so a later branch or address computation on it is legal
+// again. Pointers are passed as integers (cast via uintptr_t) -- the
+// labeled instruction operates on one 64-bit GPR, and the integer cast is
+// what the Fil-C inline-assembly checker wants. Returns x unchanged.
+static inline unsigned long long zegarmistrz_declassify(
+    unsigned long long x) {
+#if defined(__x86_64__) || defined(__amd64__)
+    __asm__ __volatile__(
+        "0:\n\t"
+        ".pushsection .zegarmistrz_declassify,\"aR\"\n\t"
+        ".balign 4\n\t"
+        ".long 0b - .\n\t"
+        ".popsection\n\t"
+        "movq %q0, %q0"
+        : "+r"(x));
+#endif
+    return x;
 }
 
 #endif // ZEGARMISTRZ_H

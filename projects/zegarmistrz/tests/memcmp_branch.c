@@ -10,11 +10,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 #define N 256
 
@@ -30,7 +26,7 @@ static void fill(void) {
 int main(void) {
     fill();
     // Poison the first 127 bytes of x with CANNOT_BRANCH (flag 4).
-    magic(1, x, 127, 4u);
+    zegarmistrz_poison_range(x, 127, 4u);
     // The contents are identical, so memcmp returns 0 and abort() would not
     // fire: every fault must come from taint tracking inside the memcmp
     // implementation. The branch on the memcmp result (both the internal

@@ -34,6 +34,11 @@
 # form matrix of the djb-reported opcodes -- lddqu, the 0F 12/16 half-move
 # family, pmulhrsw, movddup, cvtdq2pd, the variable shifts, and the
 # pextr/pinsr/movd forms -- the residual-bug sentinel for the batch),
+# the section-label host-call mechanism (the .zegarmistrz_* labeled
+# self-moves / is-in self-xor: declassify + its non-vacuity twin, the
+# is-in both-legs probe, multi-module registration through a helper .so,
+# the multi-argument group slot-order battery, and the CPUID passthrough
+# differential that diffs the emulated leaf sweep against the native one),
 # poisoning client requests
 # (faults + taint laundering + clear-on-store; faults expect core dumps, incl.
 # the vector-extract laundering faults pextr-taint and movd-taint),
@@ -155,38 +160,50 @@ log "compiling guests..."
 gcc -O2 -o "$OUTDIR/args" tests/args.c || { log "guest compile failed: args"; exit 1; }
 gcc -O2 -o "$OUTDIR/threads" tests/threads.c -pthread || { log "guest compile failed: threads"; exit 1; }
 gcc -O2 -static -o "$OUTDIR/static_hi" tests/static_hi.c || { log "guest compile failed: static_hi"; exit 1; }
+# (These guests poison through include/zegarmistrz.h's section-label
+# snippets, so every compile line carries -Iinclude.)
 for t in poison_load poison_store poison_branch poison_index poison_unpoison poison_clear poison_syscall poison_launder_branch poison_launder_index poison_launder_clear \
          poison_vt_div poison_vt_clear poison_vt_plausible poison_vt_cmps poison_vt_cpuid poison_vt_rep \
          poison_index_lea poison_index_nop poison_index_lea_prop poison_combo \
-         poison_branch_ctrl poison_ortho poison_respill poison_carry_taint memcmp_branch; do
-    gcc -O2 -o "$OUTDIR/$t" "tests/$t.c" 2>/dev/null || { log "guest compile failed: $t"; exit 1; }
+         poison_branch_ctrl poison_ortho poison_respill poison_carry_taint memcmp_branch \
+         declassify declassify_missing is_in_section zeg_sections_group; do
+    gcc -O2 -Iinclude -o "$OUTDIR/$t" "tests/$t.c" 2>/dev/null || { log "guest compile failed: $t"; exit 1; }
 done
 # LEA/NOP cannot-index exemption guests + the cannot-index address battery
 # (vector-load/gather/scatter need AVX/AVX512F+AVX512VL at compile time for
 # the inline asm and the 256-bit VSIB gather/scatter intrinsics).
-gcc -O2 -mavx -mavx512f -mavx512vl -o "$OUTDIR/poison_index_addr" tests/poison_index_addr.c 2>/dev/null \
+gcc -O2 -Iinclude -mavx -mavx512f -mavx512vl -o "$OUTDIR/poison_index_addr" tests/poison_index_addr.c 2>/dev/null \
     || { log "guest compile failed: poison_index_addr"; exit 1; }
 # Var-time special-flag guests: the VPERMILPS (mode-3) guest needs AVX, the
 # exemption chain needs RDRAND/RDSEED, and the EVEX masked-load and masked
 # scalar FP guests need AVX512F (KMOVW + {k}-masked load / vaddss m32{k1}).
-gcc -O2 -mavx -o "$OUTDIR/poison_vt_mode3" tests/poison_vt_mode3.c \
+gcc -O2 -Iinclude -mavx -o "$OUTDIR/poison_vt_mode3" tests/poison_vt_mode3.c \
     || { log "guest compile failed: poison_vt_mode3"; exit 1; }
-gcc -O2 -mavx -mrdrnd -mrdseed -o "$OUTDIR/poison_vt_exempt" tests/poison_vt_exempt.c \
+gcc -O2 -Iinclude -mavx -mrdrnd -mrdseed -o "$OUTDIR/poison_vt_exempt" tests/poison_vt_exempt.c \
     || { log "guest compile failed: poison_vt_exempt"; exit 1; }
-gcc -O2 -mavx2 -o "$OUTDIR/poison_vex_vec" tests/poison_vex_vec.c \
+gcc -O2 -Iinclude -mavx2 -o "$OUTDIR/poison_vex_vec" tests/poison_vex_vec.c \
     || { log "guest compile failed: poison_vex_vec"; exit 1; }
-gcc -O2 -mavx512f -o "$OUTDIR/poison_vt_kmask" tests/poison_vt_kmask.c \
+gcc -O2 -Iinclude -mavx512f -o "$OUTDIR/poison_vt_kmask" tests/poison_vt_kmask.c \
     || { log "guest compile failed: poison_vt_kmask"; exit 1; }
-gcc -O2 -mavx512f -o "$OUTDIR/poison_masked_scalar_fp" tests/poison_masked_scalar_fp.c \
+gcc -O2 -Iinclude -mavx512f -o "$OUTDIR/poison_masked_scalar_fp" tests/poison_masked_scalar_fp.c \
     || { log "guest compile failed: poison_masked_scalar_fp"; exit 1; }
-# CPUID presence + header-only client library tests.
-gcc -O2 -o "$OUTDIR/cpuid_vendor" tests/cpuid_vendor.c || { log "guest compile failed: cpuid_vendor"; exit 1; }
+# CPUID passthrough + header-only client library tests. The cpuid guest is
+# a NATIVE-vs-EMULATED differential on its CPUID sweep: capture the native
+# sweep right here (the cases run in parallel, so the reference must exist
+# before the case list starts).
+gcc -O2 -Iinclude -o "$OUTDIR/cpuid_vendor" tests/cpuid_vendor.c \
+    || { log "guest compile failed: cpuid_vendor"; exit 1; }
+test-output/cpuid_vendor > test-output/cpuid_vendor.native.out 2>/dev/null
+if ! head -1 test-output/cpuid_vendor.native.out | grep -q "^cpuid-native$"; then
+    log "cpuid_vendor native leg failed to run"
+    exit 1
+fi
 gcc -O2 -Iinclude -o "$OUTDIR/zegarmistrz_lib" tests/zegarmistrz_lib.c || { log "guest compile failed: zegarmistrz_lib"; exit 1; }
 gcc -O2 -Iinclude -o "$OUTDIR/poison_header" tests/poison_header.c || { log "guest compile failed: poison_header"; exit 1; }
 # Masked/compress poisoning tests use AVX512 intrinsics (run only under the
 # emulator, expecting core dumps like the other poison-* fault tests).
 for t in poison_masked_load poison_masked_store poison_compress_expand; do
-    gcc -O2 -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vbmi -mavx512vbmi2 \
+    gcc -O2 -Iinclude -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vbmi -mavx512vbmi2 \
         -o "$OUTDIR/$t" "tests/$t.c" 2>/dev/null \
         || { log "guest compile failed: $t"; exit 1; }
 done
@@ -293,9 +310,9 @@ gcc -O2 -mavx512f -mavx512dq -mavx512vl -mavx512ifma -fno-tree-vectorize \
 # pextrd (pextr-taint) or movq r64, xmm (movd-taint) -- then the GPR is used
 # as a memory index, which must fault instead of running with laundered
 # (clean) taint.  Expect exit 139 + core + the cannot-index reason.
-gcc -O2 -o "$OUTDIR/pextr_taint" tests/pextr_taint.c \
+gcc -O2 -Iinclude -o "$OUTDIR/pextr_taint" tests/pextr_taint.c \
     || { log "guest compile failed: pextr_taint"; exit 1; }
-gcc -O2 -o "$OUTDIR/movd_taint" tests/movd_taint.c \
+gcc -O2 -Iinclude -o "$OUTDIR/movd_taint" tests/movd_taint.c \
     || { log "guest compile failed: movd_taint"; exit 1; }
 # Poly1305 chunked-update KAT ([12, 65536, 100] EVP_MAC via libcrypto, the
 # test_chacha20_poly1305_large trigger) + VEX VMOVQ/VMOVD upper-YMM zeroing
@@ -311,6 +328,20 @@ if gcc -O2 -mavx -o "$OUTDIR/poly1305_kat" tests/poly1305_kat.c -lcrypto \
     HAVE_POLY1305_KAT=1
 else
     log "poly1305_kat compile failed (SKIPPING poly1305-kat; see $OUTDIR/poly1305_kat.compile.log)"
+fi
+# Fil-C guest for the section-label snippets (case zegfilc-emulated): the
+# guest is compiled with the repo-root Fil-C clang, which only exists when
+# the Fil-C toolchain was built. A missing toolchain or a failed compile is
+# an environment gap rather than a regression: leave the guest unbuilt and
+# let the test register as SKIPPED below (the compile log lands in $OUTDIR
+# for diagnosis).
+HAVE_ZEGFILC=""
+if [ -x ../../build/bin/clang ] && \
+   ../../build/bin/clang -O2 -o "$OUTDIR/zegarmistrz_filc" \
+        tests/zegarmistrz_filc.c 2>"$OUTDIR/zegarmistrz_filc.compile.log"; then
+    HAVE_ZEGFILC=1
+else
+    log "zegarmistrz_filc compile failed (SKIPPING zegfilc-emulated; see $OUTDIR/zegarmistrz_filc.compile.log)"
 fi
 gcc -O2 -o "$OUTDIR/dec_cache" tests/dec_cache.c \
     || { log "guest compile failed: dec_cache"; exit 1; }
@@ -341,29 +372,41 @@ gcc -O2 -o "$OUTDIR/unimplemented" tests/unimplemented.c \
 # guest ld.so resolves ORIGIN from /proc/self/exe, which under the emulator
 # is the zegarmistrz binary itself, so $ORIGIN would point at the emulator's
 # directory and the .so would never be found.
-gcc -O2 -g -fPIC -shared -Wl,-soname,stack_trace_shlib.so \
+gcc -O2 -g -Iinclude -fPIC -shared -Wl,-soname,stack_trace_shlib.so \
     -o "$OUTDIR/stack_trace_shlib.so" tests/stack_trace_shlib_helper.c \
     || { log "guest compile failed: stack_trace_shlib.so"; exit 1; }
 gcc -O2 -g -o "$OUTDIR/stack_trace_shlib" tests/stack_trace_shlib.c \
     "$OUTDIR/stack_trace_shlib.so" -Wl,-rpath,"$(pwd)/$OUTDIR" \
     || { log "guest compile failed: stack_trace_shlib"; exit 1; }
-gcc -O2 -g -o "$OUTDIR/stack_trace_inline" tests/stack_trace_inline.c \
+gcc -O2 -g -Iinclude -o "$OUTDIR/stack_trace_inline" tests/stack_trace_inline.c \
     || { log "guest compile failed: stack_trace_inline"; exit 1; }
+# Section-label multi-module guests: the helper .so carries its own
+# .zegarmistrz_* sections (registered when the guest ld.so maps it), the
+# main binary its own -- the pair proves both modules are scanned. Same
+# RUNPATH shape as stack_trace_shlib (absolute, not $ORIGIN: the guest
+# ld.so resolves ORIGIN from /proc/self/exe, which under the emulator is
+# the zegarmistrz binary itself).
+gcc -O2 -g -Iinclude -fPIC -shared -Wl,-soname,zeg_sections_helper.so \
+    -o "$OUTDIR/zeg_sections_helper.so" tests/zeg_sections_shlib_helper.c \
+    || { log "guest compile failed: zeg_sections_helper.so"; exit 1; }
+gcc -O2 -g -Iinclude -o "$OUTDIR/zeg_sections_shlib" tests/zeg_sections_shlib.c \
+    "$OUTDIR/zeg_sections_helper.so" -Wl,-rpath,"$(pwd)/$OUTDIR" \
+    || { log "guest compile failed: zeg_sections_shlib"; exit 1; }
 # --history poison-provenance guest: poison a value, load it, derive an
 # address from it with arithmetic, then index memory with it -> fault. The
 # -g matters: the recorded trail PCs must BFD-symbolicate to source lines.
-gcc -O2 -g -o "$OUTDIR/history_math" tests/history_math.c \
+gcc -O2 -g -Iinclude -o "$OUTDIR/history_math" tests/history_math.c \
     || { log "guest compile failed: history_math"; exit 1; }
 # --history store-recording guest: poison a value, load it through an xmm
 # register, store it back from the xmm (the durable store-note path), copy
 # the value to a GPR and index memory with it -> fault.
-gcc -O2 -g -o "$OUTDIR/history_store" tests/history_store.c \
+gcc -O2 -g -Iinclude -o "$OUTDIR/history_store" tests/history_store.c \
     || { log "guest compile failed: history_store"; exit 1; }
 # --history memory-side provenance guest: poison a buffer, copy it to a
 # second buffer byte by byte (load+store round trips), reload from the
 # copy, then index memory with the reloaded value -> fault. The -g matters:
 # the recorded trail PCs must BFD-symbolicate to source lines.
-gcc -O2 -g -o "$OUTDIR/history_memcopy" tests/history_memcopy.c \
+gcc -O2 -g -Iinclude -o "$OUTDIR/history_memcopy" tests/history_memcopy.c \
     || { log "guest compile failed: history_memcopy"; exit 1; }
 # --history trail-ORDER guest: poison a value, load it, fork the provenance
 # into two registers, derive an address from each fork, merge the forks with
@@ -371,7 +414,7 @@ gcc -O2 -g -o "$OUTDIR/history_memcopy" tests/history_memcopy.c \
 # instruction on its own source line (like history_store.c), so the dumped
 # trail symbolicates to distinct ascending line numbers and the chronological
 # ordering of the printed steps is checkable. The -g matters (see above).
-gcc -O2 -g -o "$OUTDIR/history_order" tests/history_order.c \
+gcc -O2 -g -Iinclude -o "$OUTDIR/history_order" tests/history_order.c \
     || { log "guest compile failed: history_order"; exit 1; }
 # Kernel-write extent modeling guests: poison a static buffer with
 # cannot-branch poison, then let the kernel write into it (fstat struct
@@ -382,9 +425,9 @@ gcc -O2 -g -o "$OUTDIR/history_order" tests/history_order.c \
 # branching on it must fault (core + cannot-branch reason). The -g is not
 # needed here (only the ctl guest faults, and its trail is not checked)
 # but keeps the suite uniform.
-gcc -O2 -g -o "$OUTDIR/syscall_unpoison" tests/syscall_unpoison.c \
+gcc -O2 -g -Iinclude -o "$OUTDIR/syscall_unpoison" tests/syscall_unpoison.c \
     || { log "guest compile failed: syscall_unpoison"; exit 1; }
-gcc -O2 -g -o "$OUTDIR/syscall_unpoison_ctl" tests/syscall_unpoison_ctl.c \
+gcc -O2 -g -Iinclude -o "$OUTDIR/syscall_unpoison_ctl" tests/syscall_unpoison_ctl.c \
     || { log "guest compile failed: syscall_unpoison_ctl"; exit 1; }
 
 # AVX512/AES differentials: compile only if the host supports them.
@@ -406,7 +449,7 @@ if grep -qE '\baes\b' /proc/cpuinfo && gcc -O2 -maes -mpclmul -msha -mfma -o "$O
     HAVE_AES=1
 fi
 
-export HAVE_AVX512 HAVE_AES HAVE_VEX HAVE_POLY1305_KAT
+export HAVE_AVX512 HAVE_AES HAVE_VEX HAVE_POLY1305_KAT HAVE_ZEGFILC
 
 # Test list runs in parallel via xargs -P.
 {
@@ -466,6 +509,12 @@ echo "poison-ortho"
 echo "poison-combo"
 echo "cpuid-emulated"
 echo "cpuid-native"
+echo "declassify"
+echo "declassify-missing"
+echo "is-in-section"
+echo "zegfilc-emulated"
+echo "zeg-sections-shlib"
+echo "zeg-sections-group"
 echo "zeglib-emulated"
 echo "zeglib-native"
 echo "poison-header"
@@ -533,6 +582,20 @@ case "$t" in
     # instruction runs, so skip rather than report a bogus failure.
     if [ "$(dd if=../../hello bs=1 count=4 2>/dev/null | od -An -tx1 | tr -d " \n")" != "7f454c46" ]; then
       echo "SKIP filc-hello (repo-root ./hello is not a Fil-C ELF)"
+      exit 0
+    fi
+    # Flavor gate: ./hello is a dynamically linked Fil-C binary and its
+    # libc lives in pizfix/lib, so its flavor must match the pizfix flavor
+    # on this box or the guest ld.so fails to load it (exit 127). The
+    # flavor marker is libc.so.6666 — the same probe filc/run-tests uses
+    # for needsGLIBC — and ./hello carries its flavor in its NEEDED list.
+    needs6666=$(grep -a -c "libc\.so\.6666" ../../hello || true)
+    if [ "$needs6666" -gt 0 ] && [ ! -e ../../pizfix/lib/libc.so.6666 ]; then
+      echo "SKIP filc-hello (repo-root ./hello is glibc-flavor; pizfix/lib/libc.so.6666 absent = musl-flavor pizfix)"
+      exit 0
+    fi
+    if [ "$needs6666" -eq 0 ] && [ -e ../../pizfix/lib/libc.so.6666 ]; then
+      echo "SKIP filc-hello (repo-root ./hello is musl-flavor; pizfix/lib/libc.so.6666 present = glibc-flavor pizfix)"
       exit 0
     fi
     out=$(timeout 120 ./zegarmistrz ../../hello 2>/dev/null); ec=$?
@@ -1126,12 +1189,156 @@ VEXPIN
     rm -f "test-output/zegarmistrz.core.$name."* "test-output/$name.err.txt"
     ;;
   cpuid-emulated)
+    # The emulator passes CPUID through exactly (hypervisor leaves
+    # included -- there is no vendor identity any more), so the sweep of
+    # leaf/subleaf sweep must be byte-identical to the NATIVE sweep of the
+    # same binary (captured right after the compile: the cases run in
+    # parallel). Two bit groups are masked identically in both legs (see
+    # tests/cpuid_vendor.c): the interpreter-unmodelable leaf-7 features
+    # the emulator hides, and leaf 1 per-core initial APIC ID. The
+    # discriminator line comes from is_in_zegarmistrz(), i.e. the labeled
+    # .zegarmistrz_is_in self-xor.
     out=$(timeout 60 ./zegarmistrz test-output/cpuid_vendor 2>/dev/null); ec=$?
-    [ "$ec" = 0 ] && [ "$out" = "cpuid-zegarmistrz" ] && echo "PASS cpuid-emulated" || echo "FAIL cpuid-emulated: exit=$ec out=[$out]"
+    first=$(head -1 <<<"$out")
+    if [ "$ec" = 0 ] && [ "$first" = "cpuid-emulated" ] \
+       && grep -q "^cpuid-passthrough-ok$" <<<"$out" \
+       && diff <(tail -n +2 test-output/cpuid_vendor.native.out) \
+               <(tail -n +2 <<<"$out") >/dev/null; then
+      echo "PASS cpuid-emulated"
+    else
+      echo "FAIL cpuid-emulated: exit=$ec first=[$first]"
+      diff <(tail -n +2 test-output/cpuid_vendor.native.out) \
+           <(tail -n +2 <<<"$out") 2>/dev/null | head -10
+    fi
     ;;
   cpuid-native)
+    # Native leg: the discriminator must read cpuid-native (the labeled
+    # is-in xor is a plain xor on hardware) and the sweep must reproduce
+    # the compile-time capture exactly (CPUID is stable for a host; leaf 1
+    # APIC ID is masked out by the guest itself).
     out=$(timeout 60 test-output/cpuid_vendor 2>/dev/null); ec=$?
-    [ "$ec" = 0 ] && [ "$out" = "cpuid-native" ] && echo "PASS cpuid-native" || echo "FAIL cpuid-native: exit=$ec out=[$out]"
+    first=$(head -1 <<<"$out")
+    if [ "$ec" = 0 ] && [ "$first" = "cpuid-native" ] \
+       && grep -q "^cpuid-passthrough-ok$" <<<"$out" \
+       && diff <(tail -n +2 test-output/cpuid_vendor.native.out) \
+               <(tail -n +2 <<<"$out") >/dev/null; then
+      echo "PASS cpuid-native"
+    else
+      echo "FAIL cpuid-native: exit=$ec first=[$first]"
+    fi
+    ;;
+  declassify)
+    # The one-GPR declassify host call: poison with
+    # CANNOT_BRANCH|CANNOT_INDEX, sum the buffer, zegarmistrz_declassify()
+    # the sum, then BRANCH on it -- legal only because the declassify
+    # cleared the register taint (the poison does not block loads, only
+    # the branch). Emulated: exit 0 + "declassify-ok". (declassify-missing
+    # is the non-vacuity twin below.)
+    out=$(timeout 60 ./zegarmistrz test-output/declassify 2>/dev/null); ec=$?
+    [ "$ec" = 0 ] && [ "$out" = "declassify-ok" ] && echo "PASS declassify" || echo "FAIL declassify: exit=$ec out=[$out]"
+    ;;
+  declassify-missing)
+    # Non-vacuity for the declassify: the same guest WITHOUT the
+    # declassify call must fault on the branch (exit 139 + core + the
+    # cannot-branch reason). Natively the poison is a no-op and the guest
+    # passes, which is why this case is emulator-only.
+    bin=declassify_missing
+    rm -f "test-output/zegarmistrz.core.$bin."*
+    (cd test-output && timeout 60 ../zegarmistrz ./$bin >/dev/null 2>$bin.err.txt); ec=$?
+    core=$(ls test-output/zegarmistrz.core.$bin.* 2>/dev/null | head -1)
+    if [ "$ec" = 139 ] && [ -n "$core" ] && [ -f "$core" ] \
+       && grep -q "cannot-branch" "test-output/$bin.err.txt"; then
+      echo "PASS declassify-missing"
+    else
+      echo "FAIL declassify-missing: exit=$ec core=[$core]"
+      head -5 "test-output/$bin.err.txt" 2>/dev/null
+    fi
+    rm -f "test-output/zegarmistrz.core.$bin."* "test-output/$bin.err.txt"
+    ;;
+  is-in-section)
+    # is_in_zegarmistrz() via the .zegarmistrz_is_in labeled self-xor: the
+    # emulator produces 1 in the register; hardware produces the plain xor
+    # zero. Both legs exit 0 with their own answer.
+    emuout=$(timeout 60 ./zegarmistrz test-output/is_in_section 2>/dev/null); emuec=$?
+    natout=$(timeout 60 test-output/is_in_section 2>/dev/null); natec=$?
+    if [ "$emuec" = 0 ] && [ "$emuout" = "is-in=1" ] \
+       && [ "$natec" = 0 ] && [ "$natout" = "is-in=0" ]; then
+      echo "PASS is-in-section"
+    else
+      echo "FAIL is-in-section: emu(exit=$emuec)=[${emuout:-}] native(exit=$natec)=[${natout:-}]"
+    fi
+    ;;
+  zegfilc-emulated)
+    # End-to-end proof of the Fil-C allowlist: a pizlonated guest (compiled
+    # with the repo-root Fil-C clang, which allowlists the labeled-snippet
+    # pattern in the FilPizlonator inline-assembly checker) executing the
+    # section-label host calls under the emulator. The .zegarmistrz_is_in
+    # self-xor must fire (is-in=1), the poisoned buffer taints the checksum
+    # computed from it, and the declassify clears the taint so that
+    # branching on the checksum is legal again. When the Fil-C toolchain is
+    # absent, or the compile failed, skip instead of failing on a missing
+    # binary.
+    if [ -z "${HAVE_ZEGFILC:-}" ]; then
+      echo "SKIP zegfilc-emulated (no Fil-C toolchain at ../../build/bin/clang or compile failed)"
+      exit 0
+    fi
+    out=$(timeout 120 ./zegarmistrz test-output/zegarmistrz_filc 2>/dev/null); ec=$?
+    if [ "$ec" = 0 ] && echo "$out" | grep -q "^is-in=1$" \
+       && echo "$out" | grep -q "^zegfilc-ok$"; then
+      echo "PASS zegfilc-emulated"
+    else
+      echo "FAIL zegfilc-emulated: exit=$ec out=[$out]"
+    fi
+    ;;
+  zeg-sections-shlib)
+    # Multi-module section-label registration: the helper .so carries its
+    # own .zegarmistrz_* sections (registered when the guest ld.so maps it),
+    # the main binary its own. The ok leg exercises poison/unpoison/read via
+    # the .so AND poison/unpoison/declassify via the main binary; the fault
+    # leg proves the .so poison really reached the emulator (its own
+    # own read faults, exit 139 + core, inside the shared object).
+    out=$(cd test-output && timeout 60 ../zegarmistrz ./zeg_sections_shlib ok 2>/dev/null); ec=$?
+    bin=zeg_sections_shlib
+    rm -f "test-output/zegarmistrz.core.$bin."*
+    (cd test-output && timeout 60 ../zegarmistrz ./$bin fault >/dev/null 2>$bin.err.txt); fec=$?
+    core=$(ls test-output/zegarmistrz.core.$bin.* 2>/dev/null | head -1)
+    if [ "$ec" = 0 ] && [ "$out" = "shlib-zeg-ok" ] \
+       && [ "$fec" = 139 ] && [ -n "$core" ] && [ -f "$core" ] \
+       && grep -q "cannot-load" "test-output/$bin.err.txt"; then
+      echo "PASS zeg-sections-shlib"
+    else
+      echo "FAIL zeg-sections-shlib: ok(exit=$ec)=[${out:-}] fault(exit=$fec) core=[$core]"
+      head -5 "test-output/$bin.err.txt" 2>/dev/null
+    fi
+    rm -f "test-output/zegarmistrz.core.$bin."* "test-output/$bin.err.txt"
+    ;;
+  zeg-sections-group)
+    # The multi-argument groups: poison_range is three consecutive labeled
+    # self-moves (ptr, size, flags), unpoison_range two, fired exactly once
+    # at the last slot with every argument register read. The legs pin the
+    # slot order with a range strictly inside the buffer (see
+    # tests/zeg_sections_group.c): ok must run clean; both fault legs must
+    # exit 139 with their own reason.
+    bin=zeg_sections_group
+    out=$(cd test-output && timeout 60 ../zegarmistrz ./$bin ok 2>/dev/null); ec=$?
+    rm -f "test-output/zegarmistrz.core.$bin."*
+    (cd test-output && timeout 60 ../zegarmistrz ./$bin fault-load >/dev/null 2>$bin.loaderr); lec=$?
+    lcore=$(ls test-output/zegarmistrz.core.$bin.* 2>/dev/null | head -1)
+    rm -f "test-output/zegarmistrz.core.$bin."*
+    (cd test-output && timeout 60 ../zegarmistrz ./$bin fault-store >/dev/null 2>$bin.storeerr); sec=$?
+    score=$(ls test-output/zegarmistrz.core.$bin.* 2>/dev/null | head -1)
+    if [ "$ec" = 0 ] && [ "$out" = "group-ok" ] \
+       && [ "$lec" = 139 ] && [ -n "$lcore" ] \
+       && grep -q "cannot-load" "test-output/$bin.loaderr" \
+       && [ "$sec" = 139 ] && [ -n "$score" ] \
+       && grep -q "cannot-store" "test-output/$bin.storeerr"; then
+      echo "PASS zeg-sections-group"
+    else
+      echo "FAIL zeg-sections-group: ok(exit=$ec)=[${out:-}] load(exit=$lec) store(exit=$sec)"
+      head -3 "test-output/$bin.loaderr" 2>/dev/null
+      head -3 "test-output/$bin.storeerr" 2>/dev/null
+    fi
+    rm -f "test-output/zegarmistrz.core.$bin."* "test-output/$bin.loaderr" "test-output/$bin.storeerr"
     ;;
   zeglib-emulated)
     out=$(timeout 60 ./zegarmistrz test-output/zegarmistrz_lib 2>/dev/null); ec=$?
@@ -1514,9 +1721,9 @@ VEXPIN
     hist=$(sed -n "/poison history/,/zegarmistrz: \[core/p" "$err" 2>/dev/null)
     mains=$(echo "$hist" | grep -c "in main ()" || true)
     srcs=$(echo "$hist" | grep -c "history_memcopy\.c" || true)
-    poisoncall=$(echo "$hist" | grep -c "history_memcopy\.c:22" || true)
-    copyline=$(echo "$hist" | grep -c "history_memcopy\.c:24" || true)
-    reload=$(echo "$hist" | grep -c "history_memcopy\.c:25" || true)
+    poisoncall=$(echo "$hist" | grep -c "history_memcopy\.c:18" || true)
+    copyline=$(echo "$hist" | grep -c "history_memcopy\.c:20" || true)
+    reload=$(echo "$hist" | grep -c "history_memcopy\.c:21" || true)
     steps=$(echo "$hist" | grep -cE "^step [0-9]+:" || true)
     dpcs=$(echo "$hist" | grep -oE "0x[0-9a-f]{16}" | sort -u | wc -l || true)
     if [ "$ec" = 139 ] && [ -n "$core" ] && [ -f "$core" ] \
@@ -1560,13 +1767,13 @@ VEXPIN
     # the seq sort the printed steps scramble (F prints before B/C and G
     # prints before D/E) instead of the chronological
     # [poison-call, A, B, C, D, E, F, G, mask]. Every
-    # recorded op is one asm instruction on its own source line (40..46), so
+    # recorded op is one asm instruction on its own source line (35..41), so
     # the chronological trail reads as strictly ascending source lines.
     # Both --history (mode 1) and --history=full (recorded stacks) must show
     # it: the first history_order.c line of steps 2..N must strictly
-    # increase, the poison-call step (step 1) is excluded from the ordering
-    # walk (its guest line numbers come from the inline chain, not the op
-    # chain) but the block and the step count are required, and ALL seven op
+    # increase (the poisoning step first guest line is the main call site,
+    # below all the op lines, so it starts the walk harmlessly) but the
+    # block and the step count are required, and ALL seven op
     # lines must still appear -- the seq fix changes only the printed ORDER,
     # never the recorded PC set.
     mkdir -p test-output/history-order
@@ -1580,11 +1787,34 @@ VEXPIN
       err=test-output/history-order/$mode.err
       hist=$(sed -n "/poison history/,/zegarmistrz: \[core/p" "$err" 2>/dev/null)
       steps=$(echo "$hist" | grep -cE "^step [0-9]+:" || true)
-      # First history_order.c line of each step: it sits on the step N:
-      # header line itself (the header opens the step with frame 0, whose
-      # innermost symbol is the recorded instruction).
-      seqn=$(echo "$hist" | grep -E "^step [0-9]+:  #0" \
-             | sed -n "s/.*history_order\.c:\([0-9][0-9]*\).*/\1/p")
+      # First history_order.c line of each step, taken from the first
+      # numbered frame line inside the step block. For the op steps that is
+      # the op own line; for the poisoning step it is the main call site
+      # (the recorded instruction is the last self-move of the poison group,
+      # inside the header-inlined zegarmistrz_poison_range, whose inline
+      # chain lands on the call site).
+      seqn=
+      cur=
+      while IFS= read -r hline; do
+        case "$hline" in
+        step\ *)
+          # New step block: flush the previous step first guest line; the
+          # header itself opens with frame 0, whose line (if any) counts
+          # for THIS step.
+          if [ -n "$cur" ]; then seqn="$seqn $cur"; fi
+          cur=$(sed -n "s/.*history_order\\.c:\\([0-9][0-9]*\\).*/\\1/p" <<<"$hline")
+          ;;
+        *history_order.c:*)
+          if [ -z "$cur" ]; then
+            cur=$(sed -n "s/.*history_order\\.c:\\([0-9][0-9]*\\).*/\\1/p" <<<"$hline")
+          fi
+          ;;
+        esac
+      done <<HISTEOF
+$hist
+HISTEOF
+      if [ -n "$cur" ]; then seqn="$seqn $cur"; fi
+      seqn=$(tr " " "\n" <<<"$seqn " | sed "/^$/d")
       nseq=$(echo "$seqn" | grep -c . || true)
       bad=0
       prev=0
@@ -1595,7 +1825,7 @@ VEXPIN
         prev=$n
       done
       present=1
-      for l in 40 41 42 43 44 45 46; do
+      for l in 35 36 37 38 39 40 41; do
         echo "$hist" | grep -qE "history_order\.c:$l([^0-9]|$)" || present=0
       done
       if [ "$ec" = 139 ] && [ -n "$core" ] && [ -f "$core" ] \

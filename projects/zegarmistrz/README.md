@@ -98,11 +98,28 @@ profile.
 ## Guest-side API: `include/zegarmistrz.h`
 
 A header-only C client library: `zegarmistrz_poison_range(ptr, size,
-flags)`, `zegarmistrz_unpoison_range(ptr, size)`, `zegarmistrz_query()`,
-and `is_in_zegarmistrz()`. Everything is static inline and behaves as a
-no-op outside the emulator, so the same binary runs natively and under
-zegarmistrz. (Under Fil-C the calls become runtime natives; see the
-header's comments.)
+flags)`, `zegarmistrz_unpoison_range(ptr, size)`,
+`zegarmistrz_declassify(x)`, and `is_in_zegarmistrz()`. Everything is
+static inline and behaves as a no-op outside the emulator, so the same
+binary runs natively and under zegarmistrz.
+
+Host calls are **section-labeled instructions**: next to each request the
+header emits a 4-byte back-reference (`insn_addr - entry_addr`) in an ELF
+section named `.zegarmistrz_<request>` (`SHF_ALLOC|SHF_GNU_RETAIN`, align
+4), pointing at a labeled no-op — a `movq %qN,%qN` self-move for the
+poison/unpoison/declassify arguments, a `xorl %kN,%kN` self-xor for
+`is_in_zegarmistrz()`. The assembler/linker resolve the label statically in
+no-PIE, PIE, and `.so` alike. The emulator scans those sections in every
+module it maps (main executable, interpreter, and everything the guest
+ld.so maps), and fires a request when its labeled instruction executes;
+multi-argument requests are N consecutive self-moves per invocation
+(poison_range: ptr, size, flags; unpoison_range: ptr, size) and fire once,
+at the last one, reading every argument register. There is no magic call
+address and no CPUID identity: CPUID passes the host's leaves through
+unchanged (minus interpreter-unmodelable features — see below), and
+`is_in_zegarmistrz()` is true exactly because the emulator produces 1 for
+the labeled self-xor where hardware produces 0. (Under Fil-C the calls
+become runtime natives; see the header's comments.)
 
 ## Catching errors: three worked examples
 
@@ -546,9 +563,18 @@ the passthrough mode, which only `--passthrough-signals` selects).
   `-fomit-frame-pointer` code unwinds exactly; the RBP-chain walk and an
   approximate stack scan remain only as fallbacks for guests without
   usable CFI.
-- **CPUID presence.** The hypervisor bit (CPUID.1:ECX bit 31) plus
-  hypervisor leaf `0x40000000` with vendor string `"Zegarmistrz"`;
-  leaves `0x40000001`+ read zero.
+- **Section-label host calls.** Guest modules ask for services by labeling
+  no-op instructions (self-moves / the is-in self-xor) with 4-byte
+  back-references in `.zegarmistrz_*` ELF sections; the loader and the
+  file-backed-mmap path scan every mapped module and fill a registry the
+  MOV/XOR dispatch consults by RIP (`src/zeg_sections.cpp`). Munmap,
+  mremap, and MAP_FIXED replacement drop the removed range's labels, so a
+  dlclose plus address reuse can never fire stale labels.
+- **CPUID passthrough.** The emulator reports exactly what the host CPU
+  reports, hypervisor leaves included — presence is signaled by the labeled
+  is-in instruction, not by a vendor identity. The one deliberate lie: leaf
+  7 hides what the interpreter cannot execute (AMX tile state, CET, UINTR,
+  HRESET, AVX-VNNI-INT8, AMX-FP16).
 
 ## Implementation details
 

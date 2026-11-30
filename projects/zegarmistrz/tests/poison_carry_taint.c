@@ -6,18 +6,14 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 int main(int argc, char** argv) {
     if (argc != 2)
         return 2;
     const char* mode = argv[1];
     static volatile uint64_t secret = 3;
-    magic(1, (void*)&secret, sizeof(secret), 4u); // CANNOT_BRANCH
+    zegarmistrz_poison_range((void*)&secret, sizeof(secret), 4u); // CANNOT_BRANCH
     uint64_t s = secret;
     uint64_t res = 0;
 

@@ -128,4 +128,69 @@ struct Emulator {
     uint64_t exe_phnum = 0;
     uint64_t interp_base = 0;
     std::string interp_path;
+
+    // --- section-label host-call registry ----------------------------------
+    //
+    // Guest modules ask for host services with LABELED INSTRUCTIONS instead
+    // of a magic call target: a guest function emits, next to the instruction
+    // that carries the request, a 4-byte little-endian back-reference in an
+    // ELF section named ".zegarmistrz_<request>" (SHT_PROGBITS,
+    // SHF_ALLOC|SHF_GNU_RETAIN, align 4). The entry value is
+    // self_move_addr - entry_addr: the offset of the labeled instruction, a
+    // self-move (`movq %qN,%qN`) or the is-in self-xor (`xorl %kN,%kN`), so
+    // ld resolves it statically in no-PIE, PIE, and .so alike. The emulator
+    // scans those sections in every mapped module (see zeg_sections.cpp) and
+    // keeps the labeled instructions here; the MOV/XOR dispatch checks the
+    // registry by RIP and fires the request when a labeled instruction
+    // executes (multi-argument requests are consecutive self-moves and fire
+    // once at the group's LAST slot, reading every argument register).
+    //
+    // Requests (section suffix -> kind, arity):
+    //   poison_range    -> ZEG_REQ_POISON_RANGE,    3 (ptr, size, flags)
+    //   unpoison_range  -> ZEG_REQ_UNPOISON_RANGE,  2 (ptr, size)
+    //   declassify      -> ZEG_REQ_DEC,             1 (x: the register's
+    //                                                  taint is cleared)
+    //   is_in           -> ZEG_REQ_IS_IN,           1 (the register is set
+    //                                                  to 1 instead of 0)
+    // Unknown suffixes are skipped at registration (forward compatibility).
+    enum : uint8_t {
+        ZEG_REQ_POISON_RANGE = 1,
+        ZEG_REQ_UNPOISON_RANGE = 2,
+        ZEG_REQ_DEC = 3,
+        ZEG_REQ_IS_IN = 4,
+    };
+
+    struct ZegSpecial {
+        uint64_t addr = 0; // guest VA of the labeled instruction
+        uint32_t group = 0; // group id (sequential per registration; diagnostics)
+        uint32_t slot = 0; // this instruction's slot within its group
+        uint32_t arity = 0; // group size (1..3)
+        uint8_t kind = 0; // ZEG_REQ_* (section suffix)
+        uint8_t regs[3] = {0, 0, 0}; // argument GPR indices, slot order
+    };
+
+    // Guards zeg_specials. Registration is rare (module load/unload);
+    // dispatch reads are hot, so they gate on has_specials (relaxed) first
+    // and only lock when a module actually has labeled instructions.
+    std::mutex zeg_mu;
+    std::vector<ZegSpecial> zeg_specials; // sorted by addr
+    std::atomic<bool> has_specials{false};
+
+    // Scan `path` (an ELF64 module; bias is its load bias, guest VA = ELF
+    // vaddr + bias) for .zegarmistrz_* sections and insert the labeled
+    // instructions into the registry, replacing anything already registered
+    // for the module's span. Malformed entries are skipped with a -v note;
+    // an unopenable or non-ELF file registers nothing. Never throws.
+    void zeg_register_module(const std::string& path, uint64_t bias);
+
+    // Drop every registration whose instruction address lies in
+    // [start, start+len): called wherever guest mappings are removed
+    // (munmap/mremap/MAP_FIXED mmap replacement), so a dlclose followed by
+    // an address reuse can never leave stale specials behind.
+    void zeg_unregister_range(uint64_t start, uint64_t len);
+
+    // zeg_unregister_range's body without the lock; zeg_sections.cpp's
+    // register path (which publishes under one held zeg_mu) uses it
+    // directly. Everything else goes through zeg_unregister_range.
+    void zeg_drop_range(uint64_t start, uint64_t len);
 };

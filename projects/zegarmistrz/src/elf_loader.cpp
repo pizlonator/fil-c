@@ -166,6 +166,14 @@ LoadedObj elf_load_object(Emulator* emu, const std::string& path,
         }
     }
 
+    // Section-label host calls: scan this module's .zegarmistrz_* sections
+    // and register its labeled instructions (the main executable and the
+    // interpreter are loaded here, not via guest mmap syscalls). Runs after
+    // the PT_LOADs are mapped, though the scan reads the file, so mapping
+    // order would not matter.
+    if (emu)
+        emu->zeg_register_module(path, bias);
+
     // Translate e_phoff (a file offset) to the mapped virtual address by
     // finding the PT_LOAD that contains it. (For PIE with lo==0 this is
     // bias+e_phoff, but for ET_EXEC the file offset and vaddr differ.)

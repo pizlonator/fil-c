@@ -5,18 +5,14 @@
 // Expect exit 139 with cannot-branch.
 #include <stdint.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 int main(void) {
     static volatile uint64_t secret = 0x123456789abcdef0ULL;
     static volatile uint64_t slot = 0;
 
     // Poison secret with CANNOT_BRANCH (bit 2).
-    magic(1, (void*)&secret, sizeof(secret), 4u);
+    zegarmistrz_poison_range((void*)&secret, sizeof(secret), 4u);
 
     uint64_t v = secret;
     // First spill sets CANNOT_BRANCH | CLEAR_BRANCH_ON_STORE on slot.

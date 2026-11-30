@@ -32,11 +32,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 // Real no-op function: a regressed call/jmp/ret survives it (safe).
 static void ok_fn(void) {}
@@ -47,7 +43,7 @@ static volatile int islot = 666;
 // CANNOT_BRANCH only (flags 4u): the control-flow dimension.
 static uint64_t tainted_u64(uint64_t v) {
     slot = v;
-    magic(1, (void*)&slot, sizeof(slot), 4u); // op=poison, cannot-branch
+    zegarmistrz_poison_range((void*)&slot, sizeof(slot), 4u); // op=poison, cannot-branch
     return slot; // volatile load: the value acquires the taint
 }
 
@@ -57,7 +53,7 @@ static char dst_buf[64];
 int main(int argc, char** argv) {
     const char* which = argc > 1 ? argv[1] : "";
     if (strcmp(which, "jcc") == 0) {
-        magic(1, (void*)&islot, sizeof(islot), 4u); // cannot-branch
+        zegarmistrz_poison_range((void*)&islot, sizeof(islot), 4u); // cannot-branch
         int value = islot; // volatile load: the value acquires the taint
         if (value) asm volatile("" : : : "memory");
     } else if (strcmp(which, "jcxz") == 0) {
@@ -80,7 +76,7 @@ int main(int argc, char** argv) {
         size_t n = (size_t)tainted_u64(4);
         asm volatile("rep movsb" : "+S"(s), "+D"(d), "+c"(n) : : "memory");
     } else if (strcmp(which, "indirect-call") == 0) {
-        magic(1, (void*)&fslot, sizeof(fslot), 4u); // cannot-branch
+        zegarmistrz_poison_range((void*)&fslot, sizeof(fslot), 4u); // cannot-branch
         void (*g)(void) = fslot; // volatile load: the pointer is tainted
         g();
     } else if (strcmp(which, "indirect-jmp") == 0) {

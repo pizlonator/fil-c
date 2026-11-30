@@ -3,17 +3,13 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static void ok(void) { write(1, "called\n", 7); }
 
 int main(void) {
     static void (*volatile fp)(void) = ok;
-    magic(1, (void*)&fp, sizeof(fp), 4u); // op=poison, cannot-branch
+    zegarmistrz_poison_range((void*)&fp, sizeof(fp), 4u); // op=poison, cannot-branch
     void (*g)(void);
     // Load the tainted pointer (load itself is legal).
     g = fp; // volatile load

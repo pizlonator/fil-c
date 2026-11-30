@@ -308,64 +308,66 @@ void mem_move_poison(Emulator*, uint64_t old_addr, size_t old_size,
         g_poison_hist[new_addr + (e.first - old_addr)] = e.second;
 }
 
+// Fire a registered section-label host request (see mem.h). This is the
+// former mem_client_request poison/unpoison body verbatim, minus the magic
+// CALL and its RAX result: the labeled self-moves carry the arguments in
+// registers (the group fires once at its last slot) and the requests return
+// nothing.
 template<typename TaintT>
-uint64_t mem_client_request(Emulator* emu, CPU<TaintT>* cpu, uint64_t op,
-                            uint64_t ptr, uint64_t size, uint64_t flags) {
-    (void)cpu;
-    if (op == 0)
-        return 0; // no-op/query
-    if (op == 1) {
-        mem_poison_range(emu, ptr, (size_t)size, (unsigned)flags);
-        if constexpr (TaintT::has_history) {
-            // Seed each byte's provenance with the poisoning call site: the
-            // magic CALL's own RIP (exec_one sets zeg_history_pc pre-advance
-            // and exec_call intercepts the magic target before advancing).
-            // Only ranges poisoned with a value-taint flag ever produce
-            // tainted values (CANNOT_LOAD/CANNOT_STORE-only or CLEAR_*-only
-            // ranges never set a taint bit), so skip the seeding for those.
-            // Union semantics: re-poisoning a byte ORs the new poison site
-            // into its provenance instead of replacing it, matching
-            // mem_poison_range's bit-OR; a byte erased by op 2 starts fresh
-            // with the new call site.
-            unsigned kind = (unsigned)flags & 0xff;
-            if (size && (kind & (POISON_CANNOT_BRANCH |
-                                 POISON_CANNOT_INDEX |
-                                 POISON_CANNOT_VAR_TIME_OP))) {
-                // One step for the poisoning call site: the magic CALL's own
-                // RIP + its execution seq (exec_one sets both pre-advance and
-                // exec_call intercepts the magic target before advancing).
-                std::lock_guard<std::mutex> l(g_poison_mu);
-                if constexpr (TaintT::records_frames) {
-                    // Deep modes: the recorded stack, frame 0 =
-                    // zeg_history_pc (the step's pc) and the unwound callers
-                    // behind it.
-                    std::vector<uint64_t> stack;
-                    zeg_history_record_stack(stack);
-                    ZegHistStep step;
-                    if (!stack.empty()) {
-                        step.pc = stack.front();
-                        stack.erase(stack.begin());
-                    } else {
-                        step.pc = zeg_history_pc;
-                    }
-                    step.seq = zeg_history_seq;
-                    step.callers = std::move(stack);
-                    for (size_t i = 0; i < (size_t)size; i++)
-                        zeg_trail_add_stack(g_poison_hist[ptr + i], step);
+void zeg_fire_request(CPU<TaintT>* cpu, unsigned kind, const uint64_t args[3]) {
+    Emulator* emu = cpu->emu;
+    uint64_t ptr = args[0];
+    uint64_t size = args[1];
+    if (kind == Emulator::ZEG_REQ_UNPOISON_RANGE) {
+        mem_unpoison_range(emu, ptr, (size_t)size);
+        return;
+    }
+    if (kind != Emulator::ZEG_REQ_POISON_RANGE)
+        guest_error(cpu, "bad poisoning client request (unknown kind)");
+    uint64_t flags = args[2];
+    mem_poison_range(emu, ptr, (size_t)size, (unsigned)flags);
+    if constexpr (TaintT::has_history) {
+        // Seed each byte's provenance with the poisoning call site: the
+        // labeled self-move that fired this group (exec_one sets
+        // zeg_history_pc pre-advance, so it is exactly this instruction).
+        // Only ranges poisoned with a value-taint flag ever produce
+        // tainted values (CANNOT_LOAD/CANNOT_STORE-only or CLEAR_*-only
+        // ranges never set a taint bit), so skip the seeding for those.
+        // Union semantics: re-poisoning a byte ORs the new poison site
+        // into its provenance instead of replacing it, matching
+        // mem_poison_range's bit-OR; a byte erased by unpoison starts
+        // fresh with the new call site.
+        unsigned kind_mask = (unsigned)flags & 0xff;
+        if (size && (kind_mask & (POISON_CANNOT_BRANCH |
+                                  POISON_CANNOT_INDEX |
+                                  POISON_CANNOT_VAR_TIME_OP))) {
+            // One step for the poisoning call site: the firing
+            // instruction's RIP + its execution seq (exec_one sets both
+            // pre-advance).
+            std::lock_guard<std::mutex> l(g_poison_mu);
+            if constexpr (TaintT::records_frames) {
+                // Deep modes: the recorded stack, frame 0 = zeg_history_pc
+                // (the step's pc) and the unwound callers behind it.
+                std::vector<uint64_t> stack;
+                zeg_history_record_stack(stack);
+                ZegHistStep step;
+                if (!stack.empty()) {
+                    step.pc = stack.front();
+                    stack.erase(stack.begin());
                 } else {
-                    ZegHistStep step{zeg_history_pc, zeg_history_seq, {}};
-                    for (size_t i = 0; i < (size_t)size; i++)
-                        zeg_trail_add_pc(g_poison_hist[ptr + i], step);
+                    step.pc = zeg_history_pc;
                 }
+                step.seq = zeg_history_seq;
+                step.callers = std::move(stack);
+                for (size_t i = 0; i < (size_t)size; i++)
+                    zeg_trail_add_stack(g_poison_hist[ptr + i], step);
+            } else {
+                ZegHistStep step{zeg_history_pc, zeg_history_seq, {}};
+                for (size_t i = 0; i < (size_t)size; i++)
+                    zeg_trail_add_pc(g_poison_hist[ptr + i], step);
             }
         }
-        return 0;
     }
-    if (op == 2) {
-        mem_unpoison_range(emu, ptr, (size_t)size);
-        return 0;
-    }
-    guest_error(cpu, "bad poisoning client request (unknown op)");
 }
 
 static uint64_t g_watch_base = 0;
@@ -932,14 +934,11 @@ template void mem_note_store<HistoryTaint>(CPU<HistoryTaint>*, uint64_t,
                                            size_t, HistoryTaint);
 template void mem_note_store<DeepHistoryTaint>(CPU<DeepHistoryTaint>*, uint64_t,
                                                size_t, DeepHistoryTaint);
-template uint64_t mem_client_request<Taint>(Emulator*, CPU<Taint>*, uint64_t,
-                                            uint64_t, uint64_t, uint64_t);
-template uint64_t mem_client_request<HistoryTaint>(Emulator*,
-                                                   CPU<HistoryTaint>*, uint64_t,
-                                                   uint64_t, uint64_t,
-                                                   uint64_t);
-template uint64_t mem_client_request<DeepHistoryTaint>(
-    Emulator*, CPU<DeepHistoryTaint>*, uint64_t, uint64_t, uint64_t, uint64_t);
+template void zeg_fire_request<Taint>(CPU<Taint>*, unsigned, const uint64_t[3]);
+template void zeg_fire_request<HistoryTaint>(CPU<HistoryTaint>*, unsigned,
+                                             const uint64_t[3]);
+template void zeg_fire_request<DeepHistoryTaint>(CPU<DeepHistoryTaint>*,
+                                                 unsigned, const uint64_t[3]);
 template void guest_error<Taint>(CPU<Taint>*, const char*,
                                               uint64_t,
                                               std::vector<ZegHistStep>);

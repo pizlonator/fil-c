@@ -21,14 +21,7 @@
 #include <stdio.h>
 
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-
-        op, ptr, size, flags);
-
-}
+#include "zegarmistrz.h"
 
 static volatile uint64_t clean_count = 8;
 
@@ -42,7 +35,7 @@ int main(void) {
 
     // (1) Poison CANNOT_VAR_TIME_OP only: no CLEAR_VAR_TIME_OP_ON_STORE.
 
-    magic(1, (void*)&slot, sizeof(slot), 64u);
+    zegarmistrz_poison_range((void*)&slot, sizeof(slot), 64u);
 
     // (2) Store a clean count into the poisoned slot: must not fault and
 

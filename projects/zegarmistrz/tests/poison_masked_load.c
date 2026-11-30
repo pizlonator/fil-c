@@ -10,11 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 __attribute__((aligned(64))) static volatile uint8_t buf[64];
 __attribute__((aligned(64))) static volatile uint8_t out[64];
@@ -27,7 +23,7 @@ int main(void) {
     // Poison byte 3 (disabled, odd) with cannot-load (bit0) + cannot-branch
     // (bit2). Masked load must NOT fault (disabled bytes untouched) and
     // must NOT taint.
-    magic(1, (void*)&buf[3], 1, 1u | 4u);
+    zegarmistrz_poison_range((void*)&buf[3], 1, 1u | 4u);
     __m512i v = _mm512_maskz_loadu_epi8(k, (void*)buf);
     _mm512_storeu_si512((void*)out, v);
     __asm__ volatile("" ::: "memory");
@@ -45,7 +41,7 @@ int main(void) {
         return 11;
     // No fault so far: disabled poison ignored. Now poison byte 0 (enabled)
     // with cannot-load: masked load must fault.
-    magic(1, (void*)&buf[0], 1, 1u);
+    zegarmistrz_poison_range((void*)&buf[0], 1, 1u);
     __m512i w = _mm512_maskz_loadu_epi8(k, (void*)buf);
     _mm512_storeu_si512(out, w);
     (void)w;

@@ -3,17 +3,13 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static volatile char buf[64];
 
 int main(void) {
     buf[0] = 'x';
-    magic(1, (void*)buf, sizeof(buf), 1u); // op=poison, cannot-load
+    zegarmistrz_poison_range((void*)buf, sizeof(buf), 1u); // op=poison, cannot-load
     // This load must fault.
     char c = buf[0];
     (void)c;

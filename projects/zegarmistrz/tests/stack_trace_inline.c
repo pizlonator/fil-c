@@ -6,15 +6,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static inline __attribute__((always_inline)) void inner_boom(
     volatile char* buf) {
-    magic(1, (void*)buf, 64, 1u); // poison cannot-load
+    zegarmistrz_poison_range((void*)buf, 64, 1u); // poison cannot-load
     char c = buf[0];              // must fault (physically inside outer_boom)
     (void)c;
 }

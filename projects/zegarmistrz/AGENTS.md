@@ -49,6 +49,12 @@ implementation details, invariants, and gotchas.
   loop. `SIGUSR1` dumps a guest backtrace (debug aid).
 - `src/elf_loader.{h,cpp}` — ELF64 loader: maps each object's `PT_LOAD`s,
   loads `PT_INTERP` first, exposes entry/`AT_PHDR`/`AT_ENTRY`/`AT_BASE`.
+- `src/zeg_sections.cpp` — the section-label host-call registry: scans
+  every mapped module for `.zegarmistrz_*` sections, validates and groups
+  the labeled instructions (arity runs, per-entry Zydis decode through the
+  file's `PT_LOAD`s), and publishes them into `Emulator::zeg_specials`;
+  `zeg_unregister_range` rides `maps_remove_range`. See "The poisoning
+  ABI" below.
 - `src/mem.{h,cpp}` — the one memory pipeline + the per-byte poison map +
   host-fault recovery (`sigsetjmp`-based). Passthrough mode
   (`mem_set_passthrough`, selected only by `--passthrough-signals`) is a
@@ -184,6 +190,26 @@ How cases work:
   `poison-combo` cases carry an
   optional third field that **bans** a substring — used to assert the LEA
   exemption keeps `cannot-index` out of a var-time fault's stderr.
+- **Section-label mechanism tests**: `declassify` (poison
+  CANNOT_BRANCH|CANNOT_INDEX, sum the buffer, `zegarmistrz_declassify()`
+  the sum, branch on it -- legal only because the declassify cleared the
+  register's taint) must exit 0; `declassify-missing` is its non-vacuity
+  twin (no declassify call: the branch faults 139 + core + cannot-branch
+  under the emulator; natively it passes, so the case is emulator-only);
+  `is-in-section` runs BOTH legs (the labeled is-in self-xor yields 1
+  under the emulator, the plain xor 0 natively); `zeg-sections-shlib`
+  exercises multi-module registration (the helper .so and the main binary
+  each carry their own `.zegarmistrz_*` sections; the ok leg runs poison /
+  unpoison / declassify through both, the fault leg proves the .so's own
+  poison faults its own read); `zeg-sections-group` pins the multi-argument
+  grouping (poison_range's three consecutive labeled self-moves fire once
+  at the last slot reading ptr/size/flags in slot order -- an ok leg with a
+  range strictly inside the buffer, plus cannot-load and cannot-store fault
+  legs). `cpuid-emulated` diffs the guest's leaf/subleaf sweep against the
+  same binary's NATIVE sweep (captured at compile time; byte-identical --
+  CPUID is pure passthrough now -- with the interpreter-unmodelable leaf-7
+  bits and leaf 1's per-core APIC ID masked identically in both legs, see
+  tests/cpuid_vendor.c).
 - **Clean-run poisoning tests** must exit 0 with their ok line:
   `poison-unpoison`, `poison-clear`, `poison-launder-clear`,
   `poison-index-lea`, `poison-index-nop`, and the poison-ortho
@@ -209,7 +235,22 @@ How cases work:
   `shufpd-sdm` is emulator-only (no native leg at all). `poly1305-kat`
   additionally needs OpenSSL dev headers + libcrypto and is SKIPPED (not
   failed) when that compile fails. `filc-hello` runs the repo-root Fil-C `./hello`
-  (skipped if it is not an ELF, e.g. a Cosmopolitan APE image).
+  (skipped if it is not an ELF, e.g. a Cosmopolitan APE image). It is
+  also **flavor-gated**: the case greps `./hello`'s NEEDED list for
+  `libc.so.6666` — the same glibc-flavor marker `filc/run-tests` probes
+  for `needsGLIBC` — and runs only when the binary's flavor matches the
+  pizfix flavor on the box; on a mismatch the guest ld.so cannot load
+  the binary's libc and exits 127, which is an environment gap (rebuild
+  `./hello` in the current flavor), not a regression.
+  `zegfilc-emulated` compiles `tests/zegarmistrz_filc.c` with the repo-root
+  Fil-C clang and runs the pizlonated guest under the emulator: the
+  is-in self-xor must fire (is-in=1), the poisoned buffer's checksum must
+  be branchable after declassify, and the guest must exit 0 (skipped when
+  the Fil-C toolchain is not built or the compile fails). The guest is a
+  musl-FLAVOR binary on a musl-flavor pizfix box and works under the
+  emulator there too — the legacy-clone TLS swap that used to break
+  musl-flavor Fil-C guests (see the gotcha above) is fixed, so the case
+  needs no flavor gate.
 - `core-gdb` runs `gdb -batch -ex bt` on a produced core and asserts the
   backtrace shows the guest's `boom` → `main` and **no** interpreter
   frames. `stack-trace*` check the banner/trace/core ordering;
@@ -624,18 +665,32 @@ part; `tests/poison_launder_*.c` pin it):
 - cannot-load / cannot-store / clear bits are sticky — stores never
   remove them (only `zegarmistrz_unpoison_range` does).
 
-## The poisoning ABI
+## The poisoning ABI: section-label host calls
 
-Client requests are `CALL`s to the magic address `0x1410141014101410`
-with `RDI=op`, `RSI=ptr`, `RDX=size`, `RCX=flags`; result 0 in `RAX`.
-`exec_call` intercepts the magic target **before** pushing a return
-address and just advances RIP. (A `jmp` to the address would fault — the
-guest header's opaque asm exists partly to stop the compiler turning the
-call into a tail call.)
+A client request is a LABELED INSTRUCTION, not a call. The guest header
+(`include/zegarmistrz.h`) emits, per request, a 4-byte little-endian
+back-reference in an ELF section named `.zegarmistrz_<request>`
+(`SHT_PROGBITS`, `SHF_ALLOC|SHF_GNU_RETAIN`, align 4) holding
+`insn_addr - entry_addr`: the offset of the labeled instruction itself —
+a `movq %qN,%qN` self-move (the request's argument carrier) or the
+`xorl %kN,%kN` self-xor for is-in. ld resolves the difference statically
+in no-PIE, PIE, and shared objects alike, and the labeled instruction is a
+real architectural no-op, so native execution is untouched.
 
-- op 0: no-op/query, returns 0.
-- op 1: poison — OR `flags` (masked to 8 bits) into each byte of
-  `[ptr, ptr+size)`:
+`src/zeg_sections.cpp` scans every module the emulator maps — the main
+executable and the interpreter (`elf_load_object`, which has the file open
+and the exact load bias) and every file-backed guest mmap that resolves to
+an ELF load base (`do_mmap`'s `file_mapping_info` branch — how dlopen'd
+`.so`s register). The scan reads the labeled instructions' bytes from the
+FILE (through the module's `PT_LOAD`s: VA -> `p_offset`), Zydis-decodes
+them, and demands the exact shape (MOV r/m64,r64 reg==rm for the
+self-moves, XOR r32,r32 reg==rm for is-in); malformed entries drop their
+whole arity-group (never fatal — a foreign library could carry junk
+sections), and unknown `.zegarmistrz_*` suffixes skip their section
+(forward compatibility). The known requests:
+
+- `.zegarmistrz_poison_range` — arity 3 (ptr, size, flags): poison — OR
+  `flags` (masked to 8 bits) into each byte of `[ptr, ptr+size)`:
   - bit0 `POISON_CANNOT_LOAD` (0x1)
   - bit1 `POISON_CANNOT_STORE` (0x2)
   - bit2 `POISON_CANNOT_BRANCH` (0x4)
@@ -644,7 +699,33 @@ call into a tail call.)
   - bit5 `POISON_CLEAR_INDEX_ON_STORE` (0x20)
   - bit6 `POISON_CANNOT_VAR_TIME_OP` (0x40)
   - bit7 `POISON_CLEAR_VAR_TIME_OP_ON_STORE` (0x80)
-- op 2: unpoison — erase the map entries in `[ptr, ptr+size)`.
+- `.zegarmistrz_unpoison_range` — arity 2 (ptr, size): unpoison — erase
+  the map entries in `[ptr, ptr+size)`.
+- `.zegarmistrz_declassify` — arity 1 (x): the register loses its taint
+  (its value is untouched); handled inline by the MOV dispatch.
+- `.zegarmistrz_is_in` — arity 1 (x): the labeled self-xor produces 1 in
+  the register instead of the hardware zero (flags computed from 1, taint
+  cleared); handled inline by the XOR zero-idiom path in `exec_alu`.
+
+Multi-argument requests are N consecutive self-moves per invocation, so a
+module's per-section entry list is chopped into consecutive arity-runs and
+each group fires exactly once, at its LAST labeled instruction, reading
+every argument register resolved at registration time (the registry
+records the argument GPR indices, not just the instruction addresses).
+
+Dispatch: `exec_mov`/`exec_alu` gate on `emu.has_specials` (a relaxed
+atomic — guests without labeled modules pay one load) and look the
+instruction's RIP up in the registry (`zeg_lookup`: mutex-guarded binary
+search; `zeg_fire_group` copies the hit out so nothing holds a
+registry-internal pointer across a fire). Unregistration rides
+`maps_remove_range` (munmap / mremap / MAP_FIXED replacement all funnel
+through it), so a dlclose followed by an address reuse can never fire
+stale labels. A registration replaces whatever was registered for the
+module's span, and a plausibility gate (`zeg_bias_plausible`) rejects
+biases whose executable segments are not mapped executable at bias+vaddr —
+the guest ld.so mmaps each ELF file several times (segment installs and
+transient whole-file header probes) and only the real load-base mappings
+pass.
 
 Syscall arguments (RAX number + RDI,RSI,RDX,R10,R8,R9) reject
 cannot-branch and cannot-index taint ("tainted value passed to
@@ -712,8 +793,8 @@ per-step frame cap once via `zeg_set_history_frames` (`=N` -> N,
   seq, with the recorded stack in `callers` in the deep modes; empty
   `callers` in mode 1). The poisoning
   client request
-  (op 1) unions the magic CALL's own RIP (with its execution seq) into
-  every byte it poisons with
+  (poison_range) unions the firing self-move's own RIP (with its execution
+  seq) into every byte it poisons with
   a value-taint flag (CANNOT_BRANCH/CANNOT_INDEX/CANNOT_VAR_TIME_OP —
   CANNOT_LOAD/CANNOT_STORE-only or CLEAR_*-only ranges never produce
   value taints, so they skip the seeding): re-poisoning a byte ORs the
@@ -940,8 +1021,7 @@ var-time reason wins over an "unimplemented" error in `everything` mode.
 Its order of business:
 
 1. Branch family (Jcc/JMP/CALL/RET/JCXZ/LOOP...) returns early — CTRL
-   dependencies stay on the cannot-branch checks; this also exempts the
-   magic client-request CALL.
+   dependencies stay on the cannot-branch checks.
 2. Form-aware carve-outs: `CMPXCHG` register form is guaranteed (§7.2)
    while the memory form is §5; `FLD` register form is data movement
    while `FLD` from memory is §5.
@@ -969,39 +1049,51 @@ Its order of business:
 
 ## The guest-side header library
 
-`include/zegarmistrz.h` is static-inline and compiler-defensive:
+`include/zegarmistrz.h` is static-inline; the yolo paths emit the
+section-label snippets themselves (see "The poisoning ABI" above):
 
-- `is_in_zegarmistrz()` runs both CPUIDs (inline asm) on every call, no
-  caching: gate on CPUID.1:ECX bit 31, then match the vendor signature
-  at leaf `0x40000000`.
-- `zegarmistrz_client_request()` no-ops (returns 0) unless detected;
-  otherwise makes the magic call. An opaque `asm volatile` before the
-  call hides the target/args from the optimizer and another one
-  consumes the result after it (prevents a tail-call `jmp`, which would
-  fault — the address is only meaningful as a CALL target).
-- **Under `__FILC__`** the header instead declares the two entry points
-  `extern`; they are provided by the Fil-C runtime (libpizlo) as natives
-  `filc_native_is_in_zegarmistrz` /
-  `filc_native_zegarmistrz_client_request` (registered in
-  `libpas/src/libpas/generate_pizlonated_forwarders.rb`, implemented in
-  `libpas/src/libpas/filc_runtime.c`). The runtime wrapper check-reads
-  `[ptr, ptr+size)` before issuing the magic call from yolo code, so
-  pizlonated guests use the same API safely. See the fil-c README for
-  the runtime side.
+- `is_in_zegarmistrz()` is the labeled self-xor (`xorl %kN,%kN` with a
+  `.zegarmistrz_is_in` label): the emulator produces 1, hardware
+  produces the plain xor zero. `cc` is clobbered (the xorl writes
+  flags). Not cached: the xorl runs on every call.
+- `zegarmistrz_poison_range` / `zegarmistrz_unpoison_range` /
+  `zegarmistrz_declassify` each emit their labeled self-moves in one
+  inline-asm block (so one invocation's argument group stays
+  consecutive in the output section); pointers are cast to integers
+  (`uintptr_t`) before they reach the asm. poison/unpoison return void;
+  declassify returns its argument.
+- **Under `__FILC__`** the header is exactly the same snippets: FilPizlonator's
+  inline-assembly checker (see `matchZegarmistrzSnippet` in
+  `validateSafeInlineAsm` in `llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp`)
+  allowlists the labeled-snippet pattern for pizlonated code — integer
+  operands and returns with the width pinned by the instruction kind
+  (`movq` groups are 64-bit, the `xorl` group is 32-bit), the verbatim
+  pushsection...popsection label emission with a `.zegarmistrz_`-prefixed
+  section, `+r` self-move operands (the asm returns what it takes), only
+  the clang-standard dirflag/fpsr/flags clobbers plus memory for the
+  self-move groups and cc for the self-xor, and nothing else — any
+  near-miss falls through to the generic validator and is rejected. There
+  are no runtime natives behind these calls anymore (the
+  `filc_native_is_in_zegarmistrz` / `filc_native_zegarmistrz_client_request`
+  natives and their `generate_pizlonated_forwarders.rb` registrations are
+  gone; the pizlonated binary executes the snippets itself). The
+  end-to-end proof is the `zegfilc-emulated` run-tests case, which compiles
+  `tests/zegarmistrz_filc.c` with the repo-root Fil-C clang and runs it
+  under the emulator (skipped when that toolchain is not built).
 
-## CPUID presence convention
+## CPUID convention: passthrough, not identity
 
-Per the `cpuid.txt` convention (the recipe `include/zegarmistrz.h`
-documents; implemented in `decode_exec.cpp`):
+Implemented in `decode_exec.cpp`'s `exec_cpuid`:
 
-- `CPUID.1:ECX` bit 31 ("hypervisor present", reserved zero on real
-  silicon) is set.
-- Leaf `0x40000000`: `EAX` = max hypervisor leaf (`0x40000000` itself),
-  `EBX:ECX:EDX` = the 12-byte vendor signature `"Zegarmistrz\0"`
-  (`0x6167655A`, `0x73696D72`, `0x007A7274` — the constants live in
-  `include/zegarmistrz.h` too).
-- Leaves `0x40000001`–`0x4000FFFF` read zero: the host hypervisor's own
-  leaves never leak through.
+- Every leaf is passed through to the host CPU unchanged — hypervisor
+  leaves included. There is no vendor string and no hypervisor bit:
+  presence is signaled by the labeled is-in instruction, and a foreign
+  hypervisor's own leaves show through exactly as they would natively.
+- The one deliberate lie: leaf 7 hides the features the interpreter
+  cannot execute — AMX (tile) state, CET, UINTR, HRESET,
+  AVX-VNNI-INT8, AMX-FP16 — so a guest that trusts CPUID and uses them
+  fails cleanly instead of corrupting state. That masking is a
+  capability report, not an identity claim.
 
 ## Fatal errors, stack traces, and core dumps
 
@@ -1164,7 +1256,11 @@ Virtualized syscalls (`syscall.cpp`):
   stack, TLS; honors `CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID`/
   `CLONE_CHILD_CLEARTID` and issues the ctid futex wake in **both**
   shared and private flavors. The child resumes **after** the syscall
-  with `RAX=0` (never re-executes it).
+  with `RAX=0` (never re-executes it). Legacy `clone` uses the kernel
+  register order — `RDI`=flags, `RSI`=stack, `RDX`=parent_tid,
+  `R10`=child_tid, `R8`=tls; `clone3` names each field in the struct
+  args, so only the legacy form is register-order-sensitive (glibc
+  guests take `clone3`; musl guests take legacy `clone`).
 - `exit` ends just the calling thread (ctid clear + wake +
   `pthread_exit`); `exit_group` (or `exit` from the main thread) ends
   the process. `run_cpu_loop` must **not** `catch (...)` or it eats
@@ -1254,6 +1350,23 @@ ELF loader (`elf_loader.cpp`):
 ## Interpreter/OS-emulation gotchas (learned the hard way)
 
 - `SAR` and any width-sensitive logic: **widths are bytes, not bits**.
+- Legacy `clone` (not `clone3`) register ABI: **arg4 (R10) is the
+  child_tidptr and arg5 (R8) is the TLS pointer** — kernel `clone(2)`
+  order `flags, stack, parent_tid, child_tid, tls` = `RDI, RSI, RDX,
+  R10, R8`. `do_clone` once had the last two swapped (and the comment
+  said `tls, child_tid`); glibc guests never noticed because glibc
+  pthread_create takes the `clone3` path, whose struct args name each
+  field (`do_clone3` was always right). musl guests have no `clone3`,
+  and musl's `clone.s` puts ctid in R10 / tp in R8, so the swap set the
+  child's `fs_base` to libc's `__thread_list_lock` instead of the TCB:
+  `mov %fs:0` in `__pthread_self` then yielded 0, and the first dynamic
+  `__tls_get_addr` — every Fil-C program makes one, from
+  `bmalloc_deallocate` on the runtime's own thread — died reading
+  `self->dtv` at fault_addr=0x8. Symptom: EVERY musl-flavor Fil-C guest
+  (even a trivial hello; the Fil-C runtime always starts the program on
+  a pthread) SIGSEGV'd under the emulator during thread startup/teardown
+  while running fine natively. The `threads` case could not catch it
+  because its guest is a host-gcc/glibc binary.
 - `clone3` children resume after the syscall, not before.
 - `CLONE_CHILD_CLEARTID` writes the tid at start only for
   `CLONE_CHILD_SETTID`; for `CLEARTID`-only the kernel merely clears on

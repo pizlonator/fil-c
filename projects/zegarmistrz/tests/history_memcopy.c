@@ -7,11 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static volatile char src[64];
 static volatile char dst[64];
@@ -19,7 +15,7 @@ static volatile char sinkbuf[64];
 static volatile char sink;
 
 int main(void) {
-    magic(1, (void*)src, sizeof(src), 1u << 3);      // cannot-index poison
+    zegarmistrz_poison_range((void*)src, sizeof(src), 1u << 3);      // cannot-index poison
     for (int i = 0; i < (int)sizeof(src); i++)       // copy loop: load+store round trips
         dst[i] = src[i];
     volatile uint64_t x = *(volatile uint64_t*)(dst + 8); // reload from the copy

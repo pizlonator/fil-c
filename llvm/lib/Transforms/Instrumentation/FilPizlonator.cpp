@@ -10162,6 +10162,314 @@ class Pizlonator {
       return true;
     };
 
+    // The zegarmistrz "section label" host-call snippets (see
+    // projects/zegarmistrz/include/zegarmistrz.h).  A request is a
+    // repetition of exactly this six-line group:
+    //
+    //   <N>:
+    //   .pushsection .zegarmistrz_<suffix>,"aR"
+    //   .balign 4
+    //   .long <N>b - .
+    //   .popsection
+    //   movq <K>, <K>   (or movq %qK, %qK)
+    //   xorl <K>, <K>   (or xorl %kK, %kK) -- is_in only, exactly one group
+    //
+    // where the two operand tokens are the same operand placeholder K in a
+    // clang spelling (${K:q} for movq groups, ${K:k} or plain for the xorl
+    // group; the %qK/%kK/%K forms are accepted as well), and the .long
+    // back-reference names the same label N that the group defines.  The
+    // whole asm statement must consist of such groups and nothing else, all
+    // of one instruction kind (movq groups are the poison_range x3 /
+    // unpoison_range x2 / declassify x1 shape; the xorl shape is the single
+    // is_in group -- mixing kinds is rejected).  Every group's operand is a
+    // "+r" register output with a matching input (which is what clang emits
+    // for "+r"), all operands and results are integers of the width pinned
+    // by the instruction kind (movq => 64-bit, xorl => 32-bit), and the
+    // only clobbers are the clang-standard dirflag/fpsr/flags, plus memory
+    // for the movq groups and cc for the xorl group.
+    //
+    // This is a pure allowlist: it returns true only on an exact match.  On
+    // any mismatch we fall through to the generic validator below, which
+    // sees the snippets' `0:` label lines as unsupported mnemonics exactly
+    // as it did before this pattern was learned.  The section suffix is not
+    // interpreted here beyond the .zegarmistrz_ prefix: the emulator owns
+    // the semantics; this checker only gates safety.
+    auto matchZegarmistrzSnippet = [&]() -> bool {
+      auto allDigits = [](const std::string& s,
+                          unsigned long long& out) -> bool {
+        out = 0;
+        if (s.empty())
+          return false;
+        for (char c : s) {
+          if (!std::isdigit(static_cast<unsigned char>(c)))
+            return false;
+          unsigned long long digit = static_cast<unsigned long long>(c - '0');
+          if (out > (static_cast<unsigned long long>(INT_MAX) - digit) / 10)
+            return false;
+          out = out * 10 + digit;
+        }
+        return true;
+      };
+
+      // Parse one instruction operand: a placeholder spelled in one of the
+      // forms clang (or hand-written IR) produces, with the register width
+      // modifier required to agree with the instruction kind.
+      auto parseZegOperand = [&](const std::string& op, bool isMovq,
+                                 int& placeholderIndex) -> bool {
+        placeholderIndex = -1;
+        if (op.empty())
+          return false;
+        std::string mod;
+        std::string digits;
+        if (op[0] == '$') {
+          if (op.size() >= 2 && op[1] == '{') {
+            size_t end = op.find('}', 2);
+            if (end == std::string::npos || end + 1 != op.size())
+              return false;
+            std::string inner = op.substr(2, end - 2);
+            size_t colon = inner.find(':');
+            if (colon != std::string::npos) {
+              mod = inner.substr(colon + 1);
+              inner = inner.substr(0, colon);
+            }
+            digits = inner;
+          } else
+            digits = op.substr(1);
+        } else if (op[0] == '%') {
+          size_t i = 1;
+          if (i < op.size() &&
+              (op[i] == 'b' || op[i] == 'h' || op[i] == 'w' ||
+               op[i] == 'k' || op[i] == 'q')) {
+            mod = std::string(1, op[i]);
+            ++i;
+          }
+          digits = op.substr(i);
+        } else
+          return false;
+        if (!mod.empty() && mod.size() != 1)
+          return false;
+        if (isMovq) {
+          if (!mod.empty() && mod != "q")
+            return false;
+        } else {
+          if (!mod.empty() && mod != "k")
+            return false;
+        }
+        unsigned long long idx = 0;
+        if (!allDigits(digits, idx))
+          return false;
+        placeholderIndex = static_cast<int>(idx);
+        return true;
+      };
+
+      enum ZegKind { ZegMovq, ZegXorl };
+      ZegKind kind = ZegMovq;
+      size_t numGroups = 0;
+      size_t i = 0;
+      while (i < lines.size()) {
+        if (trim(lines[i]).empty()) {
+          ++i;
+          continue;
+        }
+        if (i + 6 > lines.size())
+          return false;
+        const std::string l1 = trim(lines[i]);
+        const std::string l2 = trim(lines[i + 1]);
+        const std::string l3 = trim(lines[i + 2]);
+        const std::string l4 = trim(lines[i + 3]);
+        const std::string l5 = trim(lines[i + 4]);
+        const std::string l6 = trim(lines[i + 5]);
+
+        // 1) "<N>:" numeric label definition.
+        if (l1.empty() || l1.back() != ':')
+          return false;
+        unsigned long long label = 0;
+        if (!allDigits(l1.substr(0, l1.size() - 1), label))
+          return false;
+
+        // 2) ".pushsection .zegarmistrz_<suffix>,\"aR\"".
+        static const char pushPrefix[] = ".pushsection .zegarmistrz_";
+        const size_t pushPrefixLen = sizeof(pushPrefix) - 1;
+        if (l2.size() <= pushPrefixLen ||
+            l2.compare(0, pushPrefixLen, pushPrefix) != 0)
+          return false;
+        size_t comma = l2.find(',');
+        if (comma == std::string::npos || comma <= pushPrefixLen)
+          return false;
+        std::string suffix =
+            l2.substr(pushPrefixLen, comma - pushPrefixLen);
+        if (suffix.find_first_of("\"' \t") != std::string::npos)
+          return false;
+        if (l2.substr(comma) != ",\"aR\"")
+          return false;
+
+        // 3) ".balign 4".
+        if (l3 != ".balign 4")
+          return false;
+
+        // 4) ".long <N>b - ." back-referencing this group's label.
+        static const char longPrefix[] = ".long ";
+        static const char longSuffix[] = "b - .";
+        const size_t longPrefixLen = sizeof(longPrefix) - 1;
+        const size_t longSuffixLen = sizeof(longSuffix) - 1;
+        if (l4.size() <= longPrefixLen + longSuffixLen ||
+            l4.compare(0, longPrefixLen, longPrefix) != 0 ||
+            l4.compare(l4.size() - longSuffixLen, longSuffixLen,
+                       longSuffix) != 0)
+          return false;
+        unsigned long long refLabel = 0;
+        if (!allDigits(
+                l4.substr(longPrefixLen,
+                          l4.size() - longPrefixLen - longSuffixLen),
+                refLabel))
+          return false;
+        if (refLabel != label)
+          return false;
+
+        // 5) ".popsection".
+        if (l5 != ".popsection")
+          return false;
+
+        // 6) The labeled instruction: a self-move or self-xor of the same
+        // operand placeholder twice.
+        size_t sp6 = l6.find_first_of(" \t");
+        if (sp6 == std::string::npos)
+          return false;
+        std::string mnem6 = toLowerStr(trim(l6.substr(0, sp6)));
+        std::string rest6 = trim(l6.substr(sp6));
+        bool isMovq;
+        if (mnem6 == "movq")
+          isMovq = true;
+        else if (mnem6 == "xorl")
+          isMovq = false;
+        else
+          return false;
+
+        std::vector<std::string> insnOperands;
+        {
+          std::string cur;
+          for (char c : rest6) {
+            if (c == ',') {
+              insnOperands.push_back(trim(cur));
+              cur.clear();
+            } else
+              cur += c;
+          }
+          insnOperands.push_back(trim(cur));
+        }
+        while (!insnOperands.empty() && insnOperands.back().empty())
+          insnOperands.pop_back();
+        if (insnOperands.size() != 2)
+          return false;
+        int first = -1;
+        int second = -1;
+        if (!parseZegOperand(insnOperands[0], isMovq, first) ||
+            !parseZegOperand(insnOperands[1], isMovq, second))
+          return false;
+        if (first < 0 || first != second)
+          return false;
+        if (static_cast<unsigned long long>(first) >= numOperandConstraints)
+          return false;
+
+        if (numGroups == 0)
+          kind = isMovq ? ZegMovq : ZegXorl;
+        else if ((kind == ZegMovq) != isMovq)
+          return false; // movq and xorl groups never mix.
+        ++numGroups;
+        if (kind == ZegXorl && numGroups > 1)
+          return false; // The xorl shape is exactly one group.
+        // The placeholder must name one of the output constraints, and the
+        // clang-canonical shape has group j reference output j.
+        if (static_cast<unsigned long long>(first) >= numGroups)
+          return false;
+        i += 6;
+      }
+      if (numGroups == 0)
+        return false;
+
+      // Constraints: exactly numGroups register outputs spelled "r", then
+      // exactly the matching inputs (input G + j ties output j -- the "+r"
+      // shape clang emits), then only clobbers.
+      if (numOperandConstraints != 2 * numGroups)
+        return false;
+      for (size_t j = 0; j < numGroups; ++j) {
+        const ParsedConstraint& out = Constraints[j];
+        const ParsedConstraint& in = Constraints[numGroups + j];
+        if (out.Kind != ParsedConstraint::Output || !out.IsRegister ||
+            !out.Family.empty())
+          return false;
+        {
+          std::string cls = out.String;
+          size_t pos = 0;
+          while (pos < cls.size() &&
+                 (cls[pos] == '=' || cls[pos] == '+' || cls[pos] == '&' ||
+                  cls[pos] == '%'))
+            ++pos;
+          if (cls.substr(pos) != "r")
+            return false;
+        }
+        if (in.Kind != ParsedConstraint::Input)
+          return false;
+        if (in.MatchingTarget != static_cast<int>(j))
+          return false;
+        if (!in.IsRegister || !in.Family.empty())
+          return false;
+      }
+      for (size_t j = 2 * numGroups; j < Constraints.size(); ++j) {
+        const ParsedConstraint& pc = Constraints[j];
+        if (pc.Kind != ParsedConstraint::Clobber)
+          return false;
+        if (pc.String.size() < 3 || pc.String.front() != '~' ||
+            pc.String.back() != '}')
+          return false;
+        std::string name =
+            toLowerStr(pc.String.substr(2, pc.String.size() - 3));
+        if (name == "dirflag" || name == "fpsr" || name == "flags")
+          continue;
+        if (name == "memory" && kind == ZegMovq)
+          continue;
+        if (name == "cc" && kind == ZegXorl)
+          continue;
+        return false;
+      }
+
+      // Integer-only with the width pinned by the instruction kind.
+      // handleInlineAsm rejects pointers before this validator; this pins
+      // the widths and rejects floats and vectors.
+      unsigned wantBits = (kind == ZegMovq) ? 64 : 32;
+      auto isPinnedInteger = [&](Type* t) -> bool {
+        IntegerType* intTy = dyn_cast<IntegerType>(t);
+        return intTy && intTy->getBitWidth() == wantBits;
+      };
+      if (CI->arg_size() != numGroups)
+        return false;
+      for (size_t j = 0; j < numGroups; ++j) {
+        if (!isPinnedInteger(CI->getArgOperand(j)->getType()))
+          return false;
+      }
+      StructType* structResult = dyn_cast<StructType>(CI->getType());
+      if (structResult) {
+        if (structResult->getNumElements() != numGroups)
+          return false;
+        for (unsigned j = 0; j < numGroups; ++j) {
+          if (!isPinnedInteger(structResult->getElementType(j)))
+            return false;
+        }
+      } else {
+        if (numGroups != 1)
+          return false;
+        if (!isPinnedInteger(CI->getType()))
+          return false;
+      }
+
+      return true;
+    };
+
+    // The zegarmistrz section-label snippets are allowlisted explicitly;
+    // everything else, including any near-miss, goes to the generic path.
+    if (matchZegarmistrzSnippet())
+      return true;
+
     for (const std::string& rawLine : lines) {
       std::string line = trim(rawLine);
       if (line.empty())

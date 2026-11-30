@@ -15,11 +15,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static volatile double idx_src; // holds the double 3.0 (so CVTTSD2SI gives 3)
 static volatile uint64_t mirror;
@@ -28,7 +24,7 @@ static volatile char sink;
 
 int main(void) {
     idx_src = 3.0;
-    magic(1, (void*)&idx_src, sizeof(idx_src), 1u << 3); // cannot-index poison
+    zegarmistrz_poison_range((void*)&idx_src, sizeof(idx_src), 1u << 3); // cannot-index poison
     __m128i v;
     __asm__ __volatile__("movq %1, %0" : "=x"(v) : "m"(idx_src)); // load: trail += load PC
     __asm__ __volatile__("movq %0, %1" : : "x"(v), "m"(mirror)); // store: trail += store PC (durable, live xmm sidecar)

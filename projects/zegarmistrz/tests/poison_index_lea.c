@@ -18,11 +18,7 @@
 
 #include <stdint.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static char buf[256];
 static volatile uint64_t base_slot = 24;
@@ -30,8 +26,8 @@ static volatile uint64_t idx_slot = 3;
 static volatile uint64_t results[6];
 
 int main(void) {
-    magic(1, (void*)&base_slot, sizeof(base_slot), 8u); // op=poison, cannot-index
-    magic(1, (void*)&idx_slot, sizeof(idx_slot), 8u);
+    zegarmistrz_poison_range((void*)&base_slot, sizeof(base_slot), 8u); // op=poison, cannot-index
+    zegarmistrz_poison_range((void*)&idx_slot, sizeof(idx_slot), 8u);
     uint64_t t = base_slot; // tainted 24
     uint64_t i = idx_slot;  // tainted 3
     uint64_t out;
@@ -63,7 +59,7 @@ int main(void) {
     if (out != (uint64_t)buf) return 2;
     // Launder the tainted results through memory: unpoison the sink, reload,
     // then branch on the now-clean values.
-    magic(2, (void*)results, sizeof(results), 0); // op=unpoison
+    zegarmistrz_unpoison_range((void*)results, sizeof(results)); // op=unpoison
     if (results[0] != 24) return 3;
     if (results[1] != 24 + 0x40) return 4;
     if (results[2] != 24 - 0x1000) return 5;
@@ -104,7 +100,7 @@ int main(void) {
     // the now-clean values (t is known to be 24, matching the checks above).
     results[0] = plain;
     results[1] = segged;
-    magic(2, (void*)results, sizeof(results), 0); // op=unpoison
+    zegarmistrz_unpoison_range((void*)results, sizeof(results)); // op=unpoison
     int ok = (results[0] == 24 + 0x10) && (results[1] == results[0]);
     // Raw exit: glibc's exit path touches TLS, and FS may now be the dummy
     // above -- never return through libc after touching FS.

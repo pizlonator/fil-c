@@ -4,18 +4,14 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static char target = 'T';
 
 int main(void) {
     static char* volatile ptr = 0;
     // Poison cannot-index (bit3) + clear-index-on-store (bit5).
-    magic(1, (void*)&ptr, sizeof(ptr), 8u | 32u);
+    zegarmistrz_poison_range((void*)&ptr, sizeof(ptr), 8u | 32u);
     // Store a clean pointer: must succeed and sanitize.
     char* clean = &target;
     ptr = clean; // volatile store

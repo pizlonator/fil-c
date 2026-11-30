@@ -507,13 +507,16 @@ inline void mem_get_taint(uint64_t addr, size_t size, TaintT& out) {
 template<typename TaintT>
 void mem_note_store(CPU<TaintT>* cpu, uint64_t addr, size_t size, TaintT t);
 
-// Poisoning client request (magic call 0x1410141014101410):
-//   RDI=op, RSI=ptr, RDX=size, RCX=flags.
-// op 0 = no-op/query (returns 0); op 1 = poison with flags bitmask
-// (POISON_* bits 1:1); op 2 = unpoison range. Returns the RAX result.
+// Fire a registered section-label host request (the dispatch side of the
+// .zegarmistrz_* labeled instructions; see emulator.h for the mechanism and
+// zeg_sections.cpp for registration). kind is Emulator::ZEG_REQ_POISON_RANGE
+// (args = ptr, size, flags) or Emulator::ZEG_REQ_UNPOISON_RANGE (args = ptr,
+// size); the declassify and is-in requests are handled inline by the MOV/XOR
+// dispatch (they touch registers, not memory). The poison history trail is
+// seeded with the FIRING instruction's PC (zeg_history_pc, set pre-advance at
+// exec_one entry, i.e. the labeled self-move that fired the group).
 template<typename TaintT>
-uint64_t mem_client_request(Emulator* emu, CPU<TaintT>* cpu, uint64_t op,
-                            uint64_t ptr, uint64_t size, uint64_t flags);
+void zeg_fire_request(CPU<TaintT>* cpu, unsigned kind, const uint64_t args[3]);
 
 // Install host SIGSEGV/SIGBUS/SIGILL/SIGFPE handler that redirects
 // emulator-thread faults into the guest core-dump path. Called once at

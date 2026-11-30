@@ -9,11 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 __attribute__((aligned(64))) static uint8_t srcb[64];
 __attribute__((aligned(64))) static volatile uint8_t dst[64];
@@ -24,9 +20,9 @@ int main(void) {
     memset((void*)dst, 0, sizeof(dst));
     const __mmask64 k = 0x5555555555555555ULL;
     // Poison src with cannot-branch, load tainted vector (load legal).
-    magic(1, (void*)srcb, 64, 4u);
+    zegarmistrz_poison_range((void*)srcb, 64, 4u);
     __m512i t = _mm512_loadu_si512(srcb);
-    magic(2, (void*)srcb, 64, 0u);
+    zegarmistrz_unpoison_range((void*)srcb, 64);
     // Masked store: even dest bytes gain taint, odd stay clean (zero).
     _mm512_mask_storeu_epi8((void*)dst, k, t);
     __asm__ volatile("" ::: "memory");

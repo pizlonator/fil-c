@@ -9,11 +9,7 @@
 #include <stdio.h>
 #include <immintrin.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static volatile uint64_t clean_data = 0x0102030405060708ULL;
 static float valid[16];
@@ -24,7 +20,7 @@ int main(void) {
     for (int i = 0; i < 16; i++)
         valid[i] = (float)i;
     // Poison CANNOT_VAR_TIME_OP only.
-    magic(1, (void*)&slot, sizeof(slot), 64u);
+    zegarmistrz_poison_range((void*)&slot, sizeof(slot), 64u);
     // Load the tainted value into a GPR, then KMOVW it into k1.
     uint64_t v = slot;
     __mmask16 k = _cvtu32_mask16((unsigned)v);

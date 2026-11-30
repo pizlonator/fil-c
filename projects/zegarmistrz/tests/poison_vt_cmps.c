@@ -8,19 +8,15 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static volatile char a[16];
 static volatile char b[16];
 
 int main(void) {
     // Poison both buffers CANNOT_BRANCH only: no clear-branch-on-store.
-    magic(1, (void*)a, sizeof(a), 4u);
-    magic(1, (void*)b, sizeof(b), 4u);
+    zegarmistrz_poison_range((void*)a, sizeof(a), 4u);
+    zegarmistrz_poison_range((void*)b, sizeof(b), 4u);
     // Store clean bytes through both: must not fault and must not clear the
     // poison (equal-or-distinct does not matter for the trap).
     for (int i = 0; i < 16; i++) {

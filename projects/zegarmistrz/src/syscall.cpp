@@ -338,6 +338,10 @@ static void maps_remove_range(Emulator* emu, uint64_t start, uint64_t len) {
         // overlapped middle is dropped
     }
     emu->guest_maps.swap(out);
+    // Section-label host calls: the removed range may have held a module's
+    // labeled instructions (dlclose, mremap, or a MAP_FIXED replacement);
+    // drop them so an address reuse can never fire stale specials.
+    emu->zeg_unregister_range(start, len);
 }
 
 // Set prot on the intersection with [start,end), splitting entries.
@@ -1410,6 +1414,11 @@ static uint64_t do_mmap(CPU<TaintT>* cpu, uint64_t addr, uint64_t len, uint64_t 
         file_mapping_info((int)fd, base, off, &fpath, &bias)) {
         maps_add(emu, base, base + aligned, (int)prot, fpath.c_str(), bias,
                  true);
+        // Section-label host calls: a file-backed ELF mapping at a PT_LOAD
+        // offset is how the guest ld.so installs a shared object (dlopen),
+        // so scan it for .zegarmistrz_* sections. The scan reads the file
+        // (not the mapping), so it is safe however the segments map.
+        emu->zeg_register_module(fpath, bias);
     } else {
         maps_add(emu, base, base + aligned, (int)prot, "guest-mmap");
     }
@@ -1574,9 +1583,18 @@ static uint64_t do_clone3(CPU<TaintT>* cpu, uint64_t uaddr, uint64_t usize) {
     return (uint64_t)(int64_t)tid;
 }
 
+// Legacy SYS_clone register ABI (kernel clone(2) arg order):
+// (flags, stack, parent_tid, child_tid, tls) = (RDI, RSI, RDX, R10, R8).
+// arg4 (R10) is the child_tidptr and arg5 (R8) is the TLS pointer. Getting
+// this backwards still works for glibc guests (they take the clone3 path,
+// whose struct args name each field) but silently breaks musl guests:
+// musl's clone.s puts ctid in R10 and tp in R8, so swapping them sets the
+// child's fs_base to libc's __thread_list_lock instead of the TCB, and the
+// first `mov %fs:0` in __tls_get_addr then reads a zero/garbage self
+// pointer and dies on `self->dtv` (fault_addr=0x8).
 template<typename TaintT>
 static uint64_t do_clone(CPU<TaintT>* cpu, uint64_t flags, uint64_t stack,
-                         uint64_t parent_tid, uint64_t tls, uint64_t child_tid) {
+                         uint64_t parent_tid, uint64_t child_tid, uint64_t tls) {
     if (!(flags & CLONE_THREAD))
         return (uint64_t)(-(long)ENOSYS); // no fork support in phase 1
     ChildStart2<TaintT>* st = new ChildStart2<TaintT>();
@@ -1700,7 +1718,8 @@ void emulate_syscall(CPU<TaintT>* cpu, unsigned insn_len) {
         return;
     }
     case SYS_clone: {
-        // clone(flags, stack, parent_tid, tls, child_tid)
+        // clone(flags, stack, parent_tid, child_tid, tls) = RDI,RSI,RDX,R10,R8
+        // (see do_clone: R10 is child_tidptr, R8 is the TLS pointer).
         cpu->rip += insn_len;
         cpu->gpr[ZG_RCX].val = cpu->rip;
         cpu->gpr[ZG_RCX].taint.clear();

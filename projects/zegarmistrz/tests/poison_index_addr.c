@@ -48,11 +48,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 // Real memory every tainted operand points at (in-bounds if a check
 // regresses).
@@ -65,7 +61,7 @@ static volatile uint64_t slot;
 
 static uint64_t tainted_u64(uint64_t v) {
     slot = v;
-    magic(1, (void*)&slot, sizeof(slot), 8u); // op=poison, cannot-index
+    zegarmistrz_poison_range((void*)&slot, sizeof(slot), 8u); // op=poison, cannot-index
     return slot; // volatile load: the value acquires the taint
 }
 
@@ -74,14 +70,14 @@ static void* tainted_ptr(void* p) {
 }
 
 // The gather/scatter VSIB index VECTOR must carry the taint: volatile stores
-// + an opaque magic() call prevent constant folding, the integer copy
+// + an opaque asm statement prevent constant folding, the integer copy
 // propagates the taint into tmp's bytes, and the vector load picks it up.
 static volatile int32_t idx_words[8];
 
 static __m256i tainted_vec(void) {
     for (int k = 0; k < 8; k++)
         idx_words[k] = k;                              // volatile stores: real
-    magic(1, (void*)idx_words, sizeof(idx_words), 8u); // cannot-index
+    zegarmistrz_poison_range((void*)idx_words, sizeof(idx_words), 8u); // cannot-index
     int32_t tmp[8];
     for (int k = 0; k < 8; k++)
         tmp[k] = idx_words[k];                         // volatile loads: tainted

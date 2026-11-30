@@ -7,11 +7,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static char a[64];
 static char b[64];
@@ -31,7 +27,7 @@ static int cmp64_avx2(const char* p, const char* q) {
 
 int main(void) {
     // Poison a[0..63] with CANNOT_BRANCH (bit 2).
-    magic(1, a, sizeof(a), 4u);
+    zegarmistrz_poison_range(a, sizeof(a), 4u);
     if (cmp64_avx2(a, b))
         abort();
     if (write(1, "missed-branch\n", 14) < 0) return 2;

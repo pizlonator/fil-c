@@ -9,11 +9,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static volatile uint64_t idx_src;
 static volatile char buf[64];
@@ -21,7 +17,7 @@ static volatile char sink;
 
 int main(void) {
     idx_src = 3;
-    magic(1, (void*)&idx_src, sizeof(idx_src), 1u << 3); // cannot-index poison
+    zegarmistrz_poison_range((void*)&idx_src, sizeof(idx_src), 1u << 3); // cannot-index poison
     __m128i v;
     __asm__ __volatile__("movq %1, %0" : "=x"(v) : "m"(idx_src)); // poisoned bytes -> xmm
     unsigned long idx;

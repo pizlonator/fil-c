@@ -11,18 +11,14 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static char buf[64];
 static volatile uint64_t slot = 8;
 
 int main(int argc, char** argv) {
     const char* which = argc > 1 ? argv[1] : "base";
-    magic(1, (void*)&slot, sizeof(slot), 8u); // op=poison, cannot-index
+    zegarmistrz_poison_range((void*)&slot, sizeof(slot), 8u); // op=poison, cannot-index
     uint64_t p = slot; // tainted 8
     uint64_t q;
     if (strcmp(which, "base") == 0) {

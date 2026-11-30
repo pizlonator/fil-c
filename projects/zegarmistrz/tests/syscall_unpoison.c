@@ -8,8 +8,8 @@
 // bytes must run clean (no "tainted (cannot-branch)" fault). A fault means
 // the emulator missed the write extent of the syscall that touched those
 // bytes. Prints "unpoison-ok" and exits 0 on success, mirroring the other
-// clean poison-* guests. Like every magic-call guest this only runs under
-// the emulator (natively the magic address is not mapped).
+// clean poison-* guests. Like every poisoning guest this only does its
+// poisoning under the emulator (natively the calls are no-ops).
 #define _GNU_SOURCE
 #include <fcntl.h>
 
@@ -32,11 +32,7 @@
 #include <sys/un.h>
 
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 // One big poisoned arena; each syscall writes at its own offset. Poisoning
 // the WHOLE arena at once (rather than re-poisoning around each call) is
@@ -45,7 +41,7 @@ static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
 static volatile char buf[2048];
 
 int main(void) {
-    magic(1, (void*)buf, sizeof(buf), 1u << 2); // POISON_CANNOT_BRANCH
+    zegarmistrz_poison_range((void*)buf, sizeof(buf), 1u << 2); // POISON_CANNOT_BRANCH
 
     // 1. fstat's 144-byte struct stat lands inside the poisoned arena.
     //    Branching on st_mode (the S_ISCHR check __GI__IO_file_doallocate

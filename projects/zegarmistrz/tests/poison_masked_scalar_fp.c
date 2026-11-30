@@ -16,11 +16,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
-
-static uint64_t magic(uint64_t op, void* ptr, size_t size, uint64_t flags) {
-    return ((uint64_t (*)(uint64_t, void*, size_t, uint64_t))0x1410141014101410ULL)(
-        op, ptr, size, flags);
-}
+#include "zegarmistrz.h"
 
 static volatile uint64_t slot = 0;
 __attribute__((used)) static volatile float fmem = 1.5f;
@@ -28,7 +24,7 @@ __attribute__((used)) static volatile float facc[4];
 
 int main(void) {
     // Poison CANNOT_VAR_TIME_OP only (flag 64, the doc 4.7 dimension).
-    magic(1, (void*)&slot, sizeof(slot), 64u);
+    zegarmistrz_poison_range((void*)&slot, sizeof(slot), 64u);
     // Masked scalar FP memory source with the tainted k1: doc 4.7 ->
     // guest error. slot is 0, so k1 has no enabled lane, and fmem is clean
     // data: only the tainted mask register can fault. The guest encodes
