@@ -10164,29 +10164,41 @@ class Pizlonator {
 
     // The zegarmistrz "section label" host-call snippets (see
     // projects/zegarmistrz/include/zegarmistrz.h).  A request is a
-    // repetition of exactly this six-line group:
+    // repetition of exactly this group (ONE label per invocation):
     //
     //   <N>:
     //   .pushsection .zegarmistrz_<suffix>,"aR"
     //   .balign 4
     //   .long <N>b - .
     //   .popsection
-    //   movq <K>, <K>   (or movq %qK, %qK)
-    //   xorl <K>, <K>   (or xorl %kK, %kK) -- is_in only, exactly one group
+    //   <instruction line> x K
     //
-    // where the two operand tokens are the same operand placeholder K in a
-    // clang spelling (${K:q} for movq groups, ${K:k} or plain for the xorl
-    // group; the %qK/%kK/%K forms are accepted as well), and the .long
-    // back-reference names the same label N that the group defines.  The
-    // whole asm statement must consist of such groups and nothing else, all
-    // of one instruction kind (movq groups are the poison_range x3 /
-    // unpoison_range x2 / declassify x1 shape; the xorl shape is the single
-    // is_in group -- mixing kinds is rejected).  Every group's operand is a
-    // "+r" register output with a matching input (which is what clang emits
-    // for "+r"), all operands and results are integers of the width pinned
-    // by the instruction kind (movq => 64-bit, xorl => 32-bit), and the
-    // only clobbers are the clang-standard dirflag/fpsr/flags, plus memory
-    // for the movq groups and cc for the xorl group.
+    // where each of the K instruction lines is a self-move of one operand
+    // placeholder,
+    //
+    //   movq <K>, <K>   (or movq %qK, %qK)
+    //
+    // -- the two operand tokens are the SAME operand placeholder K in a
+    // clang spelling (${K:q} or the %qK/%K forms).  The K lines of a group
+    // are the request's consecutive argument self-moves: across the whole
+    // statement the placeholders must be a bijection of 0..numPairs-1 (each
+    // "+r" pair used exactly once), so every argument register is both read
+    // and returned.  is_in is the single-group shape with exactly one
+    // instruction line, a self-xor,
+    //
+    //   xorl <K>, <K>   (or xorl %kK, %kK)
+    //
+    // and the .long back-reference names the same label N that the group
+    // defines.  The whole asm statement must consist of such groups and
+    // nothing else, all of one instruction kind (movq groups are the
+    // poison_range x3 / unpoison_range x2 / unpoison_int64 x1 shape; the
+    // xorl shape is the single is_in group -- mixing kinds is rejected).
+    // Every group's operands are "+r" register outputs with matching inputs
+    // (which is what clang emits for "+r"), all operands and results are
+    // integers of the width pinned by the instruction kind (movq => 64-bit,
+    // xorl => 32-bit), and the only clobbers are the clang-standard
+    // dirflag/fpsr/flags, plus memory for the movq groups and cc for the
+    // xorl group.
     //
     // This is a pure allowlist: it returns true only on an exact match.  On
     // any mismatch we fall through to the generic validator below, which
@@ -10264,21 +10276,66 @@ class Pizlonator {
 
       enum ZegKind { ZegMovq, ZegXorl };
       ZegKind kind = ZegMovq;
-      size_t numGroups = 0;
+      bool haveKind = false;
+      size_t numGroups = 0; // label groups (ONE per request invocation)
+      size_t numPairs = 0; // total self-move lines (== "+r" operand pairs)
+      std::vector<int> placeholders; // one per instruction line, in order
+      // Parse one instruction line: "movq"/"xorl" followed by exactly two
+      // operand tokens spelling the SAME operand placeholder.
+      auto parseZegInsn = [&](const std::string& line, bool& isMovq,
+                              int& placeholder) -> bool {
+        placeholder = -1;
+        size_t sp = line.find_first_of(" \t");
+        if (sp == std::string::npos)
+          return false;
+        std::string mnem = toLowerStr(trim(line.substr(0, sp)));
+        std::string rest = trim(line.substr(sp));
+        if (mnem == "movq")
+          isMovq = true;
+        else if (mnem == "xorl")
+          isMovq = false;
+        else
+          return false;
+        std::vector<std::string> insnOperands;
+        {
+          std::string cur;
+          for (char c : rest) {
+            if (c == ',') {
+              insnOperands.push_back(trim(cur));
+              cur.clear();
+            } else
+              cur += c;
+          }
+          insnOperands.push_back(trim(cur));
+        }
+        while (!insnOperands.empty() && insnOperands.back().empty())
+          insnOperands.pop_back();
+        if (insnOperands.size() != 2)
+          return false;
+        int first = -1;
+        int second = -1;
+        if (!parseZegOperand(insnOperands[0], isMovq, first) ||
+            !parseZegOperand(insnOperands[1], isMovq, second))
+          return false;
+        if (first < 0 || first != second)
+          return false;
+        placeholder = first;
+        return true;
+      };
       size_t i = 0;
       while (i < lines.size()) {
         if (trim(lines[i]).empty()) {
           ++i;
           continue;
         }
-        if (i + 6 > lines.size())
+        // 1)..<5>) The five label-emission lines of one group.
+        if (i + 5 > lines.size())
           return false;
         const std::string l1 = trim(lines[i]);
         const std::string l2 = trim(lines[i + 1]);
         const std::string l3 = trim(lines[i + 2]);
         const std::string l4 = trim(lines[i + 3]);
         const std::string l5 = trim(lines[i + 4]);
-        const std::string l6 = trim(lines[i + 5]);
 
         // 1) "<N>:" numeric label definition.
         if (l1.empty() || l1.back() != ':')
@@ -10329,72 +10386,71 @@ class Pizlonator {
         // 5) ".popsection".
         if (l5 != ".popsection")
           return false;
+        i += 5;
 
-        // 6) The labeled instruction: a self-move or self-xor of the same
-        // operand placeholder twice.
-        size_t sp6 = l6.find_first_of(" \t");
-        if (sp6 == std::string::npos)
-          return false;
-        std::string mnem6 = toLowerStr(trim(l6.substr(0, sp6)));
-        std::string rest6 = trim(l6.substr(sp6));
-        bool isMovq;
-        if (mnem6 == "movq")
-          isMovq = true;
-        else if (mnem6 == "xorl")
-          isMovq = false;
-        else
-          return false;
-
-        std::vector<std::string> insnOperands;
-        {
-          std::string cur;
-          for (char c : rest6) {
-            if (c == ',') {
-              insnOperands.push_back(trim(cur));
-              cur.clear();
-            } else
-              cur += c;
+        // 6) The labeled instruction lines: K self-moves (or the single
+        // self-xor), each of one placeholder spelled twice, until the next
+        // numeric label definition (the next group) or the end of the asm.
+        // A group with no instruction line at all is rejected: the section
+        // entry it emits would point at whatever comes next.
+        bool gotInsn = false;
+        while (i < lines.size()) {
+          std::string l6 = trim(lines[i]);
+          if (l6.empty()) {
+            ++i;
+            continue;
           }
-          insnOperands.push_back(trim(cur));
+          // A numeric label definition starts the next group.
+          unsigned long long nextLabel = 0;
+          if (l6.back() == ':' &&
+              allDigits(l6.substr(0, l6.size() - 1), nextLabel))
+            break;
+          bool isMovq = false;
+          int ph = -1;
+          if (!parseZegInsn(l6, isMovq, ph))
+            return false;
+          if (!haveKind) {
+            kind = isMovq ? ZegMovq : ZegXorl;
+            haveKind = true;
+          } else if ((kind == ZegMovq) != isMovq) {
+            return false; // movq and xorl lines never mix.
+          }
+          placeholders.push_back(ph);
+          ++numPairs;
+          gotInsn = true;
+          ++i;
         }
-        while (!insnOperands.empty() && insnOperands.back().empty())
-          insnOperands.pop_back();
-        if (insnOperands.size() != 2)
+        if (!gotInsn)
           return false;
-        int first = -1;
-        int second = -1;
-        if (!parseZegOperand(insnOperands[0], isMovq, first) ||
-            !parseZegOperand(insnOperands[1], isMovq, second))
-          return false;
-        if (first < 0 || first != second)
-          return false;
-        if (static_cast<unsigned long long>(first) >= numOperandConstraints)
-          return false;
-
-        if (numGroups == 0)
-          kind = isMovq ? ZegMovq : ZegXorl;
-        else if ((kind == ZegMovq) != isMovq)
-          return false; // movq and xorl groups never mix.
         ++numGroups;
-        if (kind == ZegXorl && numGroups > 1)
-          return false; // The xorl shape is exactly one group.
-        // The placeholder must name one of the output constraints, and the
-        // clang-canonical shape has group j reference output j.
-        if (static_cast<unsigned long long>(first) >= numGroups)
-          return false;
-        i += 6;
       }
       if (numGroups == 0)
         return false;
+      // The xorl shape is exactly one group with exactly one line.
+      if (kind == ZegXorl && (numGroups != 1 || numPairs != 1))
+        return false;
+      // The placeholders must be a bijection of 0..numPairs-1: every "+r"
+      // operand pair labels exactly one argument self-move, so each
+      // placeholder is used exactly once across the statement (each line's
+      // two operand tokens are the same placeholder, which parseZegInsn
+      // checked).
+      {
+        std::vector<char> seen(numPairs, 0);
+        for (int ph : placeholders) {
+          if (ph < 0 || static_cast<size_t>(ph) >= numPairs || seen[ph])
+            return false;
+          seen[ph] = 1;
+        }
+      }
 
-      // Constraints: exactly numGroups register outputs spelled "r", then
+      // Constraints: exactly numPairs register outputs spelled "r", then
       // exactly the matching inputs (input G + j ties output j -- the "+r"
       // shape clang emits), then only clobbers.
-      if (numOperandConstraints != 2 * numGroups)
+      if (numOperandConstraints != 2 * numPairs)
         return false;
-      for (size_t j = 0; j < numGroups; ++j) {
+      for (size_t j = 0; j < numPairs; ++j) {
         const ParsedConstraint& out = Constraints[j];
-        const ParsedConstraint& in = Constraints[numGroups + j];
+        const ParsedConstraint& in = Constraints[numPairs + j];
         if (out.Kind != ParsedConstraint::Output || !out.IsRegister ||
             !out.Family.empty())
           return false;
@@ -10415,7 +10471,7 @@ class Pizlonator {
         if (!in.IsRegister || !in.Family.empty())
           return false;
       }
-      for (size_t j = 2 * numGroups; j < Constraints.size(); ++j) {
+      for (size_t j = 2 * numPairs; j < Constraints.size(); ++j) {
         const ParsedConstraint& pc = Constraints[j];
         if (pc.Kind != ParsedConstraint::Clobber)
           return false;
@@ -10441,22 +10497,22 @@ class Pizlonator {
         IntegerType* intTy = dyn_cast<IntegerType>(t);
         return intTy && intTy->getBitWidth() == wantBits;
       };
-      if (CI->arg_size() != numGroups)
+      if (CI->arg_size() != numPairs)
         return false;
-      for (size_t j = 0; j < numGroups; ++j) {
+      for (size_t j = 0; j < numPairs; ++j) {
         if (!isPinnedInteger(CI->getArgOperand(j)->getType()))
           return false;
       }
       StructType* structResult = dyn_cast<StructType>(CI->getType());
       if (structResult) {
-        if (structResult->getNumElements() != numGroups)
+        if (structResult->getNumElements() != numPairs)
           return false;
-        for (unsigned j = 0; j < numGroups; ++j) {
+        for (unsigned j = 0; j < numPairs; ++j) {
           if (!isPinnedInteger(structResult->getElementType(j)))
             return false;
         }
       } else {
-        if (numGroups != 1)
+        if (numPairs != 1)
           return false;
         if (!isPinnedInteger(CI->getType()))
           return false;

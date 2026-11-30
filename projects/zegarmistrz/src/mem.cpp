@@ -311,8 +311,8 @@ void mem_move_poison(Emulator*, uint64_t old_addr, size_t old_size,
 // Fire a registered section-label host request (see mem.h). This is the
 // former mem_client_request poison/unpoison body verbatim, minus the magic
 // CALL and its RAX result: the labeled self-moves carry the arguments in
-// registers (the group fires once at its last slot) and the requests return
-// nothing.
+// registers (the whole group fires at its first instruction) and the
+// requests return nothing.
 template<typename TaintT>
 void zeg_fire_request(CPU<TaintT>* cpu, unsigned kind, const uint64_t args[3]) {
     Emulator* emu = cpu->emu;

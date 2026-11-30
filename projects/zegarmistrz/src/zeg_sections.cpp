@@ -29,18 +29,21 @@
 // A labeled instruction entry is a 4-byte little-endian value in an
 // SHT_PROGBITS SHF_ALLOC section named ".zegarmistrz_<request>", holding
 // `self_move_addr - entry_addr` (the assembler/linker resolve it
-// statically for no-PIE, PIE, and shared objects alike). The scanner
-// recomputes the labeled instruction's guest VA from the section's vaddr,
-// reads the module's bytes for that address through the module's PT_LOADs
-// (file offsets -- the robust path: registration may run before, during,
-// or after the segments are mapped), Zydis-decodes the bytes, and demands
+// statically for no-PIE, PIE, and shared objects alike). ONE entry per
+// invocation: the entry points at the group's FIRST self-move, and a
+// multi-argument request's remaining arguments are the NEXT arity-1
+// instructions (consecutive in the code stream -- the header emits each
+// invocation's argument self-moves back to back). The scanner recomputes
+// the first labeled instruction's guest VA from the section's vaddr, reads
+// the module's bytes for that address through the module's PT_LOADs (file
+// offsets -- the robust path: registration may run before, during, or
+// after the segments are mapped), Zydis-decodes the bytes, and demands
 // the exact labeled shape (MOV r/m64,r64 reg==rm for the self-moves, XOR
-// r32,r32 reg==rm for is-in). Requests that take multiple arguments
-// (poison_range: 3, unpoison_range: 2) are N consecutive self-moves per
-// invocation, so each module's per-section entry list is chopped into
-// consecutive arity-sized runs; a run with any malformed member is dropped
-// whole (firing a group with a stale argument register would poison the
-// wrong range).
+// r32,r32 reg==rm for is-in), then walks the next arity-1 instructions
+// (each consecutive address = previous address + previous length) decoding
+// each as a self-move too. Any malformed member drops the whole group
+// (firing a group with a stale argument register would poison the wrong
+// range).
 //
 // Everything here is best-effort: a foreign library could carry junk
 // sections that merely look like ours, so malformed entries and unknown
@@ -76,7 +79,7 @@ struct ZegReqInfo {
 constexpr ZegReqInfo kZegReqs[] = {
     {"poison_range", Emulator::ZEG_REQ_POISON_RANGE, 3},
     {"unpoison_range", Emulator::ZEG_REQ_UNPOISON_RANGE, 2},
-    {"declassify", Emulator::ZEG_REQ_DEC, 1},
+    {"unpoison_int64", Emulator::ZEG_REQ_UNPOISON_INT64, 1},
     {"is_in", Emulator::ZEG_REQ_IS_IN, 1},
 };
 
@@ -86,13 +89,6 @@ constexpr const char* kZegSectionPrefix = ".zegarmistrz_";
 struct ZegRawEntry {
     uint64_t entry_addr; // guest VA of the 4-byte entry itself
     int64_t delta; // the entry's signed value (self_move_addr - entry_addr)
-};
-
-// A validated entry: the labeled instruction's guest VA + its argument
-// register (self-move/xor reg==rm index 0..15), in section order.
-struct ZegValidEntry {
-    uint64_t insn_addr;
-    uint8_t reg;
 };
 
 // Module PT_LOAD, for translating a guest VA into a file offset.
@@ -199,9 +195,11 @@ int zeg_gpr_index(ZydisRegister r) {
 //  - anything else: `movq %qN,%qN` (MOV r/m64,r64 with reg == rm, which
 //    Zydis canonicalizes to two REGISTER operands naming the same GPR --
 //    any GPR, including the REX.B r8-r15 forms).
-// On success returns true with the argument register's index in *reg.
+// On success returns true with the argument register's index in *reg and
+// the instruction's encoded length in *length (the group walk uses it to
+// find the next consecutive instruction).
 bool zeg_decode_special(const uint8_t* code, size_t len, uint8_t kind,
-                        uint8_t* reg) {
+                        uint8_t* reg, uint32_t* length) {
     ZydisDecoder dec;
     if (!ZYAN_SUCCESS(ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64,
                                        ZYDIS_STACK_WIDTH_64)))
@@ -230,14 +228,16 @@ bool zeg_decode_special(const uint8_t* code, size_t len, uint8_t kind,
             return false;
     }
     *reg = (uint8_t)idx;
+    *length = insn.length;
     return true;
 }
 
 } // namespace
 
 // See emulator.h. Opens the module, scans its .zegarmistrz_* sections,
-// validates every entry, chops the per-section lists into arity runs, and
-// atomically replaces the registry's contents for the module's span.
+// validates every entry (decoding the whole argument group from the entry's
+// target and the consecutive instructions after it), and atomically
+// replaces the registry's contents for the module's span.
 void Emulator::zeg_register_module(const std::string& path, uint64_t bias) {
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0)
@@ -386,15 +386,6 @@ void Emulator::zeg_register_module(const std::string& path, uint64_t bias) {
                 continue;
             }
             size_t n = sh->sh_size / 4;
-            if (n % req->arity != 0) {
-                // A partial trailing group can only be a foreign/junk
-                // section; skip it with a note rather than guess.
-                zeg_vnote(this, path,
-                          std::string(name) + " entry count " +
-                              std::to_string(n) + " not a multiple of " +
-                              std::to_string(req->arity) + " (skipping)");
-                continue;
-            }
             const uint8_t* data = base + sh->sh_offset;
             ZegSecList list;
             list.kind = req->kind;
@@ -411,91 +402,83 @@ void Emulator::zeg_register_module(const std::string& path, uint64_t bias) {
             lists.push_back(std::move(list));
         }
 
-        // Validate + chop. For each request list, walk the entries in
-        // order, cutting them into consecutive arity-sized runs; every
-        // member of a run must decode to the labeled shape, else the WHOLE
-        // run is dropped (its argument registers would be stale).
+        // Validate + decode. For each request list, each entry is ONE
+        // invocation: the entry points at the group's FIRST self-move, and
+        // the remaining arity-1 arguments are the NEXT consecutive
+        // instructions (each member's address = previous address + previous
+        // encoded length). Every member must decode to the labeled shape,
+        // else the WHOLE group is dropped (its argument registers would be
+        // stale).
         for (const auto& list : lists) {
             uint32_t arity = list.arity;
-            size_t n = list.entries.size();
-            for (size_t base_i = 0; base_i + arity <= n; base_i += arity) {
-                ZegValidEntry vals[3];
-                bool ok = true;
-                for (uint32_t s = 0; s < arity && ok; s++) {
-                    const ZegRawEntry& e = list.entries[base_i + s];
-                    // ELF vaddr of the labeled instruction: entry vaddr +
-                    // the entry's signed delta (modular arithmetic handles
-                    // the usual backward delta; junk values fail the span
-                    // check below). The labeled instruction must sit
-                    // inside the module's own PT_LOAD span (a foreign
-                    // section could point anywhere).
-                    uint64_t insn_vaddr = e.entry_addr + (uint64_t)e.delta;
-                    if (insn_vaddr < span_lo || insn_vaddr >= span_hi) {
-                        ok = false;
-                        break;
-                    }
-                    // Read the labeled instruction's bytes through the
-                    // PT_LOADs (file offsets -- robust regardless of
-                    // mapping state). Short reads (file ends within 15
-                    // bytes of the instruction) are zero-padded: Zydis
-                    // decodes from the front, so the padding only ever
-                    // affects instructions that genuinely run off EOF.
+            for (const auto& e : list.entries) {
+                // ELF vaddr of the labeled instruction: entry vaddr + the
+                // entry's signed delta (modular arithmetic handles the
+                // usual backward delta; junk values fail the span check
+                // below). The labeled instruction must sit inside the
+                // module's own PT_LOAD span (a foreign section could point
+                // anywhere).
+                uint64_t insn_vaddr = e.entry_addr + (uint64_t)e.delta;
+                // Read + decode one instruction at a PT_LOAD-backed vaddr:
+                // short reads (file ends within 15 bytes of the
+                // instruction) are zero-padded -- Zydis decodes from the
+                // front, so the padding only ever affects instructions that
+                // genuinely run off EOF.
+                auto decode_at = [&](uint64_t va, uint8_t kind, uint8_t* reg,
+                                     uint32_t* length) -> bool {
+                    if (va < span_lo || va >= span_hi)
+                        return false;
                     const ZegLoadSeg* seg = nullptr;
                     for (const auto& l : loads) {
-                        if (insn_vaddr >= l.vaddr &&
-                            insn_vaddr - l.vaddr < l.filesz) {
+                        if (va >= l.vaddr && va - l.vaddr < l.filesz) {
                             seg = &l;
                             break;
                         }
                     }
-                    if (!seg) {
-                        ok = false;
-                        break;
-                    }
-                    uint64_t foff = seg->off + (insn_vaddr - seg->vaddr);
+                    if (!seg)
+                        return false;
+                    uint64_t foff = seg->off + (va - seg->vaddr);
+                    if (foff >= (uint64_t)(eof - base))
+                        return false;
                     uint8_t code[15] = {0};
-                    if (foff < (uint64_t)(eof - base)) {
-                        size_t avail = (size_t)((eof - base) - foff);
-                        if (avail > sizeof(code))
-                            avail = sizeof(code);
-                        memcpy(code, base + foff, avail);
+                    size_t avail =
+                        (size_t)((eof - base) - foff);
+                    if (avail > sizeof(code))
+                        avail = sizeof(code);
+                    memcpy(code, base + foff, avail);
+                    return zeg_decode_special(code, sizeof(code), kind, reg,
+                                              length);
+                };
+                ZegSpecial sp;
+                sp.group = group_id;
+                sp.arity = arity;
+                sp.kind = list.kind;
+                uint64_t member_vaddr = insn_vaddr;
+                bool ok = true;
+                for (uint32_t s = 0; s < arity && ok; s++) {
+                    uint8_t reg = 0;
+                    uint32_t length = 0;
+                    if (decode_at(member_vaddr, list.kind, &reg, &length)) {
+                        sp.regs[s] = reg;
+                        member_vaddr += length;
                     } else {
                         ok = false;
-                        break;
                     }
-                    uint8_t reg = 0;
-                    if (!zeg_decode_special(code, sizeof(code), list.kind,
-                                            &reg)) {
-                        ok = false;
-                        break;
-                    }
-                    vals[s].insn_addr = bias + insn_vaddr;
-                    vals[s].reg = reg;
                 }
                 if (!ok) {
                     if (trace_insn) {
-                        const ZegRawEntry& e0 = list.entries[base_i];
                         char msg[160];
                         snprintf(msg, sizeof(msg),
                                  "malformed .zegarmistrz entry group at "
                                  "vaddr %#llx (dropping the group)",
-                                 (unsigned long long)(bias + e0.entry_addr +
-                                                      (uint64_t)e0.delta));
+                                 (unsigned long long)(bias + insn_vaddr));
                         zeg_vnote(this, path, msg);
                     }
                     continue;
                 }
-                ZegSpecial sp;
-                sp.group = group_id++;
-                sp.arity = arity;
-                sp.kind = list.kind;
-                for (uint32_t s = 0; s < arity; s++) {
-                    sp.addr = vals[s].insn_addr;
-                    sp.slot = s;
-                    for (uint32_t a = 0; a < arity; a++)
-                        sp.regs[a] = vals[a].reg;
-                    fresh.push_back(sp);
-                }
+                group_id++;
+                sp.addr = bias + insn_vaddr;
+                fresh.push_back(sp);
             }
         }
     } while (false);
@@ -520,15 +503,16 @@ void Emulator::zeg_register_module(const std::string& path, uint64_t bias) {
         snprintf(msg, sizeof(msg),
                  "scanned %s (bias %#llx):", path.c_str(),
                  (unsigned long long)bias);
-        // Per-request tally: fresh is slot-ordered, so count by kind.
+        // Per-request tally: fresh is one registration per group, so count
+        // by kind.
         unsigned counts[5] = {0, 0, 0, 0, 0};
         for (const auto& sp : fresh)
             if (sp.kind < 5)
                 counts[sp.kind]++;
         size_t msglen = strlen(msg);
         snprintf(msg + msglen, sizeof(msg) - msglen,
-                 " poison=%u unpoison=%u declassify=%u is_in=%u%s", counts[1],
-                 counts[2], counts[3], counts[4],
+                 " poison=%u unpoison=%u unpoison_int64=%u is_in=%u%s",
+                 counts[1], counts[2], counts[3], counts[4],
                  fresh.empty() ? " (none registered)" : "");
         zeg_vnote(this, path, msg);
     }

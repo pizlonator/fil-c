@@ -6,7 +6,7 @@
 //
 //   ok   poison via the .so, unpoison via the .so, read via the .so, then
 //        poison + unpoison via THIS binary's own header entries around a
-//        write, and finally declassify a checksum in the main binary ->
+//        write, and finally unpoison-int64 a checksum in the main binary ->
 //        prints "shlib-zeg-ok". Both modules' registrations are exercised.
 //   fault poison via the .so and READ via the .so: the load faults inside
 //        the shared object (cannot-load) -> exit 139 + core. Proves the
@@ -49,8 +49,8 @@ int main(int argc, char** argv) {
         buf[0] = 'k';
         if (buf[0] != 'k')
             return 2;
-        // And the one-GPR declassify, in the main binary.
-        unsigned long long v = zegarmistrz_declassify(7);
+        // And the one-GPR unpoison-int64, in the main binary.
+        unsigned long long v = zegarmistrz_unpoison_int64(7);
         if (v != 7)
             return 3;
         write(1, "shlib-zeg-ok\n", 13);

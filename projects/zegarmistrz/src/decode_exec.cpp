@@ -1216,10 +1216,14 @@ struct Engine {
     // zeg_sections.cpp, which fills the Emulator registry this dispatch
     // reads). The labeled instruction itself is a no-op (a `movq %qN,%qN`
     // self-move, or the `xorl %kN,%kN` self-xor for is-in), so native
-    // execution is unaffected; under the emulator, executing it fires the
-    // request. Guests without any labeled module never touch this code:
-    // every hook is gated on emu->has_specials (a relaxed atomic that is
-    // false until some module registers a label).
+    // execution is unaffected; under the emulator, executing a registered
+    // instruction fires the whole request (a multi-argument request's
+    // registration carries every argument register, pre-resolved from the
+    // group's consecutive self-moves at registration time, and only the
+    // group's FIRST self-move is registered -- the rest execute as the
+    // plain no-ops they are). Guests without any labeled module never touch
+    // this code: every hook is gated on emu->has_specials (a relaxed atomic
+    // that is false until some module registers a label).
 
     // Registry lookup by instruction RIP. Copies the hit into *out and
     // returns true: the registry mutex is released before the request
@@ -1244,11 +1248,12 @@ struct Engine {
         return true;
     }
 
-    // Fire a multi-argument group at its LAST labeled instruction: read
+    // Fire a whole request at the group's FIRST labeled instruction: read
     // every pre-resolved argument register (registration decoded them from
-    // the group's self-moves) and issue the request. zeg_history_pc is this
-    // firing instruction's PC (set pre-advance at exec_one entry), which is
-    // what the poison-history trails record as the poisoning call site.
+    // the group's consecutive self-moves) and issue the request.
+    // zeg_history_pc is this firing instruction's PC (set pre-advance at
+    // exec_one entry), which is what the poison-history trails record as
+    // the poisoning call site.
     static void zeg_fire_group(CPU* cpu, const Emulator::ZegSpecial& sp) {
         uint64_t args[3] = {0, 0, 0};
         for (uint32_t i = 0; i < sp.arity && i < 3; i++)
@@ -1269,8 +1274,8 @@ struct Engine {
         Emulator::ZegSpecial sp;
         if (!zeg_lookup(cpu, cpu->rip, &sp))
             return false;
-        if (sp.kind == Emulator::ZEG_REQ_DEC) {
-            // Declassify: the whole GPR loses its taint (the value is
+        if (sp.kind == Emulator::ZEG_REQ_UNPOISON_INT64) {
+            // Unpoison-int64: the whole GPR loses its taint (the value is
             // untouched -- the self-move is a no-op). The defensive
             // re-check just keeps registration and decode in agreement.
             int idx, size, shift;
@@ -1281,10 +1286,10 @@ struct Engine {
         }
         if (sp.kind == Emulator::ZEG_REQ_POISON_RANGE ||
             sp.kind == Emulator::ZEG_REQ_UNPOISON_RANGE) {
-            // Multi-argument requests are N consecutive self-moves per
-            // invocation and fire exactly once, at the group's last slot.
-            if (sp.slot + 1 == sp.arity)
-                zeg_fire_group(cpu, sp);
+            // This is the group's FIRST (and only registered) self-move:
+            // fire the whole request, reading every pre-resolved argument
+            // register.
+            zeg_fire_group(cpu, sp);
             return true;
         }
         return false; // is-in labels live on the self-xor, not a move
@@ -1292,9 +1297,9 @@ struct Engine {
 
     static void exec_mov(CPU* cpu, const Dec& d) {
         // Section-label host calls: a labeled self-move fires its request
-        // (declassify / poison / unpoison) and then falls through to the
-        // exact no-op move below. Gated on has_specials so guests without
-        // labeled modules pay only one relaxed atomic load here.
+        // (unpoison-int64 / poison / unpoison) and then falls through to
+        // the exact no-op move below. Gated on has_specials so guests
+        // without labeled modules pay only one relaxed atomic load here.
         if (cpu->emu->has_specials.load(std::memory_order_relaxed))
             zeg_mov_special(cpu, d);
         Val s = op_load(cpu, d, 1);

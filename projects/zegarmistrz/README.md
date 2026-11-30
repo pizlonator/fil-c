@@ -99,27 +99,30 @@ profile.
 
 A header-only C client library: `zegarmistrz_poison_range(ptr, size,
 flags)`, `zegarmistrz_unpoison_range(ptr, size)`,
-`zegarmistrz_declassify(x)`, and `is_in_zegarmistrz()`. Everything is
+`zegarmistrz_unpoison_int64(x)`, and `is_in_zegarmistrz()`. Everything is
 static inline and behaves as a no-op outside the emulator, so the same
 binary runs natively and under zegarmistrz.
 
 Host calls are **section-labeled instructions**: next to each request the
-header emits a 4-byte back-reference (`insn_addr - entry_addr`) in an ELF
-section named `.zegarmistrz_<request>` (`SHF_ALLOC|SHF_GNU_RETAIN`, align
-4), pointing at a labeled no-op — a `movq %qN,%qN` self-move for the
-poison/unpoison/declassify arguments, a `xorl %kN,%kN` self-xor for
-`is_in_zegarmistrz()`. The assembler/linker resolve the label statically in
-no-PIE, PIE, and `.so` alike. The emulator scans those sections in every
-module it maps (main executable, interpreter, and everything the guest
-ld.so maps), and fires a request when its labeled instruction executes;
-multi-argument requests are N consecutive self-moves per invocation
-(poison_range: ptr, size, flags; unpoison_range: ptr, size) and fire once,
-at the last one, reading every argument register. There is no magic call
-address and no CPUID identity: CPUID passes the host's leaves through
-unchanged (minus interpreter-unmodelable features — see below), and
-`is_in_zegarmistrz()` is true exactly because the emulator produces 1 for
-the labeled self-xor where hardware produces 0. (Under Fil-C the calls
-become runtime natives; see the header's comments.)
+header emits ONE 4-byte back-reference (`insn_addr - entry_addr`) in an
+ELF section named `.zegarmistrz_<request>` (`SHF_ALLOC|SHF_GNU_RETAIN`,
+align 4), pointing at the labeled no-op that carries the request — a
+`movq %qN,%qN` self-move for the poison/unpoison/unpoison-int64 arguments,
+a `xorl %kN,%kN` self-xor for `is_in_zegarmistrz()`. The assembler/linker
+resolve the label statically in no-PIE, PIE, and `.so` alike. The emulator
+scans those sections in every module it maps (main executable, interpreter,
+and everything the guest ld.so maps), and fires a request when its labeled
+instruction executes; ONE label per invocation — a multi-argument request
+emits one label pointing at its first self-move, followed by the N
+consecutive argument self-moves (poison_range: ptr, size, flags;
+unpoison_range: ptr, size), and the whole request fires at the first one,
+reading every argument register. There is no magic call address and no
+CPUID identity: CPUID passes the host's leaves through unchanged (minus
+interpreter-unmodelable features — see below), and `is_in_zegarmistrz()`
+is true exactly because the emulator produces 1 for the labeled self-xor
+where hardware produces 0. (Under Fil-C the same snippets run verbatim:
+FilPizlonator's inline-assembly checker allowlists the labeled-snippet
+pattern; see the header's comments.)
 
 ## Catching errors: three worked examples
 

@@ -1,9 +1,11 @@
 // Copyright (c) 2026 Filip Pizlo. All Rights Reserved.
-// Test: the multi-argument poison/unpoison groups -- three consecutive
-// labeled self-moves per poison_range invocation (ptr, size, flags) and two
-// per unpoison_range (ptr, size), fired exactly once at the group's LAST
-// self-move with every argument register read. The legs pin the argument
-// plumbing to slot order with a range that sits strictly inside the buffer:
+// Test: the multi-argument poison/unpoison groups -- ONE section label per
+// invocation, pointing at the first of three consecutive labeled self-moves
+// per poison_range invocation (ptr, size, flags) and two per unpoison_range
+// (ptr, size), with the whole request fired exactly once at the group's
+// FIRST self-move, reading every argument register. The legs pin the
+// argument plumbing to slot order with a range that sits strictly inside
+// the buffer:
 //
 //   ok          poison [buf+8, buf+24) cannot-load; load buf[0] (outside,
 //               must NOT fault); unpoison [buf+8, buf+24); load buf[16]

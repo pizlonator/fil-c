@@ -141,14 +141,16 @@ struct Emulator {
     // ld resolves it statically in no-PIE, PIE, and .so alike. The emulator
     // scans those sections in every mapped module (see zeg_sections.cpp) and
     // keeps the labeled instructions here; the MOV/XOR dispatch checks the
-    // registry by RIP and fires the request when a labeled instruction
-    // executes (multi-argument requests are consecutive self-moves and fire
-    // once at the group's LAST slot, reading every argument register).
+    // registry by RIP and fires the whole request when the group's FIRST
+    // labeled instruction executes (each registration carries every
+    // argument register, pre-resolved from the group's consecutive
+    // self-moves; the remaining self-moves of a multi-argument group are
+    // not registered and run as the plain no-ops they are).
     //
     // Requests (section suffix -> kind, arity):
     //   poison_range    -> ZEG_REQ_POISON_RANGE,    3 (ptr, size, flags)
     //   unpoison_range  -> ZEG_REQ_UNPOISON_RANGE,  2 (ptr, size)
-    //   declassify      -> ZEG_REQ_DEC,             1 (x: the register's
+    //   unpoison_int64  -> ZEG_REQ_UNPOISON_INT64,  1 (x: the register's
     //                                                  taint is cleared)
     //   is_in           -> ZEG_REQ_IS_IN,           1 (the register is set
     //                                                  to 1 instead of 0)
@@ -156,15 +158,15 @@ struct Emulator {
     enum : uint8_t {
         ZEG_REQ_POISON_RANGE = 1,
         ZEG_REQ_UNPOISON_RANGE = 2,
-        ZEG_REQ_DEC = 3,
+        ZEG_REQ_UNPOISON_INT64 = 3,
         ZEG_REQ_IS_IN = 4,
     };
 
     struct ZegSpecial {
-        uint64_t addr = 0; // guest VA of the labeled instruction
+        uint64_t addr = 0; // guest VA of the group's FIRST labeled
+                           // instruction (the firing instruction)
         uint32_t group = 0; // group id (sequential per registration; diagnostics)
-        uint32_t slot = 0; // this instruction's slot within its group
-        uint32_t arity = 0; // group size (1..3)
+        uint32_t arity = 0; // group size (1..3; diagnostics + fire loop bound)
         uint8_t kind = 0; // ZEG_REQ_* (section suffix)
         uint8_t regs[3] = {0, 0, 0}; // argument GPR indices, slot order
     };

@@ -36,22 +36,25 @@
 //
 // zegarmistrz scans the .zegarmistrz_* sections of every module it maps
 // (main executable, interpreter, and everything the guest ld.so maps) and
-// fires a request when a labeled instruction executes. Requests that take
-// multiple arguments are N consecutive self-moves per invocation; the
-// emulator fires the group once, at its last self-move, reading every
-// argument register:
+// fires a request when the labeled instruction executes. ONE label per
+// invocation: a request that takes multiple arguments emits ONE label
+// pointing at its FIRST self-move, followed by the N consecutive
+// self-moves (one argument register each); the emulator decodes the whole
+// run at registration time and fires the whole request at the FIRST
+// self-move, reading every argument register (the remaining self-moves
+// of the group are not registered and execute as plain no-ops):
 //
-//   .zegarmistrz_poison_range    3 self-moves (ptr, size, flags): poison
-//                                each byte of [ptr, ptr+size) with the
-//                                flags bitmask (see the ZEGARMISTRZ_POISON_*
-//                                bits).
-//   .zegarmistrz_unpoison_range  2 self-moves (ptr, size): unpoison
-//                                [ptr, ptr+size).
-//   .zegarmistrz_declassify      1 self-move (x): the register loses its
-//                                taint (its value is untouched) -- the
-//                                one-GPR form of unpoisoning a value that
-//                                never lived in memory (a checksum, a
-//                                decrypted key register).
+//   .zegarmistrz_poison_range    1 label + 3 self-moves (ptr, size,
+//                                flags): poison each byte of
+//                                [ptr, ptr+size) with the flags bitmask
+//                                (see the ZEGARMISTRZ_POISON_* bits).
+//   .zegarmistrz_unpoison_range  1 label + 2 self-moves (ptr, size):
+//                                unpoison [ptr, ptr+size).
+//   .zegarmistrz_unpoison_int64  1 label + 1 self-move (x): the register
+//                                loses its taint (its value is untouched)
+//                                -- the one-GPR form of unpoisoning a
+//                                value that never lived in memory (a
+//                                checksum, a decrypted key register).
 //   .zegarmistrz_is_in           1 self-xor (xorl %kN,%kN): the emulator
 //                                produces 1 in the register instead of the
 //                                hardware's 0. That is the whole presence
@@ -136,11 +139,11 @@ static inline ZEGARMISTRZ_BOOL is_in_zegarmistrz(void) {
 
 // Poison each byte of [ptr, ptr+size) with the flags bitmask
 // (ZEGARMISTRZ_POISON_*; ZEGARMISTRZ_POISON_DEFAULT is the recommended
-// combo). The three self-moves are one invocation's argument group: the
-// emulator fires the request once, at the last self-move, reading all
-// three registers. Pointers are cast to integers first: that is what the
-// Fil-C inline-assembly checker wants, and it makes no difference for
-// yolo C.
+// combo). One label per invocation: the label points at the FIRST of the
+// three consecutive argument self-moves, and the emulator fires the whole
+// request there, reading all three registers. Pointers are cast to
+// integers first: that is what the Fil-C inline-assembly checker wants,
+// and it makes no difference for yolo C.
 static inline void zegarmistrz_poison_range(const void* ptr, size_t size,
                                             unsigned flags) {
 #if defined(__x86_64__) || defined(__amd64__)
@@ -154,17 +157,7 @@ static inline void zegarmistrz_poison_range(const void* ptr, size_t size,
         ".long 0b - .\n\t"
         ".popsection\n\t"
         "movq %q0, %q0\n\t"
-        "1:\n\t"
-        ".pushsection .zegarmistrz_poison_range,\"aR\"\n\t"
-        ".balign 4\n\t"
-        ".long 1b - .\n\t"
-        ".popsection\n\t"
         "movq %q1, %q1\n\t"
-        "2:\n\t"
-        ".pushsection .zegarmistrz_poison_range,\"aR\"\n\t"
-        ".balign 4\n\t"
-        ".long 2b - .\n\t"
-        ".popsection\n\t"
         "movq %q2, %q2"
         : "+r"(p), "+r"(s), "+r"(f)
         :
@@ -176,8 +169,9 @@ static inline void zegarmistrz_poison_range(const void* ptr, size_t size,
 #endif
 }
 
-// Unpoison [ptr, ptr+size). Two self-moves per invocation, fired once at
-// the second. No-op when not running under zegarmistrz.
+// Unpoison [ptr, ptr+size). One label + two consecutive self-moves per
+// invocation, fired once at the first. No-op when not running under
+// zegarmistrz.
 static inline void zegarmistrz_unpoison_range(const void* ptr, size_t size) {
 #if defined(__x86_64__) || defined(__amd64__)
     unsigned long long p = (unsigned long long)(uintptr_t)ptr;
@@ -189,11 +183,6 @@ static inline void zegarmistrz_unpoison_range(const void* ptr, size_t size) {
         ".long 0b - .\n\t"
         ".popsection\n\t"
         "movq %q0, %q0\n\t"
-        "1:\n\t"
-        ".pushsection .zegarmistrz_unpoison_range,\"aR\"\n\t"
-        ".balign 4\n\t"
-        ".long 1b - .\n\t"
-        ".popsection\n\t"
         "movq %q1, %q1"
         : "+r"(p), "+r"(s)
         :
@@ -204,17 +193,17 @@ static inline void zegarmistrz_unpoison_range(const void* ptr, size_t size) {
 #endif
 }
 
-// Declassify one value: the register carrying x loses its taint (its value
+// Unpoison one value: the register carrying x loses its taint (its value
 // is untouched), so a later branch or address computation on it is legal
 // again. Pointers are passed as integers (cast via uintptr_t) -- the
 // labeled instruction operates on one 64-bit GPR, and the integer cast is
 // what the Fil-C inline-assembly checker wants. Returns x unchanged.
-static inline unsigned long long zegarmistrz_declassify(
+static inline unsigned long long zegarmistrz_unpoison_int64(
     unsigned long long x) {
 #if defined(__x86_64__) || defined(__amd64__)
     __asm__ __volatile__(
         "0:\n\t"
-        ".pushsection .zegarmistrz_declassify,\"aR\"\n\t"
+        ".pushsection .zegarmistrz_unpoison_int64,\"aR\"\n\t"
         ".balign 4\n\t"
         ".long 0b - .\n\t"
         ".popsection\n\t"

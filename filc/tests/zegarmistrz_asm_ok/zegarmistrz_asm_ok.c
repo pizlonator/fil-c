@@ -6,7 +6,7 @@
 // pattern, so the self-moves and the self-xor execute verbatim. Natively
 // they are no-ops (and the presence probe reads 0), so this test asserts
 // that: no crash, a poisoned/unpoisoned canary buffer is unchanged, and
-// declassify is the identity.
+// unpoison-int64 is the identity.
 #include <stdint.h>
 #include <stdfil.h>
 #include <zegarmistrz.h>
@@ -31,8 +31,8 @@ int main(void)
     for (unsigned i = 0; i < sizeof(buf); ++i)
         ZASSERT(buf[i] == (char)('a' + i));
 
-    /* Declassify is the identity on integers... */
-    ZASSERT(zegarmistrz_declassify(42) == 42);
+    /* Unpoison-int64 is the identity on integers... */
+    ZASSERT(zegarmistrz_unpoison_int64(42) == 42);
     /* ...and round-trips a pointer-as-integer value exactly.  The pointer
        is cast to an integer before the asm (what the checker wants), and
        the integer round-trips: the value must come back bit-for-bit.  (The
@@ -40,7 +40,7 @@ int main(void)
        would drop the capability -- so only the integer is checked.) */
     int canary = 1234;
     uintptr_t pc = (uintptr_t)&canary;
-    pc = (uintptr_t)zegarmistrz_declassify(pc);
+    pc = (uintptr_t)zegarmistrz_unpoison_int64(pc);
     ZASSERT(pc == (uintptr_t)&canary);
 
     zprintf("zegarmistrz-asm-ok\n");

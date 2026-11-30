@@ -35,7 +35,7 @@
 # family, pmulhrsw, movddup, cvtdq2pd, the variable shifts, and the
 # pextr/pinsr/movd forms -- the residual-bug sentinel for the batch),
 # the section-label host-call mechanism (the .zegarmistrz_* labeled
-# self-moves / is-in self-xor: declassify + its non-vacuity twin, the
+# self-moves / is-in self-xor: unpoison-int64 + its non-vacuity twin, the
 # is-in both-legs probe, multi-module registration through a helper .so,
 # the multi-argument group slot-order battery, and the CPUID passthrough
 # differential that diffs the emulated leaf sweep against the native one),
@@ -166,7 +166,7 @@ for t in poison_load poison_store poison_branch poison_index poison_unpoison poi
          poison_vt_div poison_vt_clear poison_vt_plausible poison_vt_cmps poison_vt_cpuid poison_vt_rep \
          poison_index_lea poison_index_nop poison_index_lea_prop poison_combo \
          poison_branch_ctrl poison_ortho poison_respill poison_carry_taint memcmp_branch \
-         declassify declassify_missing is_in_section zeg_sections_group; do
+         unpoison_int64 unpoison_int64_missing is_in_section zeg_sections_group; do
     gcc -O2 -Iinclude -o "$OUTDIR/$t" "tests/$t.c" 2>/dev/null || { log "guest compile failed: $t"; exit 1; }
 done
 # LEA/NOP cannot-index exemption guests + the cannot-index address battery
@@ -509,8 +509,8 @@ echo "poison-ortho"
 echo "poison-combo"
 echo "cpuid-emulated"
 echo "cpuid-native"
-echo "declassify"
-echo "declassify-missing"
+echo "unpoison-int64"
+echo "unpoison-int64-missing"
 echo "is-in-section"
 echo "zegfilc-emulated"
 echo "zeg-sections-shlib"
@@ -1227,30 +1227,31 @@ VEXPIN
       echo "FAIL cpuid-native: exit=$ec first=[$first]"
     fi
     ;;
-  declassify)
-    # The one-GPR declassify host call: poison with
-    # CANNOT_BRANCH|CANNOT_INDEX, sum the buffer, zegarmistrz_declassify()
-    # the sum, then BRANCH on it -- legal only because the declassify
-    # cleared the register taint (the poison does not block loads, only
-    # the branch). Emulated: exit 0 + "declassify-ok". (declassify-missing
-    # is the non-vacuity twin below.)
-    out=$(timeout 60 ./zegarmistrz test-output/declassify 2>/dev/null); ec=$?
-    [ "$ec" = 0 ] && [ "$out" = "declassify-ok" ] && echo "PASS declassify" || echo "FAIL declassify: exit=$ec out=[$out]"
+  unpoison-int64)
+    # The one-GPR unpoison-int64 host call: poison with
+    # CANNOT_BRANCH|CANNOT_INDEX, sum the buffer,
+    # zegarmistrz_unpoison_int64() the sum, then BRANCH on it -- legal only
+    # because the unpoison-int64 cleared the register taint (the poison
+    # does not block loads, only the branch). Emulated: exit 0 +
+    # "unpoison-int64-ok". (unpoison-int64-missing is the non-vacuity twin
+    # below.)
+    out=$(timeout 60 ./zegarmistrz test-output/unpoison_int64 2>/dev/null); ec=$?
+    [ "$ec" = 0 ] && [ "$out" = "unpoison-int64-ok" ] && echo "PASS unpoison-int64" || echo "FAIL unpoison-int64: exit=$ec out=[$out]"
     ;;
-  declassify-missing)
-    # Non-vacuity for the declassify: the same guest WITHOUT the
-    # declassify call must fault on the branch (exit 139 + core + the
+  unpoison-int64-missing)
+    # Non-vacuity for the unpoison-int64: the same guest WITHOUT the
+    # unpoison-int64 call must fault on the branch (exit 139 + core + the
     # cannot-branch reason). Natively the poison is a no-op and the guest
     # passes, which is why this case is emulator-only.
-    bin=declassify_missing
+    bin=unpoison_int64_missing
     rm -f "test-output/zegarmistrz.core.$bin."*
     (cd test-output && timeout 60 ../zegarmistrz ./$bin >/dev/null 2>$bin.err.txt); ec=$?
     core=$(ls test-output/zegarmistrz.core.$bin.* 2>/dev/null | head -1)
     if [ "$ec" = 139 ] && [ -n "$core" ] && [ -f "$core" ] \
        && grep -q "cannot-branch" "test-output/$bin.err.txt"; then
-      echo "PASS declassify-missing"
+      echo "PASS unpoison-int64-missing"
     else
-      echo "FAIL declassify-missing: exit=$ec core=[$core]"
+      echo "FAIL unpoison-int64-missing: exit=$ec core=[$core]"
       head -5 "test-output/$bin.err.txt" 2>/dev/null
     fi
     rm -f "test-output/zegarmistrz.core.$bin."* "test-output/$bin.err.txt"
@@ -1274,7 +1275,7 @@ VEXPIN
     # pattern in the FilPizlonator inline-assembly checker) executing the
     # section-label host calls under the emulator. The .zegarmistrz_is_in
     # self-xor must fire (is-in=1), the poisoned buffer taints the checksum
-    # computed from it, and the declassify clears the taint so that
+    # computed from it, and the unpoison-int64 clears the taint so that
     # branching on the checksum is legal again. When the Fil-C toolchain is
     # absent, or the compile failed, skip instead of failing on a missing
     # binary.
@@ -1294,8 +1295,8 @@ VEXPIN
     # Multi-module section-label registration: the helper .so carries its
     # own .zegarmistrz_* sections (registered when the guest ld.so maps it),
     # the main binary its own. The ok leg exercises poison/unpoison/read via
-    # the .so AND poison/unpoison/declassify via the main binary; the fault
-    # leg proves the .so poison really reached the emulator (its own
+    # the .so AND poison/unpoison/unpoison-int64 via the main binary; the
+    # fault leg proves the .so poison really reached the emulator (its own
     # own read faults, exit 139 + core, inside the shared object).
     out=$(cd test-output && timeout 60 ../zegarmistrz ./zeg_sections_shlib ok 2>/dev/null); ec=$?
     bin=zeg_sections_shlib
@@ -1313,10 +1314,12 @@ VEXPIN
     rm -f "test-output/zegarmistrz.core.$bin."* "test-output/$bin.err.txt"
     ;;
   zeg-sections-group)
-    # The multi-argument groups: poison_range is three consecutive labeled
-    # self-moves (ptr, size, flags), unpoison_range two, fired exactly once
-    # at the last slot with every argument register read. The legs pin the
-    # slot order with a range strictly inside the buffer (see
+    # The multi-argument groups: ONE label per invocation -- the
+    # poison_range label points at the first of three consecutive labeled
+    # self-moves (ptr, size, flags), the unpoison_range label at the first
+    # of two, and the whole request fires there with every argument
+    # register read. The legs pin the slot order with a range strictly
+    # inside the buffer (see
     # tests/zeg_sections_group.c): ok must run clean; both fault legs must
     # exit 139 with their own reason.
     bin=zeg_sections_group
@@ -1790,7 +1793,7 @@ VEXPIN
       # First history_order.c line of each step, taken from the first
       # numbered frame line inside the step block. For the op steps that is
       # the op own line; for the poisoning step it is the main call site
-      # (the recorded instruction is the last self-move of the poison group,
+      # (the recorded instruction is the first self-move of the poison group,
       # inside the header-inlined zegarmistrz_poison_range, whose inline
       # chain lands on the call site).
       seqn=

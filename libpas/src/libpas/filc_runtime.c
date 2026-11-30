@@ -8677,9 +8677,9 @@ unsigned long filc_native_zxgetbv(filc_thread* my_thread)
 #endif /* __x86_64__ */
 
 /* The zegarmistrz host calls (is_in_zegarmistrz, zegarmistrz_poison_range,
-   zegarmistrz_unpoison_range, zegarmistrz_declassify) no longer have runtime
-   natives: guest code, pizlonated or not, reaches the emulator through the
-   labeled-snippet inline assembly emitted by
+   zegarmistrz_unpoison_range, zegarmistrz_unpoison_int64) no longer have
+   runtime natives: guest code, pizlonated or not, reaches the emulator
+   through the labeled-snippet inline assembly emitted by
    projects/zegarmistrz/include/zegarmistrz.h, which FilPizlonator's
    inline-assembly checker allowlists for pizlonated code (see the
    matchZegarmistrzSnippet path in validateSafeInlineAsm). */

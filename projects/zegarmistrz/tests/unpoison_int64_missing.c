@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Filip Pizlo. All Rights Reserved.
-// Test: the declassify-less twin of declassify.c -- the same poison + sum,
-// but no zegarmistrz_declassify() call before the branch: under the
-// emulator the branch faults (tainted cannot-branch value -> exit 139 +
+// Test: the unpoison-less twin of unpoison_int64.c -- the same poison +
+// sum, but no zegarmistrz_unpoison_int64() call before the branch: under
+// the emulator the branch faults (tainted cannot-branch value -> exit 139 +
 // core). Natively the poison is a no-op, so this passes (exit 0): the
-// guest proves the declassify in declassify.c is what makes that one work,
-// i.e. the mechanism is real and not vacuous.
+// guest proves the unpoison-int64 in unpoison_int64.c is what makes that
+// one work, i.e. the mechanism is real and not vacuous.
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -25,7 +25,7 @@ int main(void) {
     zegarmistrz_poison_range((void*)buf, sizeof(buf),
                              ZEGARMISTRZ_POISON_DEFAULT);
     unsigned long long sum = checksum();
-    // NO declassify here: branching on the checksum must fault.
+    // NO unpoison-int64 here: branching on the checksum must fault.
     if (sum == 0)
         return 1;
     write(1, "NOTREACHED\n", 11);

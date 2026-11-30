@@ -15,7 +15,7 @@ int main(void)
     unsigned x = 1;
     __asm__ __volatile__(
         "0:\n\t"
-        ".pushsection .zegarmistrz_declassify,\"aR\"\n\t"
+        ".pushsection .zegarmistrz_unpoison_int64,\"aR\"\n\t"
         ".balign 4\n\t"
         ".long 0b - .\n\t"
         ".popsection\n\t"

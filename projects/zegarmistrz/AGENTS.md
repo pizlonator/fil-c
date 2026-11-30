@@ -50,11 +50,12 @@ implementation details, invariants, and gotchas.
 - `src/elf_loader.{h,cpp}` — ELF64 loader: maps each object's `PT_LOAD`s,
   loads `PT_INTERP` first, exposes entry/`AT_PHDR`/`AT_ENTRY`/`AT_BASE`.
 - `src/zeg_sections.cpp` — the section-label host-call registry: scans
-  every mapped module for `.zegarmistrz_*` sections, validates and groups
-  the labeled instructions (arity runs, per-entry Zydis decode through the
-  file's `PT_LOAD`s), and publishes them into `Emulator::zeg_specials`;
-  `zeg_unregister_range` rides `maps_remove_range`. See "The poisoning
-  ABI" below.
+  every mapped module for `.zegarmistrz_*` sections, validates each entry
+  (one registration per entry, decoding the whole argument group: the
+  entry's target plus the consecutive instructions after it, per-instruction
+  Zydis decode through the file's `PT_LOAD`s), and publishes them into
+  `Emulator::zeg_specials`; `zeg_unregister_range` rides
+  `maps_remove_range`. See "The poisoning ABI" below.
 - `src/mem.{h,cpp}` — the one memory pipeline + the per-byte poison map +
   host-fault recovery (`sigsetjmp`-based). Passthrough mode
   (`mem_set_passthrough`, selected only by `--passthrough-signals`) is a
@@ -190,23 +191,25 @@ How cases work:
   `poison-combo` cases carry an
   optional third field that **bans** a substring — used to assert the LEA
   exemption keeps `cannot-index` out of a var-time fault's stderr.
-- **Section-label mechanism tests**: `declassify` (poison
-  CANNOT_BRANCH|CANNOT_INDEX, sum the buffer, `zegarmistrz_declassify()`
-  the sum, branch on it -- legal only because the declassify cleared the
-  register's taint) must exit 0; `declassify-missing` is its non-vacuity
-  twin (no declassify call: the branch faults 139 + core + cannot-branch
+- **Section-label mechanism tests**: `unpoison-int64` (poison
+  CANNOT_BRANCH|CANNOT_INDEX, sum the buffer,
+  `zegarmistrz_unpoison_int64()` the sum, branch on it -- legal only
+  because the unpoison-int64 cleared the register's taint) must exit 0;
+  `unpoison-int64-missing` is its non-vacuity twin (no unpoison-int64
+  call: the branch faults 139 + core + cannot-branch
   under the emulator; natively it passes, so the case is emulator-only);
   `is-in-section` runs BOTH legs (the labeled is-in self-xor yields 1
   under the emulator, the plain xor 0 natively); `zeg-sections-shlib`
   exercises multi-module registration (the helper .so and the main binary
   each carry their own `.zegarmistrz_*` sections; the ok leg runs poison /
-  unpoison / declassify through both, the fault leg proves the .so's own
-  poison faults its own read); `zeg-sections-group` pins the multi-argument
-  grouping (poison_range's three consecutive labeled self-moves fire once
-  at the last slot reading ptr/size/flags in slot order -- an ok leg with a
-  range strictly inside the buffer, plus cannot-load and cannot-store fault
-  legs). `cpuid-emulated` diffs the guest's leaf/subleaf sweep against the
-  same binary's NATIVE sweep (captured at compile time; byte-identical --
+  unpoison / unpoison-int64 through both, the fault leg proves the .so's
+  own poison faults its own read); `zeg-sections-group` pins the
+  multi-argument grouping (one label per invocation: poison_range's label
+  points at the first of three consecutive labeled self-moves and the
+  whole request fires there, reading ptr/size/flags in slot order -- an
+  ok leg with a range strictly inside the buffer, plus cannot-load and
+  cannot-store fault legs). `cpuid-emulated` diffs the guest's
+  leaf/subleaf sweep against the same binary's NATIVE sweep (captured at compile time; byte-identical --
   CPUID is pure passthrough now -- with the interpreter-unmodelable leaf-7
   bits and leaf 1's per-core APIC ID masked identically in both legs, see
   tests/cpuid_vendor.c).
@@ -245,7 +248,7 @@ How cases work:
   `zegfilc-emulated` compiles `tests/zegarmistrz_filc.c` with the repo-root
   Fil-C clang and runs the pizlonated guest under the emulator: the
   is-in self-xor must fire (is-in=1), the poisoned buffer's checksum must
-  be branchable after declassify, and the guest must exit 0 (skipped when
+  be branchable after unpoison-int64, and the guest must exit 0 (skipped when
   the Fil-C toolchain is not built or the compile fails). The guest is a
   musl-FLAVOR binary on a musl-flavor pizfix box and works under the
   emulator there too — the legacy-clone TLS swap that used to break
@@ -668,14 +671,15 @@ part; `tests/poison_launder_*.c` pin it):
 ## The poisoning ABI: section-label host calls
 
 A client request is a LABELED INSTRUCTION, not a call. The guest header
-(`include/zegarmistrz.h`) emits, per request, a 4-byte little-endian
-back-reference in an ELF section named `.zegarmistrz_<request>`
-(`SHT_PROGBITS`, `SHF_ALLOC|SHF_GNU_RETAIN`, align 4) holding
-`insn_addr - entry_addr`: the offset of the labeled instruction itself —
-a `movq %qN,%qN` self-move (the request's argument carrier) or the
-`xorl %kN,%kN` self-xor for is-in. ld resolves the difference statically
-in no-PIE, PIE, and shared objects alike, and the labeled instruction is a
-real architectural no-op, so native execution is untouched.
+(`include/zegarmistrz.h`) emits, per request invocation, ONE 4-byte
+little-endian back-reference in an ELF section named
+`.zegarmistrz_<request>` (`SHT_PROGBITS`, `SHF_ALLOC|SHF_GNU_RETAIN`,
+align 4) holding `insn_addr - entry_addr`: the offset of the request
+group's FIRST labeled instruction — a `movq %qN,%qN` self-move (the
+request's first argument carrier) or the `xorl %kN,%kN` self-xor for
+is-in. ld resolves the difference statically in no-PIE, PIE, and shared
+objects alike, and the labeled instructions are real architectural
+no-ops, so native execution is untouched.
 
 `src/zeg_sections.cpp` scans every module the emulator maps — the main
 executable and the interpreter (`elf_load_object`, which has the file open
@@ -685,7 +689,7 @@ an ELF load base (`do_mmap`'s `file_mapping_info` branch — how dlopen'd
 FILE (through the module's `PT_LOAD`s: VA -> `p_offset`), Zydis-decodes
 them, and demands the exact shape (MOV r/m64,r64 reg==rm for the
 self-moves, XOR r32,r32 reg==rm for is-in); malformed entries drop their
-whole arity-group (never fatal — a foreign library could carry junk
+whole argument group (never fatal — a foreign library could carry junk
 sections), and unknown `.zegarmistrz_*` suffixes skip their section
 (forward compatibility). The known requests:
 
@@ -701,17 +705,23 @@ sections), and unknown `.zegarmistrz_*` suffixes skip their section
   - bit7 `POISON_CLEAR_VAR_TIME_OP_ON_STORE` (0x80)
 - `.zegarmistrz_unpoison_range` — arity 2 (ptr, size): unpoison — erase
   the map entries in `[ptr, ptr+size)`.
-- `.zegarmistrz_declassify` — arity 1 (x): the register loses its taint
-  (its value is untouched); handled inline by the MOV dispatch.
+- `.zegarmistrz_unpoison_int64` — arity 1 (x): the register loses its
+  taint (its value is untouched); handled inline by the MOV dispatch.
 - `.zegarmistrz_is_in` — arity 1 (x): the labeled self-xor produces 1 in
   the register instead of the hardware zero (flags computed from 1, taint
   cleared); handled inline by the XOR zero-idiom path in `exec_alu`.
 
-Multi-argument requests are N consecutive self-moves per invocation, so a
-module's per-section entry list is chopped into consecutive arity-runs and
-each group fires exactly once, at its LAST labeled instruction, reading
-every argument register resolved at registration time (the registry
-records the argument GPR indices, not just the instruction addresses).
+ONE label per invocation: a request that takes N arguments emits ONE
+section entry pointing at its FIRST self-move, followed by the N
+consecutive argument self-moves (the header emits each invocation's
+argument self-moves back to back, so they are consecutive in the code
+stream). The scanner decodes the first labeled instruction and then walks
+the NEXT arity-1 instructions (each consecutive address = previous address
++ previous encoded length), collecting every argument register; any
+malformed member drops the whole group. The registry records the argument
+GPR indices (not just the instruction address), and the whole request
+fires once, at the group's FIRST self-move — the remaining self-moves are
+not registered and execute as the plain no-ops they are.
 
 Dispatch: `exec_mov`/`exec_alu` gate on `emu.has_specials` (a relaxed
 atomic — guests without labeled modules pay one load) and look the
@@ -1057,11 +1067,12 @@ section-label snippets themselves (see "The poisoning ABI" above):
   produces the plain xor zero. `cc` is clobbered (the xorl writes
   flags). Not cached: the xorl runs on every call.
 - `zegarmistrz_poison_range` / `zegarmistrz_unpoison_range` /
-  `zegarmistrz_declassify` each emit their labeled self-moves in one
-  inline-asm block (so one invocation's argument group stays
-  consecutive in the output section); pointers are cast to integers
-  (`uintptr_t`) before they reach the asm. poison/unpoison return void;
-  declassify returns its argument.
+  `zegarmistrz_unpoison_int64` each emit ONE section label per invocation
+  pointing at the invocation's FIRST self-move, followed by the
+  consecutive argument self-moves, in one inline-asm block (so one
+  invocation's argument group stays consecutive in the code stream);
+  pointers are cast to integers (`uintptr_t`) before they reach the asm.
+  poison/unpoison return void; unpoison_int64 returns its argument.
 - **Under `__FILC__`** the header is exactly the same snippets: FilPizlonator's
   inline-assembly checker (see `matchZegarmistrzSnippet` in
   `validateSafeInlineAsm` in `llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp`)
@@ -1069,7 +1080,9 @@ section-label snippets themselves (see "The poisoning ABI" above):
   operands and returns with the width pinned by the instruction kind
   (`movq` groups are 64-bit, the `xorl` group is 32-bit), the verbatim
   pushsection...popsection label emission with a `.zegarmistrz_`-prefixed
-  section, `+r` self-move operands (the asm returns what it takes), only
+  section followed by K `movq` self-move lines (one per "+r" operand pair,
+  each spelling the same placeholder twice, the placeholders a bijection
+  of 0..K-1) or the single `xorl` self-xor line, only
   the clang-standard dirflag/fpsr/flags clobbers plus memory for the
   self-move groups and cc for the self-xor, and nothing else — any
   near-miss falls through to the generic validator and is rejected. There

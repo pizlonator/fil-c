@@ -511,10 +511,11 @@ void mem_note_store(CPU<TaintT>* cpu, uint64_t addr, size_t size, TaintT t);
 // .zegarmistrz_* labeled instructions; see emulator.h for the mechanism and
 // zeg_sections.cpp for registration). kind is Emulator::ZEG_REQ_POISON_RANGE
 // (args = ptr, size, flags) or Emulator::ZEG_REQ_UNPOISON_RANGE (args = ptr,
-// size); the declassify and is-in requests are handled inline by the MOV/XOR
-// dispatch (they touch registers, not memory). The poison history trail is
-// seeded with the FIRING instruction's PC (zeg_history_pc, set pre-advance at
-// exec_one entry, i.e. the labeled self-move that fired the group).
+// size); the unpoison-int64 and is-in requests are handled inline by the
+// MOV/XOR dispatch (they touch registers, not memory). The poison history
+// trail is seeded with the FIRING instruction's PC (zeg_history_pc, set
+// pre-advance at exec_one entry, i.e. the group's first labeled self-move
+// that fired the request).
 template<typename TaintT>
 void zeg_fire_request(CPU<TaintT>* cpu, unsigned kind, const uint64_t args[3]);
 
