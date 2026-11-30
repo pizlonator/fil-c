@@ -89,7 +89,9 @@ download_tarball "https://download.documentfoundation.org/libreoffice/src/24.8.0
 # gdm 46.2 runs in the foreground) and starts user sessions through
 # /usr/share/wayland-sessions/pizlix-gnome.desktop.  Its two mandatory
 # patches live in the projeny file: the greeter session's RequiredComponents
-# reduced to org.gnome.Shell (no gnome-settings-daemon in Pizlix) and the
+# reduced to org.gnome.Shell (the greeter session lists no gsd components --
+# the session daemons arrive through /etc/xdg/autostart instead, now that
+# gnome-settings-daemon is built in this stage) and the
 # data/pam-lfs/*.pam files rewritten for the pizlonated PAM stack (elogind
 # instead of systemd, no gnome-keyring, the nonexistent system-* includes
 # inlined).
@@ -101,12 +103,26 @@ download_tarball "https://download.documentfoundation.org/libreoffice/src/24.8.0
 # libvorbis 1.3.7, hence: libogg 1.3.5.  libcanberra's projeny patch also
 # guards its X11-only helpers on GDK_WINDOWING_X11 (the pizlonated gtk3 is
 # built targets=broadway,wayland -- no gdkx.h in the chroot).
+#
+# libnotify 0.8.4 exists because gnome-settings-daemon 46.0 hard-requires
+# libnotify >= 0.7.3 (meson.build:105) and half of the plugins link it;
+# hence gnome-settings-daemon 46.0: the gsd GSettings schemas (power +
+# media-keys for the control-center panels, peripherals + color for
+# gnome-shell) are provided canonically instead of vendored, the
+# /etc/xdg/autostart/org.gnome.SettingsDaemon.*.desktop entries exist, and
+# gsd-media-keys carries the relocatable custom-keybinding schema behind
+# the Super-T terminal binding.  Its projeny patch makes gtk+-x11-3.0
+# optional (no X11 gtk backend) and forces the wacom/xsettings plugins off.
 filc/projeny package projects/libogg.projeny projects/libogg/pizlonated-libogg.tar.gz
 filc/projeny package projects/libvorbis.projeny projects/libvorbis/pizlonated-libvorbis.tar.gz
 filc/projeny package projects/libcanberra.projeny projects/libcanberra/pizlonated-libcanberra.tar.gz
+filc/projeny package projects/libnotify.projeny projects/libnotify/pizlonated-libnotify.tar.gz
+filc/projeny package projects/gnome-settings-daemon.projeny projects/gnome-settings-daemon/pizlonated-gnome-settings-daemon.tar.gz
 filc/projeny package projects/gdm.projeny projects/gdm/pizlonated-gdm.tar.gz
 
 ls -la projects/libogg/pizlonated-libogg.tar.gz \
        projects/libvorbis/pizlonated-libvorbis.tar.gz \
        projects/libcanberra/pizlonated-libcanberra.tar.gz \
+       projects/libnotify/pizlonated-libnotify.tar.gz \
+       projects/gnome-settings-daemon/pizlonated-gnome-settings-daemon.tar.gz \
        projects/gdm/pizlonated-gdm.tar.gz

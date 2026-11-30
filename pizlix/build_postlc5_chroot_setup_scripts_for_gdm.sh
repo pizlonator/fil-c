@@ -57,6 +57,17 @@ ulimit -c unlimited
 #    user can open its own log even when the file from a previous user
 #    session exists (a stale 644 root/pizlo-owned file would break the
 #    wrapper's redirection and kill the greeter's shell before it starts).
+# 7. SUPER-T OPENS A TERMINAL (feedback item 3): the dconf system database
+#    (/etc/dconf/profile/user + /etc/dconf/db/local.d/00-pizlix-keys ->
+#    `dconf update` -> /etc/dconf/db/local) seeds the
+#    org.gnome.settings-daemon.plugins.media-keys custom-keybindings list
+#    with custom0 = <Super>t -> gnome-terminal, for every user, still
+#    user-overridable (the user db wins).  The keybinding is EXECUTED by
+#    gsd-media-keys, which the gsd package of this stage provides together
+#    with its /etc/xdg/autostart/org.gnome.SettingsDaemon.*.desktop
+#    entries; relocatable schemas cannot be set via gschema.override, which
+#    is why this goes through dconf rather than the override files the
+#    earlier wiring uses.
 #
 # rc5.d needs NO changes here: rc2-5 already carry S20dbus + S25elogind +
 # S33networkmanager (the networkmanager boot wiring installs S33 in
@@ -146,6 +157,32 @@ if test ! -e /etc/dconf/profile/gdm; then
     install -d -m755 /etc/dconf/profile
     install -m644 /usr/share/dconf/profile/gdm /etc/dconf/profile/gdm
 fi
+
+# --- 7: Super-T opens a terminal (feedback item 3) ------------------------------
+
+# Custom keybindings are executed by gnome-settings-daemon's media-keys
+# plugin (built by this stage; running via its /etc/xdg/autostart entry in
+# both the greeter and the user session).  The custom-keybinding schema is
+# RELOCATABLE (path="/.../custom-keybindings/custom0/"), and relocatable
+# schemas cannot be set through a gschema.override file -- the overrides
+# mechanism only reaches named schemas.  So seed a dconf SYSTEM database:
+# defaults for every user, still user-overridable (the user-db wins).
+# /etc/dconf/profile/user + db/local.d/00-pizlix-keys -> `dconf update`
+# compiles them into /etc/dconf/db/local, which libdconf picks up for any
+# session with this profile.
+mkdir -p /etc/dconf/profile /etc/dconf/db/local.d
+printf 'user-db:user\nsystem-db:local\n' > /etc/dconf/profile/user
+cat > /etc/dconf/db/local.d/00-pizlix-keys <<'EOF'
+[org/gnome/settings-daemon/plugins/media-keys]
+custom-keybindings=['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/']
+
+[org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0]
+binding='<Super>t'
+command='gnome-terminal'
+name='Terminal'
+EOF
+dconf update
+test -f /etc/dconf/db/local && echo "dconf system db compiled: /etc/dconf/db/local"
 
 # --- the default user session --------------------------------------------------
 
@@ -244,6 +281,35 @@ cat /usr/share/wayland-sessions/pizlix-gnome.desktop
 echo "=== gate: the greeter dconf profile + the locked session-name ==="
 test -e /usr/share/dconf/profile/gdm -o -e /etc/dconf/profile/gdm
 test "$(DCONF_PROFILE=gdm dconf read /org/gnome/desktop/session/session-name)" = "'gnome-login'"
+
+echo "=== gate: the Super-T dconf system db (feedback item 3) ==="
+test -f /etc/dconf/profile/user
+grep -q "^user-db:user$" /etc/dconf/profile/user
+grep -q "^system-db:local$" /etc/dconf/profile/user
+test -f /etc/dconf/db/local.d/00-pizlix-keys
+grep -q "custom-keybindings" /etc/dconf/db/local.d/00-pizlix-keys
+grep -q "binding='<Super>t'" /etc/dconf/db/local.d/00-pizlix-keys
+grep -q "command='gnome-terminal'" /etc/dconf/db/local.d/00-pizlix-keys
+test -f /etc/dconf/db/local
+# The compiled db must actually carry the key (dconf update ran above).
+strings /etc/dconf/db/local | grep -q "custom0"
+# ...and the schema it writes into must exist (gsd 46.0 from the build half
+# of this stage): the media-keys schema is relocatable, so it is compiled
+# into the system db only when gsd's gschema is in the schema source.
+test -e /usr/share/glib-2.0/schemas/org.gnome.settings-daemon.plugins.media-keys.gschema.xml
+cat /etc/dconf/db/local.d/00-pizlix-keys
+
+echo "=== gate: the gsd session daemons + their autostart entries (from the gsd build) ==="
+test -x /usr/libexec/gsd-media-keys
+test -x /usr/libexec/gsd-power
+for f in org.gnome.SettingsDaemon.MediaKeys.desktop org.gnome.SettingsDaemon.Power.desktop; do
+    test -e /etc/xdg/autostart/$f
+done
+grep -q "Exec=/usr/libexec/gsd-media-keys" /etc/xdg/autostart/org.gnome.SettingsDaemon.MediaKeys.desktop
+grep -q "Exec=/usr/libexec/gsd-power" /etc/xdg/autostart/org.gnome.SettingsDaemon.Power.desktop
+test "$(strings /usr/share/glib-2.0/schemas/gschemas.compiled | grep -c 'org.gnome.settings-daemon.plugins.power')" -ge 1
+test "$(strings /usr/share/glib-2.0/schemas/gschemas.compiled | grep -c 'org.gnome.settings-daemon.plugins.media-keys')" -ge 1
+ls /etc/xdg/autostart/
 
 echo "=== gate: the greeter session file (from the gdm build) ==="
 test -e /usr/share/gnome-session/sessions/gnome-login.session
