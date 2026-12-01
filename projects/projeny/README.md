@@ -139,6 +139,47 @@ Paths into the work tree may be CWD-relative, absolute, or workdir-relative
   `renamed:` — plus a `conflict:` line for every file left conflicted
   (exactly the status file's `Conflict:` entries).
 
+  When the new `.projeny` file drops a file the previous setup held — it
+  left the archive, or the patch no longer adds it — setup deletes it.
+  Text files vanish by omission when the fresh tree replaces the
+  checkout, and binary files do too: setup does not resurrect binaries
+  the new setup dropped (a dropped binary used to survive as an untracked
+  file, only to collide with its own restored copy once a later setup
+  brought the file back). What IS carried across a workdir replacement is
+  exactly the genuinely untracked — files never `projeny add`ed and never
+  part of the previous setup's archive or patch: build junk, downloaded
+  tarballs, notes. Every such deletion is reported, on both the fresh
+  re-setup and the merge path (files the local diff touches are excluded
+  there — a pending removal reports as `deleted:` and a
+  modify-vs-upstream-delete reports as `conflict:` — so the report names
+  only upstream deletions of files the local work never touched), capped
+  at ten paths like every other listing:
+
+  ```
+  projeny: deleted N path(s) present in the previous setup but absent from the new one:
+    <path>
+  ```
+
+  A setup that finds the checkout already set up from a DIFFERENT version
+  of the `.projeny` file (the live file differs from the copy the status
+  file records — a rebase setup, as opposed to the byte-identical no-op
+  re-setup) says so up front, before any tree work:
+
+  ```
+  projeny: '<workdir>' is already set up, but from a different version of '<f.projeny>'; rebasing the checkout onto the new projeny file
+  ```
+
+  plus a second line when the base moved too — the previous setup's base
+  (its `Archive:`, its `URL:` set, or its `Projeny:` base file) differs
+  from the new one, compared by identity rather than the displayed name
+  (the same tarball filename at a different hash, or the same-named
+  `Projeny:` base naming different content, still counts), which usually
+  means upstream upgraded the dependency and not just the patch:
+
+  ```
+  projeny: the previous setup was based on '<old base>', but this setup is based on '<new base>'
+  ```
+
   A [Projeny:-based project](#projeny-based-projects) runs every flow
   above unchanged — fresh setup, re-setup, the three-way merge of local
   changes, conflicted-setup journal recovery, untracked carry-along —

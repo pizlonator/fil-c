@@ -1548,6 +1548,32 @@ std::string setup_from_name(const ProjenyFile& pf)
     return pf.is_projeny_based() ? pf.base : pf.archive;
 }
 
+// The setup base's IDENTITY, for deciding whether the base moved between the
+// previous setup and this one. setup_from_name is a display name, not an
+// identity: a URL:-based file's name is only the FIRST URL's basename, so the
+// same name can hide a genuinely different archive (same tarball filename,
+// different blake3 hash), and a Projeny: base's name says nothing about which
+// committed content it pointed at. So the identity tags the form and covers
+// everything that picks the archive set: the Projeny: base name, EVERY URL:
+// line (url + hash, in file order — one extra or re-hashed line moves the
+// base; '\n' separates the lines, and can never appear inside a header
+// value), or the checked-in Archive: name.
+std::string setup_base_identity(const ProjenyFile& pf)
+{
+    if (pf.is_projeny_based())
+        return "projeny:" + pf.base;
+    if (pf.is_url_based()) {
+        std::string id;
+        for (const ProjenyUrl& u : pf.urls) {
+            if (!id.empty())
+                id += "\n";
+            id += u.url + " " + u.hash;
+        }
+        return "url:" + id;
+    }
+    return "archive:" + pf.archive;
+}
+
 // The committed-extraction TREE (the single top-level directory inside
 // extract_committed_projeny's result) of the .projeny file whose bytes are
 // `bytes` and whose real path is `file_path`: the bytes' own Origname: names
@@ -1765,8 +1791,22 @@ bool is_binary_file(const std::string& path)
 //     merges user diffs onto the fresh tree (accidental deletions are
 //     filtered back out so they restore instead of deleting), and commit
 //     folds them into the patch.
+//
+// `tracked_tree` (the reconstructed base the workdir was last set up from,
+// when the caller has one) sharpens the first rule: a workdir binary that
+// IS present in tracked_tree came from the previous setup's archive or
+// patch, so its absence from the incoming tree is an upstream deletion and
+// it must NOT be carried — skipping the copy here mirrors how an untouched
+// text file is deleted by omission when the incoming tree replaces the
+// workdir (without this, a binary the new setup dropped would be
+// resurrected as an untracked file, only to collide with it again once a
+// later setup brings it back). Binaries absent from BOTH trees — never part
+// of the previous setup: build junk, downloaded tarballs — still ride
+// across. An empty tracked_tree keeps the unchecked carry-everything
+// behavior for callers with no base tree at hand.
 void reconcile_binaries(const std::string& workdir,
-                        const std::string& other_tree, bool carry)
+                        const std::string& other_tree, bool carry,
+                        const std::string& tracked_tree = std::string())
 {
     if (!carry)
         return; // commit: the diff plus its untracked-binary filter decide
@@ -1792,11 +1832,73 @@ void reconcile_binaries(const std::string& workdir,
                 continue;
             std::string o = join_path(other_tree, rel);
             if (!path_exists(o)) {
+                // Present in the base this workdir was set up from: the new
+                // setup dropped it (an upstream deletion), so skip the copy
+                // and let the replacement delete it, like an untouched text
+                // file. Empty tracked_tree: unchecked, carry as before.
+                if (!tracked_tree.empty() &&
+                    path_exists(join_path(tracked_tree, rel)))
+                    continue;
                 make_dirs(dirname_of(o));
                 copy_path_preserving(full, o);
             }
         }
     }
+}
+
+// Relative paths present as non-directories in `from_tree` but absent from
+// `to_tree` — the files the incoming tree drops relative to the base the
+// workdir was set up from. Sorted, unique. Same walk shape as
+// reconcile_binaries: iterative stack, lstat kinds throughout (a symlink is
+// a non-directory and is never descended into), hidden entries count.
+void collect_tree_deletions(const std::string& from_tree,
+                            const std::string& to_tree,
+                            std::vector<std::string>* out)
+{
+    if (!is_dir(from_tree) || !is_dir(to_tree))
+        return; // nothing to compare (the caller passes real trees; guard
+                // anyway so a caller's edge case reports nothing, not junk)
+    std::vector<std::string> stack;
+    stack.push_back("");
+    while (!stack.empty()) {
+        std::string d = stack.back();
+        stack.pop_back();
+        std::string abs = d.empty() ? from_tree : join_path(from_tree, d);
+        for (const std::string& name : list_dir_names(abs)) {
+            std::string rel = d.empty() ? name : d + "/" + name;
+            std::string full = join_path(from_tree, rel);
+            struct stat lst;
+            if (lstat(full.c_str(), &lst) != 0)
+                die("cannot stat '" + full + "': " + strerror(errno));
+            if (S_ISDIR(lst.st_mode)) {
+                stack.push_back(rel);
+                continue;
+            }
+            if (!path_exists(join_path(to_tree, rel)))
+                out->push_back(rel);
+        }
+    }
+    sort_unique(out);
+}
+
+// setup's upstream-deletion report: the paths the previous setup held (its
+// archive or patch) that the incoming setup drops — text files vanish by
+// omission and binaries now do too (see reconcile_binaries), so the
+// deletion is announced instead of silent. Capped like every other listing;
+// nothing prints when there is nothing to report.
+void print_tree_deletions(const std::vector<std::string>& paths)
+{
+    if (paths.empty())
+        return;
+    const size_t kMaxListed = 10;
+    size_t shown = std::min(paths.size(), kMaxListed);
+    printf("projeny: deleted %zu path(s) present in the previous setup but "
+           "absent from the new one:\n",
+           paths.size());
+    for (size_t i = 0; i < shown; ++i)
+        printf("  %s\n", paths[i].c_str());
+    if (paths.size() > shown)
+        printf("  ... and %zu more\n", paths.size() - shown);
 }
 
 void write_status(const Ctx& ctx, const StatusData& sd)
@@ -1880,17 +1982,28 @@ std::string build_fresh_tree(const Ctx& ctx, const ProjenyFile& cur,
 // Fresh setup: unpack the current archive, apply the current patch, and move
 // the result into place. Unpacks before touching the workdir (a bad patch
 // dies leaving the checkout intact), and carries untracked binaries across
-// the replacement so build junk and package tarballs survive.
-// `out_conflicts` (see build_fresh_tree) collects a Projeny:-based
-// project's conflict-markered paths; the caller records and reports them.
+// the replacement so build junk and package tarballs survive. `tracked_tree`
+// (the previous setup's base reconstruction, when the caller has one) makes
+// that carry skip binaries the previous setup tracked — those the new setup
+// dropped are upstream deletions and must vanish, not resurrect (see
+// reconcile_binaries) — and lets the caller report them:
+// `out_deletions` collects the files `tracked_tree` holds that the fresh
+// tree drops, before the workdir is removed. `out_conflicts` (see
+// build_fresh_tree) collects a Projeny:-based project's conflict-markered
+// paths; the caller records and reports them.
 void do_fresh_setup(const Ctx& ctx, const ProjenyFile& cur,
-                    std::vector<std::string>* out_conflicts = nullptr)
+                    std::vector<std::string>* out_conflicts = nullptr,
+                    const std::string& tracked_tree = std::string(),
+                    std::vector<std::string>* out_deletions = nullptr)
 {
     std::string workdir = join_path(ctx.pdir, cur.name);
     TempDir tmp(make_scratch(ctx.pdir, ctx.filebase, "setup"));
     std::string fresh = build_fresh_tree(ctx, cur, tmp, out_conflicts);
-    if (path_exists(workdir))
-        reconcile_binaries(workdir, fresh, true);
+    if (path_exists(workdir)) {
+        reconcile_binaries(workdir, fresh, true, tracked_tree);
+        if (out_deletions != nullptr && !tracked_tree.empty())
+            collect_tree_deletions(tracked_tree, fresh, out_deletions);
+    }
     if (path_exists(workdir) && !remove_recursive(workdir))
         die("cannot remove existing workdir '" + workdir + "'");
     move_path(fresh, workdir);
@@ -2925,7 +3038,12 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
     write_status(ctx, sd);
     write_file_bytes(ctx.projeny_arg, upstream_text);
     if (!actual_workdir.empty())
-        reconcile_binaries(actual_workdir, Ntree, true);
+        // Etree (when the harder case built it) is the base this workdir was
+        // set up from: passing it keeps binaries the new setup dropped from
+        // resurrecting here too. Empty on the branches without a base tree
+        // (no status/journal base to reconstruct): unchecked carry, as
+        // before.
+        reconcile_binaries(actual_workdir, Ntree, true, Etree);
     if (path_exists(cur_workdir) && !remove_recursive(cur_workdir))
         die("cannot remove existing workdir '" + cur_workdir + "'");
     move_path(Ntree, cur_workdir);
@@ -3475,6 +3593,28 @@ int setup_impl(const Ctx& ctx)
         ProjenyFile::parse_bytes(old.embedded, "embedded copy in '" + ctx.statusfile + "'");
     std::string old_workdir = join_path(ctx.pdir, oldpf.name);
 
+    // A re-setup whose live .projeny file differs from the copy the status
+    // file records is a rebase setup: the checkout is already set up, but
+    // from an older version of the file, so this setup replays it onto the
+    // new one. Say so up front (before any tree work), plus a second line
+    // when the base itself moved — the archive (or the Projeny: base file)
+    // the previous setup used differs from the new one, which usually means
+    // upstream upgraded the dependency and not just the patch.
+    bool rebasing = cur.raw != old.embedded;
+    if (rebasing) {
+        printf("projeny: '%s' is already set up, but from a different version "
+               "of '%s'; rebasing the checkout onto the new projeny file\n",
+               rel_to_cwd(workdir).c_str(),
+               rel_to_cwd(ctx.projeny_arg).c_str());
+        // Identity, not the display name: the same archive/base NAME can
+        // hide a genuinely different archive (see setup_base_identity).
+        if (setup_base_identity(oldpf) != setup_base_identity(cur))
+            printf("projeny: the previous setup was based on '%s', but this "
+                   "setup is based on '%s'\n",
+                   setup_from_name(oldpf).c_str(),
+                   setup_from_name(cur).c_str());
+    }
+
     // Reconstruct the expected tree E from the statusfile's copy. The
     // archive comes from the status file, so it may have been deleted from
     // git since (upstream rebase): read the snapshot copy when it exists.
@@ -3585,7 +3725,13 @@ int setup_impl(const Ctx& ctx)
         // user resolves, then commits. Classic Archive:/URL: files keep
         // the hard die, byte-identically.
         std::vector<std::string> fresh_conflicts;
-        do_fresh_setup(ctx, cur, &fresh_conflicts);
+        // The pristine path's upstream deletions: files the previous setup
+        // held that this fresh setup drops (collected inside do_fresh_setup,
+        // before the workdir it mirrors is removed). U is empty here, so
+        // every collected path is a pure upstream deletion — nothing the
+        // user touched can be in the list.
+        std::vector<std::string> upstream_deletions;
+        do_fresh_setup(ctx, cur, &fresh_conflicts, Etree, &upstream_deletions);
         StatusData sd;
         sd.status = "setup";
         sd.added = old.added;
@@ -3605,6 +3751,7 @@ int setup_impl(const Ctx& ctx)
                    "with %zu conflict(s):\n",
                    rel_to_cwd(workdir).c_str(), setup_from_name(cur).c_str(),
                    sd.conflicts.size());
+            print_tree_deletions(upstream_deletions);
             for (auto& c : sd.conflicts)
                 printf("  %s\n", c.c_str());
             printf("projeny: setup left conflicts (exit 1); fix them, then "
@@ -3616,12 +3763,14 @@ int setup_impl(const Ctx& ctx)
                    "%zu conflict(s) are still unresolved:\n",
                    rel_to_cwd(workdir).c_str(), setup_from_name(cur).c_str(),
                    sd.conflicts.size());
+            print_tree_deletions(upstream_deletions);
             for (auto& c : sd.conflicts)
                 printf("  %s\n", c.c_str());
             return 1;
         }
         printf("projeny: re-set up '%s' from '%s' (no local changes)\n",
                rel_to_cwd(workdir).c_str(), setup_from_name(cur).c_str());
+        print_tree_deletions(upstream_deletions);
         return 0;
     }
 
@@ -3668,8 +3817,40 @@ int setup_impl(const Ctx& ctx)
                          oldpf.name, U, ctx.pdir, ctx.filebase, &conflicts);
     // Move merged N into place: remove workdir (at old or new name), move N,
     // and if the name changed, the old dir is gone. Untracked binaries ride
-    // along via reconcile first.
-    reconcile_binaries(actual_workdir, Ntree, true);
+    // along via reconcile first; binaries Etree tracked do NOT — the new
+    // setup dropped them, and the replacement must delete them just like
+    // the untouched text files it omits.
+    reconcile_binaries(actual_workdir, Ntree, true, Etree);
+    // Upstream deletions to report: files Etree holds that Ntree drops.
+    // Collected while both temp trees still exist. Everything the user's
+    // diff touches is excluded below — the merge report already speaks for
+    // those (pending rms as "deleted:" lines, modify-vs-upstream-delete as
+    // "conflict:" lines), so this report names only PURE upstream deletions
+    // of files the user never touched. Both diff sides are stripped of the
+    // wid and collected, so a rename's delete-side covers its old path too.
+    std::vector<std::string> upstream_deletions;
+    collect_tree_deletions(Etree, Ntree, &upstream_deletions);
+    {
+        std::vector<std::string> excluded;
+        for (const auto& b : ubs) {
+            std::string a = wid_rel(b.a_path, oldpf.name);
+            std::string r = wid_rel(b.b_path, oldpf.name);
+            if (!a.empty())
+                excluded.push_back(a);
+            if (!r.empty())
+                excluded.push_back(r);
+        }
+        for (const std::string& rel : conflicts)
+            excluded.push_back(rel);
+        sort_unique(&excluded);
+        std::vector<std::string> pure;
+        for (const std::string& rel : upstream_deletions) {
+            if (std::find(excluded.begin(), excluded.end(), rel) ==
+                excluded.end())
+                pure.push_back(rel);
+        }
+        upstream_deletions.swap(pure);
+    }
     if (path_exists(old_workdir) && old_workdir != workdir) {
         if (!remove_recursive(old_workdir))
             die("cannot remove old workdir '" + old_workdir + "'");
@@ -3697,6 +3878,10 @@ int setup_impl(const Ctx& ctx)
     sd.renamed = old.renamed;
     sd.embedded = cur.raw;
     write_status(ctx, sd);
+    // The upstream-deletion report comes before whichever summary applies:
+    // a real merge, or the untracked-only rider case that must not claim
+    // one.
+    print_tree_deletions(upstream_deletions);
     if (!have_changes) {
         // The diff held only untracked files: the merge above carried them
         // into the new tree, but there was nothing to merge — say so
@@ -5224,6 +5409,56 @@ int cmd_rebase(const std::string& projeny_arg,
         }
     }
 
+    // The tree this workdir was last set up from: the status copy's base
+    // (the frozen snapshot for a Projeny:-based project, the checked-in or
+    // snapshotted archive otherwise) plus its patch. The workdir
+    // replacement below consults it so a binary the new setup drops is
+    // DELETED (an upstream deletion, like the untouched text files the new
+    // tree omits) instead of carried like an untracked one. Built
+    // tolerantly and skipped on the fallback paths: there the base is
+    // intentionally unreconstructable — or the workdir no longer matches it
+    // and uncommitted work must ride along ("from the workdir as-is") — so
+    // an empty tree keeps the carry-everything behavior and no new failure
+    // mode is introduced either way. `cur` is still the status copy here
+    // (the header rewrite and the patch regen happen later), and the
+    // clean-check above already built this exact tree on every path that
+    // reaches the build, so this second construction cannot fail anywhere
+    // the first one succeeded; the catch and the apply-failure clear are
+    // pure belt-and-braces.
+    std::unique_ptr<TempDir> tTracked;
+    std::string tracked_tree;
+    if (!workdir_fallback) {
+        try {
+            TempDir tT(make_scratch(ctx.pdir, ctx.filebase, "rebase-tracked"));
+            if (cur.is_projeny_based()) {
+                TolerantPatchApply tol;
+                tracked_tree = build_projeny_tree(
+                    ctx.projeny_arg, cur,
+                    resolve_committed_base_bytes(
+                        ctx.projeny_arg, cur,
+                        "rebase '" + ctx.projeny_arg + "'"),
+                    cur.patch,
+                    "patch in '" + ctx.projeny_arg + "' (base '" + cur.base +
+                        "')",
+                    tT.path, "rebase '" + ctx.projeny_arg + "'");
+            } else {
+                unpack_single_top(
+                    materialize_archive(ctx.pdir, cur,
+                                        "rebase '" + ctx.projeny_arg + "'"),
+                    tT.path, cur.origname);
+                tracked_tree = join_path(tT.path, cur.origname);
+                if (!normalize_patch_text(cur.patch).empty() &&
+                    !apply_patch_whole(tracked_tree, cur.patch, cur.name,
+                                       VcsApplyMode::kFreshApply))
+                    tracked_tree.clear(); // unapplicable: carry unchecked
+            }
+            if (!tracked_tree.empty())
+                tTracked.reset(new TempDir(std::move(tT)));
+        } catch (const PatchApplyError&) {
+            tracked_tree.clear();
+        }
+    }
+
     // The new base: either the copied-in tarball (legacy), the verified
     // download (URL mode — its bytes stay in memory and are unpacked from a
     // scratch copy; the snapshot itself is written only at the very end, just
@@ -5850,7 +6085,10 @@ int cmd_rebase(const std::string& projeny_arg,
     }
     write_file_bytes(ctx.projeny_arg, cur.raw);
 
-    reconcile_binaries(workdir, tree, true);
+    // Untracked binaries ride along via reconcile; tracked ones do not (see
+    // tracked_tree above: an upstream binary deletion deletes, it does not
+    // resurrect).
+    reconcile_binaries(workdir, tree, true, tracked_tree);
     if (path_exists(workdir) && !remove_recursive(workdir))
         die("cannot remove existing workdir '" + workdir + "'");
     move_path(tree, workdir);

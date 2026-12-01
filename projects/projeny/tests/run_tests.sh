@@ -170,6 +170,20 @@
 # non-download failures never retried), and erase-setup
 # --erase-snapshots on a Projeny:-link snapshot (preserving the shared
 # archive snapshot).
+# The setup-honesty sections cover the upstream-deletion law and its
+# reporting: a file the previous setup held (patch-added binary, tarball
+# binary, plain text) that the new .projeny file drops is DELETED on setup
+# — binaries no longer resurrect as untracked riders — while genuinely
+# untracked binaries still ride across a workdir replacement, the dropped
+# files are reported ("deleted N path(s) present in the previous setup but
+# absent from the new one:") on both the fresh re-setup and the merge path
+# (only when the local diff does not already speak for them), the
+# drop-then-restore roundtrip cannot conflict (the user's scenario: a
+# patch-less interlude followed by the patch's return, same or changed
+# content), setup announces a rebase setup when the live file differs from
+# the status copy (with a second line only when the archive/base changed),
+# a byte-identical re-setup announces nothing, and a pending `projeny add`ed
+# binary rides through a merge setup byte-identical and stays pending.
 #
 # Bash is required (process substitution in the status-copy comparisons
 # below); /bin/sh (dash) cannot run this suite.
@@ -26764,6 +26778,535 @@ else
     fail "the env=0 refusal left the .projeny file untouched" \
          "head: $(head -1 "$ROOT/t383-nowait/classic.projeny" 2>&1)"
 fi
+
+
+# ------------------- 384. setup deletes a tracked binary the new setup drops
+# A binary the previous setup's patch added (a committed GIT binary block)
+# must vanish when the new .projeny file no longer names it — exactly like
+# the text files the new tree omits — instead of being resurrected as an
+# untracked file by the binary carry (the resurrect-then-collide bug: a
+# later setup that brings the binary back used to conflict with its own
+# stale copy). A never-added binary in the same workdir still rides across:
+# the carry is for untracked files only.
+T384="$ROOT/t384"
+make_tarballs "$T384" fake
+write_projeny "$T384" fake 1.0 fake
+(cd "$T384" && "$PROJENY" setup fake.projeny >/dev/null 2>&1)
+python3 -c "open('$T384/fake/src/bin.dat','wb').write(b'tr\x00acked\n')"
+run_in "$T384" expect_ok "add the binary" "$PROJENY" add fake.projeny fake/src/bin.dat
+run_in "$T384" expect_ok "commit the binary into the patch" "$PROJENY" commit fake.projeny
+expect_file_contains "the patch carries the binary block" "$T384/fake.projeny" "GIT binary patch"
+printf 'untracked junk\x00here\n' > "$T384/fake/junk.bin"
+python3 -c "open('$ROOT/t384-expect-junk','wb').write(open('$T384/fake/junk.bin','rb').read())"
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: fake\n\n    The binary is gone.\n\n' > "$T384/fake.projeny"
+out="$(cd "$T384" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "setup dropping the tracked binary exits 0"
+else
+    fail "setup dropping the tracked binary exits 0" "exit=$rc out: $out"
+fi
+if [ ! -f "$T384/fake/src/bin.dat" ]; then
+    ok "the dropped tracked binary is deleted"
+else
+    fail "the dropped tracked binary is deleted" "ls: $(ls "$T384/fake/src" 2>&1)"
+fi
+case "$out" in
+*"deleted 1 path(s) present in the previous setup but absent from the new one"*)
+    ok "the deletion report prints"
+    ;;
+*)
+    fail "the deletion report prints" "out: $out"
+    ;;
+esac
+case "$out" in
+*"  src/bin.dat"*)
+    ok "the deletion report names the binary"
+    ;;
+*)
+    fail "the deletion report names the binary" "out: $out"
+    ;;
+esac
+if [ -f "$T384/fake/junk.bin" ] && cmp -s "$T384/fake/junk.bin" "$ROOT/t384-expect-junk"; then
+    ok "the untracked binary still rides along"
+else
+    fail "the untracked binary still rides along" "ls: $(ls -A "$T384/fake" 2>&1)"
+fi
+run_in "$T384" expect_ok "second setup after the deletion is clean" "$PROJENY" setup fake.projeny
+
+# ------------- 385. the dropped tracked binary is deleted alongside a merge
+# Same deletion, but with an unrelated uncommitted text edit in flight: the
+# edit merges onto the new tree, the binary the new setup drops still
+# vanishes, and the report names it while the merge report names the edit.
+T385="$ROOT/t385"
+make_tarballs "$T385" fake
+write_projeny "$T385" fake 1.0 fake
+(cd "$T385" && "$PROJENY" setup fake.projeny >/dev/null 2>&1)
+python3 -c "open('$T385/fake/src/bin.dat','wb').write(b'me\x00rge\n')"
+run_in "$T385" expect_ok "add the merge-path binary" "$PROJENY" add fake.projeny fake/src/bin.dat
+run_in "$T385" expect_ok "commit the merge-path binary" "$PROJENY" commit fake.projeny
+python3 - "$T385/fake/src/a.c" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("int delta = 1;", "int delta = 100;")
+open(p, "w").write(s)
+EOF
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: fake\n\n    The binary is gone, the edit stays.\n\n' > "$T385/fake.projeny"
+out="$(cd "$T385" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the merge setup with a dropped binary exits 0"
+else
+    fail "the merge setup with a dropped binary exits 0" "exit=$rc out: $out"
+fi
+case "$out" in
+*"merged local changes onto"*)
+    ok "the setup still reports the merge"
+    ;;
+*)
+    fail "the setup still reports the merge" "out: $out"
+    ;;
+esac
+case "$out" in
+*"merged: src/a.c"*)
+    ok "the merge report names the edited file"
+    ;;
+*)
+    fail "the merge report names the edited file" "out: $out"
+    ;;
+esac
+case "$out" in
+*"deleted 1 path(s) present in the previous setup but absent from the new one"*)
+    ok "the deletion report prints alongside the merge"
+    ;;
+*)
+    fail "the deletion report prints alongside the merge" "out: $out"
+    ;;
+esac
+case "$out" in
+*"  src/bin.dat"*)
+    ok "the deletion report names the dropped binary"
+    ;;
+*)
+    fail "the deletion report names the dropped binary" "out: $out"
+    ;;
+esac
+if [ ! -f "$T385/fake/src/bin.dat" ]; then
+    ok "the dropped binary stays deleted through the merge"
+else
+    fail "the dropped binary stays deleted through the merge" "ls: $(ls "$T385/fake/src" 2>&1)"
+fi
+expect_file_contains "the uncommitted edit survived the merge" "$T385/fake/src/a.c" "delta = 100"
+
+# ------------- 386. setup deletes a tracked binary that came from the tarball
+# The previous setup's ARCHIVE held a binary the new archive drops: same
+# law as patch-added binaries — tracked means deletable. The report names
+# it, the new archive's own files take over, and the workdir survives.
+T386="$ROOT/t386"
+mkdir -p "$T386/v1-1.0/doc" "$T386/v2-1.0"
+printf 'one\n' > "$T386/v1-1.0/f.c"
+python3 -c "open('$T386/v1-1.0/doc/lib.info','wb').write(b'tar\x00binary\x00v1\n' * 20)"
+(cd "$T386" && tar -czf v1-1.0.tar.gz v1-1.0 && rm -rf v1-1.0)
+printf 'two\n' > "$T386/v2-1.0/f.c"
+(cd "$T386" && tar -czf v2-1.0.tar.gz v2-1.0 && rm -rf v2-1.0)
+printf 'Archive: v1-1.0.tar.gz\nOrigname: v1-1.0\nName: v\n\n    Binary in the tarball.\n' > "$T386/v.projeny"
+(cd "$T386" && "$PROJENY" setup v.projeny >/dev/null 2>&1)
+if [ -f "$T386/v/doc/lib.info" ]; then
+    ok "the tarball binary set up"
+else
+    fail "the tarball binary set up" "ls: $(ls -A "$T386/v" 2>&1)"
+fi
+printf 'Archive: v2-1.0.tar.gz\nOrigname: v2-1.0\nName: v\n\n    The binary left the tarball.\n' > "$T386/v.projeny"
+out="$(cd "$T386" && "$PROJENY" setup v.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "rebase setup onto the binary-free tarball exits 0"
+else
+    fail "rebase setup onto the binary-free tarball exits 0" "exit=$rc out: $out"
+fi
+if [ ! -f "$T386/v/doc/lib.info" ] && [ ! -d "$T386/v/doc" ]; then
+    ok "the dropped tarball binary is deleted"
+else
+    fail "the dropped tarball binary is deleted" "ls: $(ls -A "$T386/v" 2>&1)"
+fi
+case "$out" in
+*"deleted 1 path(s) present in the previous setup but absent from the new one"*)
+    ok "the tarball-binary deletion is reported"
+    ;;
+*)
+    fail "the tarball-binary deletion is reported" "out: $out"
+    ;;
+esac
+case "$out" in
+*"  doc/lib.info"*)
+    ok "the report names the tarball binary"
+    ;;
+*)
+    fail "the report names the tarball binary" "out: $out"
+    ;;
+esac
+expect_file_contains "the new archive's file took over" "$T386/v/f.c" "two"
+
+# ------------- 387. the dropped-file roundtrip: restoring the files cannot
+# conflict
+# The user's scenario end to end: a .projeny whose patch adds a text file
+# AND a binary, then a patch-less version (both vanish, no conflict), then
+# the original file restored (both come back with the committed content —
+# before the fix the resurrected binary turned this setup into an add/add
+# conflict). The variant restores a version whose text file content
+# differs: the new content lands, still without a conflict.
+T387="$ROOT/t387"
+make_tarballs "$T387" fake
+write_projeny "$T387" fake 1.0 fake
+(cd "$T387" && "$PROJENY" setup fake.projeny >/dev/null 2>&1)
+printf 'added by the patch\n' > "$T387/fake/f.txt"
+python3 -c "open('$T387/fake/src/bin.dat','wb').write(b'ro\x00undtrip\n')"
+run_in "$T387" expect_ok "add the text file" "$PROJENY" add fake.projeny fake/f.txt
+run_in "$T387" expect_ok "add the binary" "$PROJENY" add fake.projeny fake/src/bin.dat
+run_in "$T387" expect_ok "commit both adds" "$PROJENY" commit fake.projeny
+cp "$T387/fake.projeny" "$ROOT/t387-p1.projeny"
+python3 -c "open('$ROOT/t387-expect.bin','wb').write(open('$T387/fake/src/bin.dat','rb').read())"
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: fake\n\n    Patch-less interlude.\n\n' > "$T387/fake.projeny"
+cp "$T387/fake.projeny" "$ROOT/t387-p2.projeny"
+out="$(cd "$T387" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the patch-less setup exits 0"
+else
+    fail "the patch-less setup exits 0" "exit=$rc out: $out"
+fi
+case "$out" in
+*"setup left conflicts"*)
+    fail "the patch-less setup leaves no conflicts" "out: $out"
+    ;;
+*)
+    ok "the patch-less setup leaves no conflicts"
+    ;;
+esac
+case "$out" in
+*"deleted 2 path(s) present in the previous setup but absent from the new one"*)
+    ok "the deletion report names both dropped files"
+    ;;
+*)
+    fail "the deletion report names both dropped files" "out: $out"
+    ;;
+esac
+if [ ! -f "$T387/fake/f.txt" ] && [ ! -f "$T387/fake/src/bin.dat" ]; then
+    ok "both patch-added files are gone after the patch-less setup"
+else
+    fail "both patch-added files are gone after the patch-less setup" \
+         "ls: $(ls -A "$T387/fake" 2>&1)"
+fi
+cp "$ROOT/t387-p1.projeny" "$T387/fake.projeny"
+out="$(cd "$T387" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "restoring the projeny file sets up cleanly"
+else
+    fail "restoring the projeny file sets up cleanly" "exit=$rc out: $out"
+fi
+case "$out" in
+*"conflict"*)
+    fail "the restored-file setup has no conflict" "out: $out"
+    ;;
+*)
+    ok "the restored-file setup has no conflict"
+    ;;
+esac
+if [ "$(cat "$T387/fake/f.txt")" = "added by the patch" ] && \
+   cmp -s "$T387/fake/src/bin.dat" "$ROOT/t387-expect.bin"; then
+    ok "both files are back with the committed content"
+else
+    fail "both files are back with the committed content" \
+         "f.txt: $(cat "$T387/fake/f.txt" 2>&1)"
+fi
+# The variant: the restored version's text file holds NEW content. Build it
+# by committing the changed content on top of the restored setup, then
+# replay the whole scenario from scratch with it.
+printf 'added by the patch v2\n' > "$T387/fake/f.txt"
+run_in "$T387" expect_ok "commit the changed text content" "$PROJENY" commit fake.projeny
+cp "$T387/fake.projeny" "$ROOT/t387-p3.projeny"
+rm -rf "$T387/fake" "$T387/.fake.projeny.status"
+cp "$ROOT/t387-p1.projeny" "$T387/fake.projeny"
+(cd "$T387" && "$PROJENY" setup fake.projeny >/dev/null 2>&1)
+cp "$ROOT/t387-p2.projeny" "$T387/fake.projeny"
+(cd "$T387" && "$PROJENY" setup fake.projeny >/dev/null 2>&1)
+cp "$ROOT/t387-p3.projeny" "$T387/fake.projeny"
+out="$(cd "$T387" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the differing-content restore sets up cleanly"
+else
+    fail "the differing-content restore sets up cleanly" "exit=$rc out: $out"
+fi
+case "$out" in
+*"conflict"*)
+    fail "the differing-content restore has no conflict" "out: $out"
+    ;;
+*)
+    ok "the differing-content restore has no conflict"
+    ;;
+esac
+if [ "$(cat "$T387/fake/f.txt")" = "added by the patch v2" ] && \
+   cmp -s "$T387/fake/src/bin.dat" "$ROOT/t387-expect.bin"; then
+    ok "the new content landed and the binary is the committed one"
+else
+    fail "the new content landed and the binary is the committed one" \
+         "f.txt: $(cat "$T387/fake/f.txt" 2>&1)"
+fi
+
+# ------------- 388. setup announces a rebase setup, and names a base change
+# (i) a plain re-setup byte-matches the status copy and announces nothing;
+# (ii) any other version of the same-base file (here a hand-written patch
+# tweak) announces the rebase setup but NOT a base change; (iii) a new
+# Archive: announces BOTH lines.
+T388="$ROOT/t388"
+make_tarballs "$T388" fake
+write_projeny "$T388" fake 1.0 fake
+(cd "$T388" && "$PROJENY" setup fake.projeny >/dev/null 2>&1)
+out="$(cd "$T388" && "$PROJENY" setup fake.projeny 2>&1)"
+case "$out" in
+*"already set up"*)
+    fail "an unchanged re-setup announces nothing" "out: $out"
+    ;;
+*)
+    ok "an unchanged re-setup announces nothing"
+    ;;
+esac
+case "$out" in
+*"previous setup was based on"*)
+    fail "an unchanged re-setup names no base change" "out: $out"
+    ;;
+*)
+    ok "an unchanged re-setup names no base change"
+    ;;
+esac
+cat > "$T388/fake.projeny" <<'EOF'
+Archive: fake-1.0.tar.gz
+Origname: fake-1.0
+Name: fake
+
+    Same archive, hand-tweaked patch.
+
+diff --git a/fake/README b/fake/README
+--- a/fake/README
++++ b/fake/README
+@@ -1 +1 @@
+-hello v1
++hello v1 tweaked
+EOF
+out="$(cd "$T388" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the same-base tweak setup exits 0"
+else
+    fail "the same-base tweak setup exits 0" "exit=$rc out: $out"
+fi
+case "$out" in
+*"already set up, but from a different version"*)
+    ok "the same-base tweak announces the rebase setup"
+    ;;
+*)
+    fail "the same-base tweak announces the rebase setup" "out: $out"
+    ;;
+esac
+case "$out" in
+*"previous setup was based on"*)
+    fail "the same-base tweak names no base change" "out: $out"
+    ;;
+*)
+    ok "the same-base tweak names no base change"
+    ;;
+esac
+expect_file_contains "the hand-tweaked patch landed" "$T388/fake/README" "hello v1 tweaked"
+# (iii) a separate pristine fixture, so the base switch is the only change.
+T388B="$ROOT/t388b"
+make_tarballs "$T388B" fake
+write_projeny "$T388B" fake 1.0 fake
+(cd "$T388B" && "$PROJENY" setup fake.projeny >/dev/null 2>&1)
+sed -i 's#Archive: fake-1.0.tar.gz#Archive: fake-2.0.tar.gz#; s#Origname: fake-1.0#Origname: fake-2.0#' \
+    "$T388B/fake.projeny"
+out="$(cd "$T388B" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the base-switch setup exits 0"
+else
+    fail "the base-switch setup exits 0" "exit=$rc out: $out"
+fi
+case "$out" in
+*"already set up, but from a different version"*)
+    ok "the base switch announces the rebase setup"
+    ;;
+*)
+    fail "the base switch announces the rebase setup" "out: $out"
+    ;;
+esac
+case "$out" in
+*"the previous setup was based on 'fake-1.0.tar.gz', but this setup is based on 'fake-2.0.tar.gz'"*)
+    ok "the base switch names both bases"
+    ;;
+*)
+    fail "the base switch names both bases" "out: $out"
+    ;;
+esac
+expect_file_contains "the base switch took the new archive" "$T388B/fake/README" "hello v2"
+
+# ------------- 389. the deletion report appears only when files vanish
+# A file the new setup drops (here a plain text one) is reported; the very
+# next unchanged setup — whose base now matches the new setup — reports
+# nothing.
+T389="$ROOT/t389"
+mkdir -p "$T389/w1-1.0" "$T389/w2-1.0"
+printf 'one\n' > "$T389/w1-1.0/README"
+printf 'dropped\n' > "$T389/w1-1.0/extra.txt"
+(cd "$T389" && tar -czf w1-1.0.tar.gz w1-1.0 && rm -rf w1-1.0)
+printf 'two\n' > "$T389/w2-1.0/README"
+(cd "$T389" && tar -czf w2-1.0.tar.gz w2-1.0 && rm -rf w2-1.0)
+printf 'Archive: w1-1.0.tar.gz\nOrigname: w1-1.0\nName: w\n\n    Has extra.\n' > "$T389/w.projeny"
+(cd "$T389" && "$PROJENY" setup w.projeny >/dev/null 2>&1)
+printf 'Archive: w2-1.0.tar.gz\nOrigname: w2-1.0\nName: w\n\n    Extra is gone.\n' > "$T389/w.projeny"
+out="$(cd "$T389" && "$PROJENY" setup w.projeny 2>&1)"
+case "$out" in
+*"deleted 1 path(s) present in the previous setup but absent from the new one"*)
+    ok "the vanishing file is reported"
+    ;;
+*)
+    fail "the vanishing file is reported" "out: $out"
+    ;;
+esac
+case "$out" in
+*"  extra.txt"*)
+    ok "the report names the vanished file"
+    ;;
+*)
+    fail "the report names the vanished file" "out: $out"
+    ;;
+esac
+if [ ! -f "$T389/w/extra.txt" ]; then
+    ok "the vanished file is gone"
+else
+    fail "the vanished file is gone" "ls: $(ls -A "$T389/w" 2>&1)"
+fi
+out="$(cd "$T389" && "$PROJENY" setup w.projeny 2>&1)"
+case "$out" in
+*"present in the previous setup"*)
+    fail "an unchanged setup reports no deletions" "out: $out"
+    ;;
+*)
+    ok "an unchanged setup reports no deletions"
+    ;;
+esac
+run_in "$T389" expect_ok "the unchanged setup still exits 0" "$PROJENY" setup w.projeny
+
+# ------------- 390. a pending added binary rides through a merge setup
+# `projeny add` without a commit marks intent: the next setup merges the
+# pending addition (as a binary block) onto the fresh tree, byte-identical,
+# and keeps it listed as pending.
+T390="$ROOT/t390"
+make_tarballs "$T390" fake
+write_projeny "$T390" fake 1.0 fake
+(cd "$T390" && "$PROJENY" setup fake.projeny >/dev/null 2>&1)
+python3 -c "open('$T390/fake/src/pending.bin','wb').write(b'pe\x00nding\n')"
+run_in "$T390" expect_ok "mark the binary as added" "$PROJENY" add fake.projeny fake/src/pending.bin
+python3 -c "open('$ROOT/t390-expect.bin','wb').write(open('$T390/fake/src/pending.bin','rb').read())"
+out="$(cd "$T390" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the pending-add setup exits 0"
+else
+    fail "the pending-add setup exits 0" "exit=$rc out: $out"
+fi
+case "$out" in
+*"added: src/pending.bin"*)
+    ok "the merge report lists the pending binary add"
+    ;;
+*)
+    fail "the merge report lists the pending binary add" "out: $out"
+    ;;
+esac
+if cmp -s "$T390/fake/src/pending.bin" "$ROOT/t390-expect.bin"; then
+    ok "the pending binary survived the setup byte-identical"
+else
+    fail "the pending binary survived the setup byte-identical"
+fi
+expect_file_contains "the status keeps the pending binary add" \
+    "$T390/.fake.projeny.status" "Added: src/pending.bin"
+
+
+# ------------- 391. the base-change notice keys on URL identity, not name
+# A URL:-based .projeny re-pointed at the SAME tarball basename with a
+# DIFFERENT blake3 hash names a genuinely different archive, so the rebase
+# setup's second notice must fire even though both setups' displayed base
+# name is the same 'fake-1.0.tar.gz' (the first URL's basename). The URL
+# string itself is kept byte-identical; only the hash moves. Control: with
+# the URL list unchanged, raw matches the status copy and neither notice
+# appears.
+
+T391="$ROOT/t391"
+make_tarballs "$T391" fake
+h391v1="$("$PROJENY" hash "$T391/fake-1.0.tar.gz")"
+printf 'URL: file://%s/fake-1.0.tar.gz %s\nOrigname: fake-1.0\nName: fake\n\n    URL identity fixture.\n\n' \
+    "$T391" "$h391v1" > "$T391/fake.projeny"
+(cd "$T391" && "$PROJENY" setup fake.projeny >/dev/null 2>&1)
+# The same-named tarball, rebuilt with different bytes but the same file
+# set: a genuinely different archive under the same basename.
+mkdir -p "$T391/fake-1.0/src"
+printf 'int alpha = 2;\n\n' > "$T391/fake-1.0/src/a.c"
+printf 'hello v2\n' > "$T391/fake-1.0/README"
+(cd "$T391" && tar -czf fake-1.0.tar.gz fake-1.0)
+rm -rf "$T391/fake-1.0"
+h391v2="$("$PROJENY" hash "$T391/fake-1.0.tar.gz")"
+if [ "$h391v1" != "$h391v2" ]; then
+    ok "the rebuilt tarball hashes differently"
+else
+    fail "the rebuilt tarball hashes differently" "both: $h391v1"
+fi
+printf 'URL: file://%s/fake-1.0.tar.gz %s\nOrigname: fake-1.0\nName: fake\n\n    URL identity fixture.\n\n' \
+    "$T391" "$h391v2" > "$T391/fake.projeny"
+out="$(cd "$T391" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the same-basename different-hash setup exits 0"
+else
+    fail "the same-basename different-hash setup exits 0" "exit=$rc out: $out"
+fi
+case "$out" in
+*"already set up, but from a different version"*)
+    ok "the same-basename different-hash setup announces the rebase setup"
+    ;;
+*)
+    fail "the same-basename different-hash setup announces the rebase setup" "out: $out"
+    ;;
+esac
+case "$out" in
+*"the previous setup was based on 'fake-1.0.tar.gz', but this setup is based on 'fake-1.0.tar.gz'"*)
+    ok "the same-basename different-hash setup still names the base change"
+    ;;
+*)
+    fail "the same-basename different-hash setup still names the base change" "out: $out"
+    ;;
+esac
+expect_file_contains "the different-hash setup took the new archive" \
+    "$T391/fake/README" "hello v2"
+# Control: the URL list unchanged — the byte-identical no-op re-setup
+# announces neither line.
+out="$(cd "$T391" && "$PROJENY" setup fake.projeny 2>&1)"
+case "$out" in
+*"already set up"*)
+    fail "an unchanged URL re-setup announces nothing" "out: $out"
+    ;;
+*)
+    ok "an unchanged URL re-setup announces nothing"
+    ;;
+esac
+case "$out" in
+*"previous setup was based on"*)
+    fail "an unchanged URL re-setup names no base change" "out: $out"
+    ;;
+*)
+    ok "an unchanged URL re-setup names no base change"
+    ;;
+esac
 
 
 # ------------------------------------------------------------- summary
