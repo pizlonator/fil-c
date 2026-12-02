@@ -1025,8 +1025,24 @@ needed to reconstruct the tree recorded by '<status file>'
 the status file records base hash <first 16 hex characters>
 snapshot '<snapshot>' has hash <first 16 hex characters>
 archive '<archive>' has hash <first 16 hex characters>
-the base this checkout was set up from cannot be reconstructed; restore the archive as it was when the checkout was set up (for example 'git checkout -- <archive>'), or run 'projeny erase-setup --force' and 'projeny setup' again
+the base this checkout was set up from cannot be reconstructed; restore the archive as it was when the checkout was set up (for example 'git checkout -- <archive>'), which keeps your uncommitted work, or run 'projeny erase-setup --force' and 'projeny setup' again, which starts over and discards it (the checkout directory is deleted)
 ```
+
+The tradeoff between the two recoveries is deliberate and spelled out:
+restoring the archive is the only recovery that keeps the checkout's
+uncommitted work, while `erase-setup --force` deletes the checkout
+directory — uncommitted work included — before the fresh `setup` rebuilds
+it.
+
+The snapshot is keyed by the archive's NAME, with one consequence worth
+naming: two `.projeny` files in one directory referencing the SAME
+checked-in `Archive:` tarball share one snapshot, so a setup of one
+project that adopts a rewritten tarball re-syncs the shared snapshot and
+every OTHER project recording that archive dies with the loud die above on
+its next `setup`/`status`/`diff` until it is set up again (restore the
+tarball, or `projeny erase-setup --force` plus `projeny setup` for each
+affected project, one at a time). This is deliberate: its recorded base no
+longer exists.
 
 The commands that never adopt new base content — `status`, `diff`,
 `get-attributes`, `freeze-mtime`, `unfreeze-mtime` — are read-only with
@@ -1313,7 +1329,7 @@ never prescribed as the way out (when a link did move, committing would
 fold those upstream deltas into the patch):
 
 ```
-workdir '<workdir>' does not match the recorded base outside the files the patch touches: either it has uncommitted changes, or an upstream Projeny: link was rebased and the base chain moved under files the patch does not touch (committing would fold those upstream deltas into the patch); recover with 'projeny erase-setup --force <f>' followed by 'projeny setup <f>'
+workdir '<workdir>' does not match the recorded base outside the files the patch touches: either it has uncommitted changes, or an upstream Projeny: link was rebased and the base chain moved under files the patch does not touch (committing would fold those upstream deltas into the patch); recover with 'projeny erase-setup --force <f>' followed by 'projeny setup <f>' (this deletes the checkout directory, discarding any uncommitted changes it holds)
 ```
 
 The refusal touches nothing and names both possibilities the mismatch
@@ -1348,7 +1364,9 @@ reconstructs the recorded base (an upstream Projeny: link was rebased)
 and the patch does not apply onto the new content; run 'projeny rebase
 <f>' to rebase from the workdir as-is, or 'projeny erase-setup --force
 <f>' followed by 'projeny setup <f>' to re-extract and re-apply with
-conflict markers`, with the verb spelled for the command (`cannot set
+conflict markers (that recovery deletes the checkout directory and
+discards the uncommitted work it holds; 'projeny rebase' keeps it)`, with
+the verb spelled for the command (`cannot set
 up`, `cannot diff`, `cannot package`, `cannot extract`, `cannot get the
 attributes of`, `cannot erase-setup`). `status` dies with the guidance
 too — while the recorded state carries no unresolved conflicts. Once the

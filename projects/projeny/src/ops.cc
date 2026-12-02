@@ -800,9 +800,12 @@ std::string short_hash(const std::string& hex)
 // the status file records (see resolve_status_archive): neither the
 // snapshot nor the archive file holds the base this checkout was set up
 // from, so reconstructing the recorded tree is impossible — say so, show
-// every hash involved, and name the two recoveries. `snap_hash` /
-// `archive_hash` are empty when the corresponding file does not exist (its
-// line is then omitted).
+// every hash involved, and name the two recoveries, spelled so the
+// tradeoff is explicit: only restoring the archive keeps the uncommitted
+// work, while erase-setup --force deletes the checkout directory (see
+// erase_one_project) and discards it. `snap_hash` / `archive_hash` are
+// empty when the corresponding file does not exist (its line is then
+// omitted).
 [[noreturn]] void die_base_hash_mismatch(const std::string& what,
                                          const std::string& archive,
                                          const std::string& snap,
@@ -824,8 +827,10 @@ std::string short_hash(const std::string& hex)
                        short_hash(archive_hash) + "\n") +
             "the base this checkout was set up from cannot be reconstructed; "
             "restore the archive as it was when the checkout was set up (for "
-            "example 'git checkout -- <archive>'), or run 'projeny "
-            "erase-setup --force' and 'projeny setup' again\n");
+            "example 'git checkout -- <archive>'), which keeps your "
+            "uncommitted work, or run 'projeny erase-setup --force' and "
+            "'projeny setup' again, which starts over and discards it (the "
+            "checkout directory is deleted)\n");
 }
 
 // The Archive-hash: value a status write must record for `pf` (see
@@ -959,7 +964,9 @@ std::string resolve_status_archive(const std::string& pdir,
                        ", which neither file holds anymore — the base this "
                        "checkout was set up from cannot be reconstructed, "
                        "and 'projeny erase-setup --force' followed by "
-                       "'projeny setup' is the recovery that discards it"));
+                       "'projeny setup' starts over and discards your "
+                       "uncommitted work (the checkout directory is "
+                       "deleted); restoring the archive keeps it"));
 }
 
 // Best-effort extraction of the archive name from a status file's
@@ -1254,7 +1261,9 @@ class TolerantPatchApply
 // .projeny path the user named. Both recoveries are working ones: `rebase`
 // rebuilds from the workdir as-is (cmd_rebase's fallback), and
 // erase-setup --force + setup re-extracts and re-applies with conflict
-// markers (setup's conflicted fresh setup).
+// markers (setup's conflicted fresh setup) — but only the first keeps the
+// workdir's uncommitted work: the erase deletes the checkout directory
+// (see erase_one_project), so the message says which recovery discards it.
 [[noreturn]] void die_projeny_chain_moved(const std::string& cmd_verb,
                                           const std::string& file_arg)
 {
@@ -1265,7 +1274,9 @@ class TolerantPatchApply
         file_arg + "' to rebase from the workdir as-is, or 'projeny "
                   "erase-setup --force " +
         file_arg + "' followed by 'projeny setup " + file_arg +
-        "' to re-extract and re-apply with conflict markers");
+        "' to re-extract and re-apply with conflict markers (that recovery "
+        "deletes the checkout directory and discards the uncommitted work "
+        "it holds; 'projeny rebase' keeps it)");
 }
 
 // The fresh-setup flavor of the same failure: a chain link's own recorded
@@ -6065,7 +6076,9 @@ int cmd_rebase(const std::string& projeny_arg,
                         "upstream deltas into the patch); recover with "
                         "'projeny erase-setup --force " +
                         ctx.projeny_arg + "' followed by 'projeny setup " +
-                        ctx.projeny_arg + "'");
+                        ctx.projeny_arg +
+                        "' (this deletes the checkout directory, discarding "
+                        "any uncommitted changes it holds)");
                 }
             }
         } else {

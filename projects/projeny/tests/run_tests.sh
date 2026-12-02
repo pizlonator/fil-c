@@ -28770,6 +28770,715 @@ expect_file_contains "the recorded hash is carried over" \
     "$T412/.fake.projeny.status" "Archive-hash: $h412a"
 
 
+# ------------- 413. the upstream-deletion report caps its listing at ten
+# A new base that drops fourteen tracked text files reports all fourteen in
+# the count, lists only the first ten, and ends with one "... and N more"
+# line — the same cap every other listing carries. The dropped files really
+# are gone from the checkout.
+T413="$ROOT/t413-deletion-cap"
+mkdir -p "$T413/w-1.0" "$T413/w-2.0"
+printf 'keep\n' > "$T413/w-1.0/README"
+i=1
+while [ $i -le 14 ]; do
+    printf 'drop me %d\n' "$i" > "$T413/w-1.0/drop-$(printf '%02d' "$i").txt"
+    i=$((i + 1))
+done
+(cd "$T413" && tar -czf w-1.0.tar.gz w-1.0 && rm -rf w-1.0)
+printf 'keep\n' > "$T413/w-2.0/README"
+(cd "$T413" && tar -czf w-2.0.tar.gz w-2.0 && rm -rf w-2.0)
+printf 'Archive: w-1.0.tar.gz\nOrigname: w-1.0\nName: w\n\n    Holds fourteen droppable files.\n' > "$T413/w.projeny"
+run_in "$T413" expect_ok "the fourteen-file fixture sets up" "$PROJENY" \
+    setup w.projeny
+printf 'Archive: w-2.0.tar.gz\nOrigname: w-2.0\nName: w\n\n    The files are gone.\n' > "$T413/w.projeny"
+out="$(cd "$T413" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the dropping setup exits 0"
+else
+    fail "the dropping setup exits 0" "exit=$rc out: $out"
+fi
+case "$out" in
+*"deleted 14 path(s) present in the previous setup but absent from the new one:"*)
+    ok "the report counts all fourteen dropped paths"
+    ;;
+*)
+    fail "the report counts all fourteen dropped paths" "out: $out"
+    ;;
+esac
+case "$out" in
+*"  ... and 4 more"*)
+    ok "the report caps the listing with 'and 4 more'"
+    ;;
+*)
+    fail "the report caps the listing with 'and 4 more'" "out: $out"
+    ;;
+esac
+case "$out" in
+*"  drop-01.txt"*)
+    ok "the listing names the first dropped file"
+    ;;
+*)
+    fail "the listing names the first dropped file" "out: $out"
+    ;;
+esac
+case "$out" in
+*"  drop-10.txt"*)
+    ok "the listing names the tenth dropped file"
+    ;;
+*)
+    fail "the listing names the tenth dropped file" "out: $out"
+    ;;
+esac
+case "$out" in
+*"  drop-11.txt"*|*"  drop-14.txt"*)
+    fail "the listing stops at ten paths" "out: $out"
+    ;;
+*)
+    ok "the listing stops at ten paths"
+    ;;
+esac
+ndrop="$(printf '%s\n' "$out" | grep -c '^  drop-')"
+if [ "$ndrop" -eq 10 ]; then
+    ok "the listing holds exactly ten paths"
+else
+    fail "the listing holds exactly ten paths" "count: $ndrop"
+fi
+if [ ! -e "$T413/w/drop-01.txt" ] && [ ! -e "$T413/w/drop-14.txt" ] && \
+   [ -f "$T413/w/README" ]; then
+    ok "the dropped files are gone from the checkout"
+else
+    fail "the dropped files are gone from the checkout" \
+        "ls: $(ls -A "$T413/w" 2>&1)"
+fi
+
+
+# ------------- 414. the adoption's kept-file report caps its listing too
+# The status file is erased, so the next setup adopts the existing directory
+# in place (its twelve foreign files collide with nothing the fresh tree
+# writes). All twelve are counted, ten are listed, and one "... and N more"
+# line closes the report; the kept files survive the adoption.
+T414="$ROOT/t414-kept-cap"
+make_tarballs "$T414" fake
+write_projeny "$T414" fake 1.0 w
+run_in "$T414" expect_ok "the kept-cap fixture sets up" "$PROJENY" \
+    setup fake.projeny
+rm "$T414/.fake.projeny.status"
+rm -rf "$T414/w/README" "$T414/w/src"
+i=1
+while [ $i -le 12 ]; do
+    printf 'note %d\n' "$i" > "$T414/w/note-$(printf '%02d' "$i").txt"
+    i=$((i + 1))
+done
+out="$(cd "$T414" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the adopting setup exits 0"
+else
+    fail "the adopting setup exits 0" "exit=$rc out: $out"
+fi
+case "$out" in
+*"kept 12 pre-existing file(s) this setup does not manage (they stay untracked):"*)
+    ok "the adoption counts all twelve kept files"
+    ;;
+*)
+    fail "the adoption counts all twelve kept files" "out: $out"
+    ;;
+esac
+case "$out" in
+*"  ... and 2 more"*)
+    ok "the adoption caps the listing with 'and 2 more'"
+    ;;
+*)
+    fail "the adoption caps the listing with 'and 2 more'" "out: $out"
+    ;;
+esac
+case "$out" in
+*"  note-01.txt"*)
+    ok "the listing names the first kept file"
+    ;;
+*)
+    fail "the listing names the first kept file" "out: $out"
+    ;;
+esac
+case "$out" in
+*"  note-11.txt"*|*"  note-12.txt"*)
+    fail "the listing stops at ten paths" "out: $out"
+    ;;
+*)
+    ok "the listing stops at ten paths"
+    ;;
+esac
+nkept="$(printf '%s\n' "$out" | grep -c '^  note-')"
+if [ "$nkept" -eq 10 ]; then
+    ok "the listing holds exactly ten paths"
+else
+    fail "the listing holds exactly ten paths" "count: $nkept"
+fi
+if [ -f "$T414/w/note-01.txt" ] && [ "$(cat "$T414/w/note-12.txt")" = "note 12" ] \
+   && [ -f "$T414/w/README" ]; then
+    ok "the kept files survive the adoption"
+else
+    fail "the kept files survive the adoption" "ls: $(ls -A "$T414/w" 2>&1)"
+fi
+
+
+# ------------- 415. two .projeny files sharing one tarball: the first
+# setup converges after an in-place rewrite, the second dies loudly until
+# it is re-set up. The snapshot is keyed by the archive's NAME, so both
+# projects share it — the first project's adopting setup re-syncs the
+# shared snapshot to the new bytes, and the second project's recorded base
+# then exists nowhere. That is deliberate (the old code silently
+# reconstructed from wrong bytes instead); the die names both recoveries,
+# and erase-setup --force plus a fresh setup is the one this section pins.
+T415="$ROOT/t415-shared-tarball"
+mkdir -p "$T415"
+mkdir -p "$T415/shared-1.0/src"
+printf 'int alpha = 1;\n' > "$T415/shared-1.0/src/a.c"
+printf 'hello v1\n' > "$T415/shared-1.0/README"
+(cd "$T415" && tar -czf shared-1.0.tar.gz shared-1.0 && rm -rf shared-1.0)
+printf 'Archive: shared-1.0.tar.gz\nOrigname: shared-1.0\nName: alpha\n\n    Two projects, one tarball.\n\n' > "$T415/a.projeny"
+printf 'Archive: shared-1.0.tar.gz\nOrigname: shared-1.0\nName: beta\n\n    Two projects, one tarball.\n\n' > "$T415/b.projeny"
+run_in "$T415" expect_ok "the first project sets up" "$PROJENY" \
+    setup a.projeny
+run_in "$T415" expect_ok "the second project sets up too" "$PROJENY" \
+    setup b.projeny
+h415a="$("$PROJENY" hash "$T415/shared-1.0.tar.gz")"
+# Rewrite the shared tarball in place: same name, same file set, new bytes.
+(cd "$T415" && tar -xzf shared-1.0.tar.gz && \
+    printf 'hello v1 rewritten\n' > shared-1.0/README && \
+    tar -czf shared-1.0.tar.gz shared-1.0 && rm -rf shared-1.0)
+h415b="$("$PROJENY" hash "$T415/shared-1.0.tar.gz")"
+if [ "$h415a" != "$h415b" ]; then
+    ok "the rewritten tarball hashes differently"
+else
+    fail "the rewritten tarball hashes differently" "both: $h415a"
+fi
+out="$(cd "$T415" && "$PROJENY" setup a.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the first project's setup converges after the rewrite"
+else
+    fail "the first project's setup converges after the rewrite" \
+        "exit=$rc out: $out"
+fi
+case "$out" in
+*"the archive 'shared-1.0.tar.gz' changed content under the same name since the last setup; this setup adopts the new content"*)
+    ok "the converging setup announces the content change"
+    ;;
+*)
+    fail "the converging setup announces the content change" "out: $out"
+    ;;
+esac
+expect_file_contains "the first checkout took the rewritten content" \
+    "$T415/alpha/README" "hello v1 rewritten"
+expect_file_contains "the first project re-recorded the adopted hash" \
+    "$T415/.a.projeny.status" "Archive-hash: $h415b"
+# The second project's recorded base is now gone from both the shared
+# snapshot (re-synced by the first setup) and the tarball: it dies loudly.
+cp "$T415/.b.projeny.status" "$ROOT/t415-b-status-before"
+out="$(cd "$T415" && "$PROJENY" setup b.projeny 2>&1)"
+rc=$?
+if [ $rc -ne 0 ]; then
+    ok "the second project's setup dies loudly"
+else
+    fail "the second project's setup dies loudly" "out: $out"
+fi
+case "$out" in
+*"does not match the base this checkout was set up from"*)
+    ok "the die names the recorded-base mismatch"
+    ;;
+*)
+    fail "the die names the recorded-base mismatch" "out: $out"
+    ;;
+esac
+case "$out" in
+*"erase-setup --force"*)
+    ok "the die names the erase-setup recovery"
+    ;;
+*)
+    fail "the die names the erase-setup recovery" "out: $out"
+    ;;
+esac
+case "$out" in
+*"the checkout directory is deleted"*)
+    ok "the die warns that the erase recovery discards the checkout"
+    ;;
+*)
+    fail "the die warns that the erase recovery discards the checkout" \
+        "out: $out"
+    ;;
+esac
+expect_file_contains "the second project's status still records the old base" \
+    "$T415/.b.projeny.status" "Archive-hash: $h415a"
+# Read-only commands die the same way and write nothing.
+out="$(cd "$T415" && "$PROJENY" status b.projeny 2>&1)"
+rc=$?
+if [ $rc -ne 0 ]; then
+    ok "status of the second project dies loudly"
+else
+    fail "status of the second project dies loudly" "out: $out"
+fi
+case "$out" in
+*"does not match the base this checkout was set up from"*)
+    ok "the status die names the recorded-base mismatch"
+    ;;
+*)
+    fail "the status die names the recorded-base mismatch" "out: $out"
+    ;;
+esac
+out="$(cd "$T415" && "$PROJENY" diff b.projeny 2>&1)"
+rc=$?
+if [ $rc -ne 0 ]; then
+    ok "diff of the second project dies loudly"
+else
+    fail "diff of the second project dies loudly" "out: $out"
+fi
+case "$out" in
+*"does not match the base this checkout was set up from"*)
+    ok "the diff die names the recorded-base mismatch"
+    ;;
+*)
+    fail "the diff die names the recorded-base mismatch" "out: $out"
+    ;;
+esac
+if cmp -s "$T415/.b.projeny.status" "$ROOT/t415-b-status-before"; then
+    ok "the dying commands left the second status file byte-identical"
+else
+    fail "the dying commands left the second status file byte-identical"
+fi
+# The documented recovery: erase-setup --force, then a fresh setup that
+# converges onto the tarball's current bytes.
+run_in "$T415" expect_ok "erase-setup --force clears the second checkout" \
+    "$PROJENY" erase-setup --force b.projeny
+run_in "$T415" expect_ok "the re-setup of the second project converges" \
+    "$PROJENY" setup b.projeny
+expect_file_contains "the rebuilt checkout holds the rewritten content" \
+    "$T415/beta/README" "hello v1 rewritten"
+expect_file_contains "the fresh setup recorded the current archive's hash" \
+    "$T415/.b.projeny.status" "Archive-hash: $h415b"
+
+
+# ------------- 416. a routed Name:-change carries a pending `projeny mv`.
+# The status records the pending rename (Renamed: notes.txt -> kept.txt)
+# when the .projeny file's Name: changes: the checkout the status records
+# is found under the old name and MERGED onto the fresh tree at the new
+# name, the rename is carried and reported as one "renamed:" line, the file
+# lands at the renamed path in the new checkout, and the status still
+# records the pending rename (a name change must not silently drop it).
+T416="$ROOT/t416-routed-rename"
+mkdir -p "$T416"
+# Both tarballs hold notes.txt with IDENTICAL bytes, so the carried rename
+# cannot collide with the new base's own copy of the file.
+(cd "$T416" && rm -rf fake-1.0 fake-2.0
+mkdir -p fake-1.0/src
+cat > fake-1.0/src/a.c <<'EOF'
+int alpha = 1;
+
+int beta = 1;
+
+int gamma = 1;
+
+int delta = 1;
+EOF
+printf 'line one v1\n' > fake-1.0/src/b.c
+printf 'hello v1\n' > fake-1.0/README
+printf 'carry me\n' > fake-1.0/notes.txt
+tar -czf fake-1.0.tar.gz fake-1.0 && rm -rf fake-1.0
+mkdir -p fake-2.0/src
+cat > fake-2.0/src/a.c <<'EOF'
+int alpha = 2;
+
+int beta = 1;
+
+int gamma = 1;
+
+int delta = 1;
+EOF
+printf 'line one v2\n' > fake-2.0/src/b.c
+printf 'hello v2\n' > fake-2.0/README
+printf 'carry me\n' > fake-2.0/notes.txt
+tar -czf fake-2.0.tar.gz fake-2.0 && rm -rf fake-2.0)
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: dep-1.0\n\n    Fake project fake for projeny tests.\n\n' > "$T416/fake.projeny"
+run_in "$T416" expect_ok "the dep-1.0 fixture sets up" "$PROJENY" \
+    setup fake.projeny
+run_in "$T416" expect_ok "mv records the pending rename" "$PROJENY" mv \
+    fake.projeny dep-1.0/notes.txt dep-1.0/kept.txt
+expect_file_contains "the status records the pending rename" \
+    "$T416/.fake.projeny.status" "Renamed: notes.txt -> kept.txt"
+printf 'Archive: fake-2.0.tar.gz\nOrigname: fake-2.0\nName: dep-2.0\n\n    Fake project fake for projeny tests.\n\n' > "$T416/fake.projeny"
+out="$(cd "$T416" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the routed Name-change setup exits 0"
+else
+    fail "the routed Name-change setup exits 0" "exit=$rc out: $out"
+fi
+case "$out" in
+*"merged local changes onto 'dep-2.0':"*)
+    ok "the routed setup reports the merge onto the new name"
+    ;;
+*)
+    fail "the routed setup reports the merge onto the new name" "out: $out"
+    ;;
+esac
+case "$out" in
+*"  renamed: notes.txt -> kept.txt"*)
+    ok "the merge report carries the pending rename as renamed"
+    ;;
+*)
+    fail "the merge report carries the pending rename as renamed" \
+        "out: $out"
+    ;;
+esac
+case "$out" in
+*"  added: kept.txt"*)
+    fail "the merge report never calls a pending mv added" "out: $out"
+    ;;
+*)
+    ok "the merge report never calls a pending mv added"
+    ;;
+esac
+if [ -f "$T416/dep-2.0/kept.txt" ] && \
+   [ "$(cat "$T416/dep-2.0/kept.txt")" = "carry me" ]; then
+    ok "the renamed file exists at the renamed path in the new checkout"
+else
+    fail "the renamed file exists at the renamed path in the new checkout" \
+        "ls: $(ls -A "$T416/dep-2.0" 2>&1)"
+fi
+if [ ! -e "$T416/dep-2.0/notes.txt" ]; then
+    ok "the rename's source path is gone from the new checkout"
+else
+    fail "the rename's source path is gone from the new checkout"
+fi
+expect_file_contains "the new base's content arrived too" \
+    "$T416/dep-2.0/src/a.c" "int alpha = 2;"
+if [ ! -e "$T416/dep-1.0" ]; then
+    ok "the old checkout directory is removed"
+else
+    fail "the old checkout directory is removed" "ls: $(ls -A "$T416" 2>&1)"
+fi
+expect_file_contains "the status still records the pending rename" \
+    "$T416/.fake.projeny.status" "Renamed: notes.txt -> kept.txt"
+expect_file_contains "the status embeds the new Name:" \
+    "$T416/.fake.projeny.status" "Name: dep-2.0"
+
+
+# ------------- 417. a routed Name:-change survives unusual-but-legal
+# headers. An extra `Comment:` header line is legal (headers are Key: value
+# lines and extra headers are preserved verbatim); the routed setup still
+# finds the checkout under the old name, merges it onto the new base, and
+# keeps the header in the embedded copy it records.
+T417="$ROOT/t417-routed-comment"
+make_tarballs "$T417" fake
+cat > "$T417/fake.projeny" <<'EOF'
+Archive: fake-1.0.tar.gz
+Origname: fake-1.0
+Name: dep-1.0
+Comment: hand-written notes about this package stay verbatim.
+
+    Fake project fake for projeny tests.
+
+EOF
+run_in "$T417" expect_ok "the commented fixture sets up" "$PROJENY" \
+    setup fake.projeny
+cat > "$T417/fake.projeny" <<'EOF'
+Archive: fake-2.0.tar.gz
+Origname: fake-2.0
+Name: dep-2.0
+Comment: hand-written notes about this package stay verbatim.
+
+    Fake project fake for projeny tests.
+
+EOF
+out="$(cd "$T417" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the routed setup with the unusual header exits 0"
+else
+    fail "the routed setup with the unusual header exits 0" \
+        "exit=$rc out: $out"
+fi
+case "$out" in
+*"re-set up 'dep-2.0' from 'fake-2.0.tar.gz' (no local changes)"*)
+    ok "the routed setup converged at the new name"
+    ;;
+*)
+    fail "the routed setup converged at the new name" "out: $out"
+    ;;
+esac
+if [ ! -e "$T417/dep-1.0" ] && [ -f "$T417/dep-2.0/README" ]; then
+    ok "the checkout moved to the new name"
+else
+    fail "the checkout moved to the new name" "ls: $(ls -A "$T417" 2>&1)"
+fi
+expect_file_contains "the new checkout holds the new base's content" \
+    "$T417/dep-2.0/README" "hello v2"
+expect_file_contains "the recorded header survived verbatim" \
+    "$T417/.fake.projeny.status" \
+    "Comment: hand-written notes about this package stay verbatim."
+expect_file_contains "the status embeds the new Name:" \
+    "$T417/.fake.projeny.status" "Name: dep-2.0"
+
+
+# regzip_tarball <dir> <archive> <mtime> <gzip-level>: rebuild <archive>
+# from its own members with a different tar timestamp and gzip level, so
+# the archive's BYTES change while the tree it holds is identical — the
+# re-gzip pin below needs exactly that distinction. The single top-level
+# directory is re-tarred by name, so the member paths are the same bytes'
+# paths the original archive held.
+regzip_tarball() {
+    _rz_dir="$1"
+    _rz_arc="$2"
+    _rz_mtime="$3"
+    _rz_level="$4"
+    rm -rf "$_rz_dir/.regzip"
+    mkdir -p "$_rz_dir/.regzip"
+    tar -xzf "$_rz_dir/$_rz_arc" -C "$_rz_dir/.regzip"
+    _rz_top="$(cd "$_rz_dir/.regzip" && ls)"
+    (cd "$_rz_dir/.regzip" && \
+        tar --mtime="@$_rz_mtime" --owner=0 --group=0 -cf - "$_rz_top" | \
+        gzip -n -"$_rz_level" > "$_rz_dir/$_rz_arc")
+    rm -rf "$_rz_dir/.regzip"
+}
+
+# ------------- 418. re-gzipping the tarball in place never false-dies.
+# The audit's most important negative result: with the snapshot still
+# holding the recorded base, a setup whose archive bytes changed but whose
+# TREE did not converges in one run (the content-change announcement, the
+# new hash recorded, identical file contents) — the loud die is reserved
+# for bases that genuinely cannot be reconstructed. Control: with the
+# snapshot DELETED the bytes-differ-from-the-record die fires, and both
+# documented recoveries work — restoring the recorded archive bytes
+# converges with the checkout's work intact, and erase-setup --force
+# discards the checkout and converges fresh.
+T418="$ROOT/t418-regzip"
+make_tarballs "$T418" fake
+write_projeny "$T418" fake 1.0 fake
+run_in "$T418" expect_ok "the re-gzip fixture sets up" "$PROJENY" \
+    setup fake.projeny
+h418a="$("$PROJENY" hash "$T418/fake-1.0.tar.gz")"
+# Fingerprint the tree the original archive holds, then rebuild the archive
+# with different compressed bytes (different tar mtimes, gzip level 4, no
+# gzip timestamp) and prove the tree is identical while the hash moved.
+rm -rf "$ROOT/t418-tree-a"
+mkdir -p "$ROOT/t418-tree-a"
+tar -xzf "$T418/fake-1.0.tar.gz" -C "$ROOT/t418-tree-a"
+regzip_tarball "$T418" fake-1.0.tar.gz 1700000000 4
+h418b="$("$PROJENY" hash "$T418/fake-1.0.tar.gz")"
+if [ "$h418a" != "$h418b" ]; then
+    ok "the re-gzipped tarball hashes differently"
+else
+    fail "the re-gzipped tarball hashes differently" "both: $h418a"
+fi
+rm -rf "$ROOT/t418-tree-b"
+mkdir -p "$ROOT/t418-tree-b"
+tar -xzf "$T418/fake-1.0.tar.gz" -C "$ROOT/t418-tree-b"
+if diff -r "$ROOT/t418-tree-a" "$ROOT/t418-tree-b" > /dev/null 2>&1; then
+    ok "the re-gzipped tarball holds the identical tree"
+else
+    fail "the re-gzipped tarball holds the identical tree"
+fi
+cp "$T418/fake-1.0.tar.gz" "$ROOT/t418-recorded.tar.gz"
+out="$(cd "$T418" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the setup after a pure re-gzip exits 0 (no false die)"
+else
+    fail "the setup after a pure re-gzip exits 0 (no false die)" \
+        "exit=$rc out: $out"
+fi
+case "$out" in
+*"the archive 'fake-1.0.tar.gz' changed content under the same name since the last setup; this setup adopts the new content"*)
+    ok "the converging setup announces the byte-only change"
+    ;;
+*)
+    fail "the converging setup announces the byte-only change" "out: $out"
+    ;;
+esac
+case "$out" in
+*"does not match the base this checkout was set up from"*)
+    fail "the byte-only change never dies" "out: $out"
+    ;;
+*)
+    ok "the byte-only change never dies"
+    ;;
+esac
+expect_file_contains "the checkout still holds the same content" \
+    "$T418/fake/README" "hello v1"
+expect_file_contains "the setup recorded the re-gzipped archive's hash" \
+    "$T418/.fake.projeny.status" "Archive-hash: $h418b"
+# Control: rewrite the archive AGAIN (new bytes) and delete the snapshot —
+# now neither file holds the recorded base and the setup dies loudly.
+regzip_tarball "$T418" fake-1.0.tar.gz 1700000001 9
+h418c="$("$PROJENY" hash "$T418/fake-1.0.tar.gz")"
+if [ "$h418b" != "$h418c" ]; then
+    ok "the second re-gzip hashes differently again"
+else
+    fail "the second re-gzip hashes differently again" "both: $h418b"
+fi
+rm -f "$T418/.fake-1.0.tar.gz.snapshot"
+out="$(cd "$T418" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -ne 0 ]; then
+    ok "the snapshot-less setup dies loudly on the rewritten bytes"
+else
+    fail "the snapshot-less setup dies loudly on the rewritten bytes" \
+        "out: $out"
+fi
+case "$out" in
+*"does not match the base this checkout was set up from"*)
+    ok "the die names the recorded-base mismatch"
+    ;;
+*)
+    fail "the die names the recorded-base mismatch" "out: $out"
+    ;;
+esac
+case "$out" in
+*"the checkout directory is deleted"*)
+    ok "the die warns that the erase recovery discards the checkout"
+    ;;
+*)
+    fail "the die warns that the erase recovery discards the checkout" \
+        "out: $out"
+    ;;
+esac
+# Recovery (i): restore the archive bytes the status records — the checkout
+# and its uncommitted work were never touched by the dying setups, and the
+# setup converges (the verified archive re-seeds the snapshot).
+cp "$ROOT/t418-recorded.tar.gz" "$T418/fake-1.0.tar.gz"
+out="$(cd "$T418" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "restoring the recorded archive bytes converges the setup"
+else
+    fail "restoring the recorded archive bytes converges the setup" \
+        "exit=$rc out: $out"
+fi
+expect_file_contains "the checkout kept its content through the recovery" \
+    "$T418/fake/README" "hello v1"
+expect_file_contains "the recovered status records the restored base" \
+    "$T418/.fake.projeny.status" "Archive-hash: $h418b"
+if [ -f "$T418/.fake-1.0.tar.gz.snapshot" ] && \
+   cmp -s "$T418/.fake-1.0.tar.gz.snapshot" "$ROOT/t418-recorded.tar.gz"; then
+    ok "the recovered setup re-seeded the snapshot from the verified archive"
+else
+    fail "the recovered setup re-seeded the snapshot from the verified archive"
+fi
+# Recovery (ii): die again, then erase-setup --force discards the checkout
+# and a fresh setup converges onto the archive's current bytes.
+regzip_tarball "$T418" fake-1.0.tar.gz 1700000002 1
+h418d="$("$PROJENY" hash "$T418/fake-1.0.tar.gz")"
+if [ "$h418c" != "$h418d" ]; then
+    ok "the third re-gzip hashes differently again"
+else
+    fail "the third re-gzip hashes differently again" "both: $h418c"
+fi
+rm -f "$T418/.fake-1.0.tar.gz.snapshot"
+expect_fail "the setup dies again before the erase recovery" "$PROJENY" \
+    setup fake.projeny
+run_in "$T418" expect_ok "erase-setup --force discards the checkout" \
+    "$PROJENY" erase-setup --force fake.projeny
+run_in "$T418" expect_ok "the fresh setup after the erase converges" \
+    "$PROJENY" setup fake.projeny
+expect_file_contains "the fresh checkout holds the tree's content" \
+    "$T418/fake/README" "hello v1"
+expect_file_contains "the fresh status records the current archive's hash" \
+    "$T418/.fake.projeny.status" "Archive-hash: $h418d"
+
+
+# ------------- 419. the erase-setup --force recovery is real, end to end.
+# A lost snapshot plus an in-place rewritten tarball dies loudly; the die's
+# second recovery — erase-setup --force, then setup — must be no lie: the
+# checkout directory (uncommitted work included) really is deleted, the
+# fresh setup does not loop through an adoption refusal, and the checkout
+# is rebuilt from the archive's current bytes.
+T419="$ROOT/t419-erase-recovery"
+make_tarballs "$T419" fake
+write_projeny "$T419" fake 1.0 fake
+run_in "$T419" expect_ok "the erase-recovery fixture sets up" "$PROJENY" \
+    setup fake.projeny
+h419a="$("$PROJENY" hash "$T419/fake-1.0.tar.gz")"
+# Uncommitted work the erase must honestly discard: an untracked file and a
+# tracked edit.
+printf 'untracked work\n' > "$T419/fake/doomed.txt"
+printf 'hello v1 + a local edit\n' > "$T419/fake/README"
+# Poison the tarball in place and lose the snapshot: the recorded base is
+# gone from both files.
+mkdir -p "$T419/poison"
+(cd "$T419/poison" && tar -xzf ../fake-1.0.tar.gz && \
+    printf 'int alpha = 999;\n' > fake-1.0/src/a.c && \
+    tar -czf ../fake-1.0.tar.gz fake-1.0)
+rm -rf "$T419/poison" "$T419/.fake-1.0.tar.gz.snapshot"
+h419b="$("$PROJENY" hash "$T419/fake-1.0.tar.gz")"
+if [ "$h419a" != "$h419b" ]; then
+    ok "the poisoned tarball hashes differently"
+else
+    fail "the poisoned tarball hashes differently" "both: $h419a"
+fi
+out="$(cd "$T419" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -ne 0 ]; then
+    ok "the unreconstructable checkout dies loudly"
+else
+    fail "the unreconstructable checkout dies loudly" "out: $out"
+fi
+case "$out" in
+*"the checkout directory is deleted"*)
+    ok "the die warns that the erase recovery discards the checkout"
+    ;;
+*)
+    fail "the die warns that the erase recovery discards the checkout" \
+        "out: $out"
+    ;;
+esac
+run_in "$T419" expect_ok "erase-setup --force erases the setup state" \
+    "$PROJENY" erase-setup --force fake.projeny
+if [ ! -e "$T419/fake" ] && [ ! -e "$T419/.fake.projeny.status" ]; then
+    ok "the erase deleted the checkout directory and the status file"
+else
+    fail "the erase deleted the checkout directory and the status file" \
+        "ls: $(ls -A "$T419" 2>&1)"
+fi
+out="$(cd "$T419" && "$PROJENY" setup fake.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the setup after the erase converges (no adoption-refusal loop)"
+else
+    fail "the setup after the erase converges (no adoption-refusal loop)" \
+        "exit=$rc out: $out"
+fi
+case "$out" in
+*"set up 'fake' from 'fake-1.0.tar.gz'"*)
+    ok "the post-erase setup is a plain fresh setup"
+    ;;
+*)
+    fail "the post-erase setup is a plain fresh setup" "out: $out"
+    ;;
+esac
+case "$out" in
+*"into existing directory"*)
+    fail "no adoption refusal looped after the erase" "out: $out"
+    ;;
+*)
+    ok "no adoption refusal looped after the erase"
+    ;;
+esac
+if [ -f "$T419/fake/src/a.c" ] && [ ! -e "$T419/fake/doomed.txt" ]; then
+    ok "the checkout directory was actually rebuilt from scratch"
+else
+    fail "the checkout directory was actually rebuilt from scratch" \
+        "ls: $(ls -A "$T419/fake" 2>&1)"
+fi
+expect_file_contains "the rebuilt checkout holds the rewritten base" \
+    "$T419/fake/src/a.c" "int alpha = 999;"
+expect_file_contains "the rebuilt checkout holds the tarball's own bytes" \
+    "$T419/fake/README" "hello v1"
+expect_file_not_contains "the discarded edit did not ride along" \
+    "$T419/fake/README" "a local edit"
+expect_file_contains "the fresh status records the current archive's hash" \
+    "$T419/.fake.projeny.status" "Archive-hash: $h419b"
+
+
 echo "passed: $PASS, failed: $FAIL"
 rm -rf "$ROOT"
 if [ "$FAIL" -ne 0 ]; then
