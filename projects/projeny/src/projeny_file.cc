@@ -703,6 +703,7 @@ void ProjenyFile::rebuild(const std::string& new_patch)
 //   Added: <path>                         (repeatable, optional)
 //   Removed: <path>                       (repeatable, optional)
 //   Renamed: <src> -> <dst>               (repeatable, optional)
+//   Archive-hash: <blake3 hex>            (optional, Archive:-based only)
 //   --- projeny content ---
 //   <verbatim .projeny bytes to EOF>
 //
@@ -720,6 +721,15 @@ void ProjenyFile::rebuild(const std::string& new_patch)
 // can reconstruct the expected tree even after the user edits .projeny.
 // Conflict lines list files with conflict markers. Added/Removed/Renamed
 // lines are pending operations not yet folded into the patch by commit.
+// The "Archive-hash:" line records the blake3 hash of the checked-in
+// Archive: tarball's bytes the recorded tree was built from, so every
+// consumer that reconstructs that tree can verify the base against it and
+// refuse loudly (instead of silently reconstructing from rewritten
+// content) when neither the snapshot nor the archive still holds it. It is
+// written only for Archive:-based embedded copies — URL:-based copies
+// verify through their URL: hashes and Projeny:-based copies through the
+// frozen base snapshot — and status files without the line (every file
+// written before the field existed) skip the verification entirely.
 
 StatusData StatusData::parse(const std::string& path)
 {
@@ -759,6 +769,12 @@ StatusData StatusData::parse_bytes(const std::string& data,
             // always the real separator, even when a filename contains it.
             sd.renamed.push_back({unescape_status_path(rest.substr(0, arrow)),
                                   unescape_status_path(rest.substr(arrow + 4))});
+        } else if (starts_with(l, "Archive-hash:")) {
+            // Hex like every path-free value, but unescape through the
+            // same plumbing as the path-valued lines for uniformity (the
+            // escaper never alters hex bytes, so this is an identity).
+            sd.archive_hash =
+                unescape_status_path(strip_one_space(l.substr(13)));
         } else {
             die("file " + what_for_errors + " has an unrecognized status line: '" +
                 l + "'");
@@ -799,6 +815,12 @@ std::string StatusData::serialize() const
     for (const auto& rn : renamed)
         out += "Renamed: " + escape_status_path(rn.first) + " -> " +
                escape_status_path(rn.second) + "\n";
+    // The archive content identity rides with the recorded tree: written
+    // only when known (Archive:-based bases adopted by a setup/rebase), so
+    // status files for URL:- and Projeny:-based copies — and every file
+    // written before this field existed — keep the old shape exactly.
+    if (!archive_hash.empty())
+        out += "Archive-hash: " + escape_status_path(archive_hash) + "\n";
     out += std::string(kStatusDelim) + "\n";
     // The embedded .projeny copy is byte-exact: stored verbatim (even
     // without a trailing newline) and compared as raw bytes on commit.

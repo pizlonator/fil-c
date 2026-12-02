@@ -100,14 +100,33 @@ Paths into the work tree may be CWD-relative, absolute, or workdir-relative
   produce exactly one top-level directory named by `Origname:` (hard error
   otherwise), renames it to `Name:`, applies the patch, and writes the
   dot-prefixed `.<f>.projeny.status`. It also maintains a snapshot copy of
-  the archive (see "Archive snapshots" below). When the workdir exists but
-  the status file does not, setup adopts the directory in place if it
-  holds nothing the tarball or patch would overwrite (an empty directory,
-  or one holding only files setup never touches, which are kept and ride
-  along like user-added files); otherwise it refuses, listing the paths it
-  would have overwritten (see "File naming and migration" below). If the
-  workdir exists and the status file does too, projeny reconstructs the
-  expected tree from the status copy, diffs it against the workdir to find
+  the archive (see "Archive snapshots" below) and records the archive
+  content in the status file: an `Archive-hash:` line (see
+  [`.status` format](#status-format)) holding the tarball's blake3 hash, so
+  every later consumer can verify the base against it. When the workdir
+  exists but the status file does not, setup adopts the directory in place
+  if it holds nothing the tarball or patch would overwrite (an empty
+  directory, or one holding only files setup never touches, which are kept
+  and ride along like user-added files — every kept file is reported, see
+  "File naming and migration" below); otherwise it refuses, listing the
+  paths it would have overwritten. When the workdir is missing but the
+  checkout the status file records still exists under a DIFFERENT `Name:`
+  (the `.projeny` file's `Name:` header changed, and the checkout lives at
+  the old name), nothing is staled: the recorded checkout merges onto the
+  new name exactly like a rebase setup — a pristine checkout re-sets up
+  cleanly at the new name (the old directory is removed and the files the
+  new setup drops are reported), uncommitted work merges legitimately, and
+  real conflicts leave conflict markers in the workdir, exit 1, and finish
+  through `resolve`/`commit` as always. Only a checkout that is genuinely
+  gone — or a status file that fails to parse, or an unchanged `Name:` —
+  takes the stale-and-fresh path (see "File naming and migration" below).
+  If the workdir exists and the status file does too, projeny reconstructs
+  the expected tree from the status copy (hash-verified against the
+  recorded `Archive-hash` — a tarball rewritten in place under the same
+  name is never mistaken for the recorded base; if neither the snapshot
+  nor the archive still holds the recorded bytes, setup dies loudly with
+  the hash report and recovery guidance instead of silently
+  reconstructing from wrong content), diffs it against the workdir to find
   your uncommitted changes, and merges them onto a fresh setup of the
   *current* `.projeny` (which may name a different `Archive:` — e.g.
   upstream moved to a newer tarball). Merge failures leave conflict markers
@@ -172,13 +191,40 @@ Paths into the work tree may be CWD-relative, absolute, or workdir-relative
   plus a second line when the base moved too — the previous setup's base
   (its `Archive:`, its `URL:` set, or its `Projeny:` base file) differs
   from the new one, compared by identity rather than the displayed name
-  (the same tarball filename at a different hash, or the same-named
-  `Projeny:` base naming different content, still counts), which usually
-  means upstream upgraded the dependency and not just the patch:
+  (a `URL:` re-point at the same tarball filename under a different hash
+  still counts; for `Archive:` and `Projeny:` bases the identity
+  comparison is name-only), which usually means upstream upgraded the
+  dependency and not just the patch:
 
   ```
   projeny: the previous setup was based on '<old base>', but this setup is based on '<new base>'
   ```
+
+  Neither notice covers an `Archive:`-based archive that changed CONTENT
+  under the same name — a tarball rewritten in place (same filename, new
+  bytes), which the identity comparison cannot see because the names
+  still match. (A `URL:` base's same-filename re-point is a hash change
+  the identity comparison above does see; a same-URL content change is
+  caught by the download's blake3 verification instead.) Setup compares
+  the adopted archive's blake3 hash against the `Archive-hash:` the
+  status records and says so before any tree work, whether or not the
+  `.projeny` file changed — with an unchanged `.projeny` file the
+  announcement fires alone, which is exactly the case that would otherwise
+  be indistinguishable from a no-op:
+
+  ```
+  projeny: the archive '<archive>' changed content under the same name since the last setup; this setup adopts the new content
+  ```
+
+  The line is silent when the status records no `Archive-hash:` (a status
+  from before the field existed) or the bytes still match, and it does not
+  fire for URL:-based projects: there the equivalent case — the same
+  basename at a different hash — is what the base-change notice above
+  already covers through the URL identity. The same announcement leads the
+  merge path (before the per-file `merged:` report) and the
+  conflicted-`.projeny` recovery (when the adopted upstream side keeps the
+  recorded archive's name; a renamed archive stays silent there — the git
+  conflict already shows both names).
 
   A [Projeny:-based project](#projeny-based-projects) runs every flow
   above unchanged — fresh setup, re-setup, the three-way merge of local
@@ -201,10 +247,24 @@ Paths into the work tree may be CWD-relative, absolute, or workdir-relative
   [Chains and rebasing an upstream link](#chains-and-rebasing-an-upstream-link)).
 - `commit`: requires the `.projeny` file to match the status copy exactly
   (else hard error: run `setup` to merge first) and refuses when conflicts
-  are pending. Otherwise it diffs the workdir against the base archive and
-  stores the new patch in both `.projeny` and the status file (pending
-  add/rm/mv ops are validated and folded in — the diff already reflects
-  the on-disk renames/deletions).
+  are pending. It diffs the workdir against the base the status RECORDS —
+  the snapshot first, verified against the status's `Archive-hash` — never
+  against the live archive file, so a tarball rewritten in place under the
+  same name cannot fold a reversed upstream delta into the patch: commit
+  keeps working against the recorded base until the next setup adopts the
+  new archive. When the live archive's bytes do differ from the recorded
+  hash, commit says so in one line before its diff — `projeny: the
+  checked-in archive '<archive>' changed content since the last setup;
+  diffing against the base the status records` — and then still diffs
+  against the recorded base as always (informational: silent when the
+  recorded hash is absent or the bytes still match). The new patch is
+  stored in both `.projeny` and the status
+  file (pending add/rm/mv ops are validated and folded in — the diff
+  already reflects the on-disk renames/deletions), and the recorded hash
+  is carried over unchanged: `commit` (like `add`/`rm`/`mv`/`resolve`/
+  `apply`) never re-derives it from the live archive and never re-syncs
+  the snapshot bookkeeping, so the record of the base the patch was diffed
+  against survives until a setup replaces it.
 - `add`/`rm`/`mv`: record pending added/removed/renamed files in the
   status file (`rm` also deletes the file; `mv` also renames it). Adding a
   file that a later `setup` also adds is a merge conflict.
@@ -248,7 +308,22 @@ Paths into the work tree may be CWD-relative, absolute, or workdir-relative
   result into place; conflicts leave markers and are recorded in status.
   Pending add/rm/mv operations are preserved across the rebase (they are
   workdir-relative intent, still valid against the new base), matching how
-  `setup` merges keep them. The new-archive arguments take one of several
+  `setup` merges keep them. The new archive is fully validated before it
+  replaces anything: a tarball argument has its single top-level directory
+  checked BEFORE it is copied over the checked-in `Archive:` file, so a
+  garbage tarball (or one with several top-level entries) dies with the
+  checked-in archive byte-identical — the status file and the snapshot
+  still record it. The URL form downloads and verifies first and writes
+  the snapshot only after everything else succeeded. A successful rebase
+  records the new base's `Archive-hash` (for a checked-in archive) and
+  syncs the snapshot to it, exactly like a setup; when the new tarball
+  keeps the checked-in archive's basename but carries different bytes than
+  the recorded hash, the rebase says so before any tree work — `projeny:
+  the archive '<archive>' changed content under the same name since the
+  last setup; this rebase adopts the new content` — while a renamed
+  archive needs no such line (the `projeny: rebased onto '<x>'` report
+  names it). The new-archive
+  arguments take one of several
   forms, decided by the FIRST argument: whether it is a URL is decided by
   asking libcurl's URL parser (the `curl_url` API — the same parser that
   would fetch it), so plain filenames, including `./x.tar.gz`, are never
@@ -890,6 +965,7 @@ Conflict: src/a.c        (repeatable, optional)
 Added: src/new.c         (repeatable, optional)
 Removed: src/old.c       (repeatable, optional)
 Renamed: src/a.c -> src/b.c   (repeatable, optional)
+Archive-hash: <blake3 hex>    (optional, Archive:-based bases only)
 --- projeny content ---
 <verbatim copy of the .projeny file as of the last setup/commit>
 ```
@@ -899,25 +975,75 @@ Renamed: src/a.c -> src/b.c   (repeatable, optional)
 changes); conflicts and pending add/rm/mv operations are listed above the
 delimiter.
 
+The `Archive-hash:` line records the blake3 hash of the checked-in
+tarball's bytes the recorded tree was built from. Every setup that adopts
+an archive writes it (fresh setup, adopt-into-existing, pristine
+re-setup, merge, the conflicted-merge recovery, and `rebase`), and every
+command that keeps the recorded base carries it over verbatim
+(`commit`/`add`/`rm`/`mv`/`resolve`/`apply`/`freeze-mtime`/
+`unfreeze-mtime`). It is the base's content identity: every consumer that
+reconstructs the recorded tree — `setup`'s merge, `commit`'s diff base,
+`status`'s and `diff`'s live diff, `freeze-mtime`, `get-attributes`, the
+conflicted-merge side reads — verifies what it reads against it, and
+refuses loudly instead of silently reconstructing from wrong content when
+neither the snapshot nor the archive still holds the recorded bytes. It
+is written only for `Archive:`-based bases: `URL:`-based copies verify
+through their own `URL:` hashes and `Projeny:`-based copies through the
+frozen base snapshot, so their status files carry no line (and neither do
+status files written by older projenies — an absent line simply means
+"no verification information", and every consumer keeps the pre-hash
+behavior).
+
 ## Archive snapshots
 
-Every status-file write also maintains `.<Archive>.snapshot` — a byte-exact
-copy of the tarball — next to the archive itself (e.g.
+Every status write that ADOPTS an archive (a setup, the conflicted-merge
+recovery, a rebase) maintains `.<Archive>.snapshot` — a byte-exact copy
+of the tarball — next to the archive itself (e.g.
 `.lua-5.5.4.tar.gz.snapshot`). Trees are reconstructed from the status
 file's embedded `.projeny` copy (and from the local side of a
 git-conflicted `.projeny`), so their archives may no longer exist: setup
 and `status` prefer the snapshot over the archive and fall back to the
-archive for checkouts set up by older projenies — and that fallback copies
-the archive into the snapshot right away, so the next run finds a snapshot.
-This keeps `projeny setup` (and therefore `package`/`extract` and every
-build script) working after the archive was deleted from git — typically
-because an upstream rebase to a newer tarball did `git rm` on the old one.
+archive for checkouts set up by older projenies — and that fallback (for
+writers) copies the archive into the snapshot right away, so the next run
+finds a snapshot. This keeps `projeny setup` (and therefore
+`package`/`extract` and every build script) working after the archive was
+deleted from git — typically because an upstream rebase to a newer
+tarball did `git rm` on the old one.
+
+Snapshots are verified against the status's `Archive-hash` (see
+[`.status` format](#status-format)): the recorded tree is reconstructed
+from the snapshot when its bytes hash to the recorded base, else from the
+archive when the archive does, and a snapshot that no longer matches is
+re-cut from the verified archive (writers only). When NEITHER file still
+holds the recorded base — the tarball was rewritten in place and the
+snapshot was lost — the base is unreconstructable and the command dies
+loudly instead of silently building from wrong content:
+
+```
+projeny: error: archive '<archive>' does not match the base this checkout was set up from
+needed to reconstruct the tree recorded by '<status file>'
+the status file records base hash <first 16 hex characters>
+snapshot '<snapshot>' has hash <first 16 hex characters>
+archive '<archive>' has hash <first 16 hex characters>
+the base this checkout was set up from cannot be reconstructed; restore the archive as it was when the checkout was set up (for example 'git checkout -- <archive>'), or run 'projeny erase-setup --force' and 'projeny setup' again
+```
+
+The commands that never adopt new base content — `status`, `diff`,
+`get-attributes`, `freeze-mtime`, `unfreeze-mtime` — are read-only with
+respect to snapshots: they never create, overwrite, or re-cut one (a
+missing snapshot means the verified archive file is used directly), so an
+inspection command can neither poison the record of the base nor
+mistake a rewritten tarball for it. Only a setup (or rebase, or the
+conflicted-merge recovery) that actually adopted the archive its status
+records re-syncs the snapshot to it.
+
 A missing snapshot is not an error while the tarball still exists: it is
-recreated from the tarball on first use (including by `status`). Snapshots
-are plain untracked files, safe to delete at any time (the next setup
-recreates them); when both the archive and its snapshot are missing, setup
-fails with recovery guidance. Snapshots left behind by a tarball that no
-longer exists are not auto-cleaned.
+recreated from the tarball on first use by a command that writes setup
+state (`setup`, `commit`). Snapshots are plain untracked files, safe to
+delete at any time (the next setup recreates them); when both the archive
+and its snapshot are missing, setup fails with recovery guidance.
+Snapshots left behind by a tarball that no longer exists are not
+auto-cleaned.
 
 For a URL:-based project the snapshot IS the archive's local copy: the
 tarball is not checked into git anywhere, so `setup` downloads it (linked-in
@@ -1116,6 +1242,23 @@ DOWNSTREAM project extract to, while its workdir still holds the old
 upstream state. A downstream project then sits in one of two states,
 decided by whether its committed patch still applies onto the moved
 extraction.
+
+That composition also has a LIMITATION worth knowing before you clean.
+A chain consumer reconstructs its recorded base through its OWN frozen
+base snapshot plus the BASE project's archive snapshot, and both are
+untracked files; the `Archive-hash:` verification of
+[Archive snapshots](#archive-snapshots) does not reach chain bottoms — a
+chain bottom has no status of its own in scope, so there is no recorded
+hash to verify the bottom's archive against. If BOTH snapshots are lost
+(an over-eager `git clean -fx`, for example) AND the base project's
+tarball was rewritten in place under the same name, the consumer's setup
+silently reconstructs its base from the wrong content and mis-classifies
+the delta as local changes — exactly the shape the verification exists to
+prevent for direct `Archive:` projects. The mitigations are ordinary
+hygiene: do not delete the snapshots; when in doubt, run a setup in the
+BASE project first (it hash-verifies its own record and dies loudly on a
+rewritten tarball whose snapshot is gone); or run `projeny erase-setup
+--force` followed by `projeny setup` in the consumer.
 
 When the patch still applies (the moved regions do not collide with it),
 the expected tree builds — it has simply moved: `projeny status` reports
@@ -1696,7 +1839,21 @@ disregard them instead of tripping over them: each stale file is renamed to
 warning naming where it went, and the command then proceeds as if the
 checkout had never been set up (`setup` does a fresh setup; mutating
 commands like `commit`/`add`/`rm`/`mv`/`resolve` still hard-error, since
-there is nothing left to work on). This covers both naming forms: when the
+there is nothing left to work on). `setup` probes the status file first and
+makes one exception: when it records the checkout under a DIFFERENT `Name:`
+whose directory still exists (the `.projeny` file's `Name:` header
+changed), nothing is staled and the recorded checkout merges onto the new
+name like a rebase setup — a pristine checkout re-sets up cleanly at the
+new name (the old directory is removed; the dropped files are reported),
+uncommitted work merges, real conflicts leave markers — while a checkout
+that is genuinely gone, a status that fails to parse, or an unchanged
+`Name:` still takes the stale-and-fresh path. When the recorded checkout
+exists under the old name AND an unexplained directory also sits at the
+new name, that directory is residue (a previous generation's checkout
+restored by hand, say) and is never silently deleted: it is renamed to
+`<dir>.stale` (the same `.stale2`, `.stale3`, ... numbering) with a warning
+naming both paths — its contents were not merged, so anything you need
+must be moved out of it by hand. This covers both naming forms: when the
 dotted and undotted versions of a file both exist, each is staled under its
 own name, so nothing survives under an original name. One snapshot is
 never stale state: a URL:-based project's snapshot whose blake3 hash one
@@ -1716,7 +1873,16 @@ status file does not (in either form), the directory was never set up by
 projeny (or its bookkeeping is gone). Setup then adopts the directory in
 place when it holds nothing the tarball or patch would overwrite — it
 unpacks into the existing directory, keeping the files it already had
-(nested directories the checkout also has are merged into). Otherwise it
+(nested directories the checkout also has are merged into) and reporting
+every file it kept, since a silent keep is how an unmanaged file survives
+a setup unnoticed:
+
+```
+projeny: kept N pre-existing file(s) this setup does not manage (they stay untracked):
+  <path>
+```
+
+Otherwise it
 is a hard error listing the offending paths (capped at ten): the status
 file is what makes uncommitted changes mergeable, and its absence means
 the checkout's provenance is lost, so overwriting anything could destroy

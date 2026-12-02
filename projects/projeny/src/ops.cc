@@ -357,10 +357,19 @@ bool files_equal(const std::string& a, const std::string& b)
 // when the snapshot already matches the archive (the hot path: every
 // build's re-setup lands here), a rewrite when it does not, and a kept
 // snapshot when only the snapshot survives. A legacy undotted snapshot is
-// renamed into the dotted form first. Called from write_status — i.e.
-// exactly when setup/commit/rebase records what it used — so the
-// snapshot is never refreshed before the trees derived from the OLD
-// snapshot were built, and never left stale relative to the status file.
+// renamed into the dotted form first. Called from write_status's sync path
+// — i.e. exactly when a setup/rebase records the archive content it just
+// ADOPTED — so the snapshot is never refreshed before the trees derived
+// from the OLD snapshot were built, and never left stale relative to the
+// status file. The invariant that makes the rewrite safe: the caller may
+// only sync when the status it is about to write records the archive it
+// actually built from (every setup writer stores that identity in the
+// status file's Archive-hash: line), so overwriting the snapshot with the
+// current archive bytes here always moves the snapshot TO the recorded
+// base — and every later consumer verifies both against that hash.
+// Callers that do not adopt new archive content (commit, add, rm, mv,
+// resolve, apply) must never reach here: re-syncing from the live archive
+// would destroy the only record of the base the status still records.
 void ensure_snapshot(const std::string& archive)
 {
     migrate_snapshot(archive);
@@ -779,6 +788,61 @@ std::string materialize_archive(const std::string& pdir, const ProjenyFile& pf,
     return join_path(pdir, pf.archive);
 }
 
+// Truncate a blake3 hex hash for an error message: 16 characters are far
+// more entropy than any realistic collision needs, and the full hash is in
+// the status file for the diff-minded.
+std::string short_hash(const std::string& hex)
+{
+    return hex.size() <= 16 ? hex : hex.substr(0, 16);
+}
+
+// The loud die for an Archive:-based base that no longer matches the hash
+// the status file records (see resolve_status_archive): neither the
+// snapshot nor the archive file holds the base this checkout was set up
+// from, so reconstructing the recorded tree is impossible — say so, show
+// every hash involved, and name the two recoveries. `snap_hash` /
+// `archive_hash` are empty when the corresponding file does not exist (its
+// line is then omitted).
+[[noreturn]] void die_base_hash_mismatch(const std::string& what,
+                                         const std::string& archive,
+                                         const std::string& snap,
+                                         const std::string& expected_hash,
+                                         const std::string& snap_hash,
+                                         const std::string& archive_hash)
+{
+    die("archive '" + archive +
+            "' does not match the base this checkout was set up from",
+        "needed to " + what + "\n" + "the status file records base hash " +
+            short_hash(expected_hash) + "\n" +
+            (snap_hash.empty()
+                 ? ""
+                 : "snapshot '" + snap + "' has hash " +
+                       short_hash(snap_hash) + "\n") +
+            (archive_hash.empty()
+                 ? ""
+                 : "archive '" + archive + "' has hash " +
+                       short_hash(archive_hash) + "\n") +
+            "the base this checkout was set up from cannot be reconstructed; "
+            "restore the archive as it was when the checkout was set up (for "
+            "example 'git checkout -- <archive>'), or run 'projeny "
+            "erase-setup --force' and 'projeny setup' again\n");
+}
+
+// The Archive-hash: value a status write must record for `pf` (see
+// StatusData::archive_hash): the blake3 hash of the checked-in archive
+// bytes the tree being recorded was built from. Empty for URL:- and
+// Projeny:-based files — their bases verify through their own records (the
+// URL: hashes, the frozen base snapshot), never through this field. Only
+// meaningful once the caller has built a tree from the archive: a missing
+// archive died there, so the file provably exists and is exactly the
+// bytes the trees were cut from.
+std::string status_archive_hash(const std::string& pdir, const ProjenyFile& pf)
+{
+    if (!pf.is_archive_based())
+        return "";
+    return blake3_file_hash_hex(join_path(pdir, pf.archive));
+}
+
 // Resolve which file to read when reconstructing what the LAST setup used
 // (a tree referred to by the status file or by one side of a git-conflicted
 // .projeny): prefer the snapshot — it is the byte-exact copy of what that
@@ -800,39 +864,102 @@ std::string materialize_archive(const std::string& pdir, const ProjenyFile& pf,
 // verified download cache) is the only record, so this re-fetches it when it
 // is missing or no longer matches any URL: hash, and uses it as-is when it
 // does match.
+//
+// Base verification: `expected_hash` is the Archive-hash the status file
+// records for `pf` (empty for URL:- and Projeny:-based files, whose bases
+// verify through their own records, and for status files written before
+// the field existed — both keep the blind behavior of every earlier
+// version). When it is set, every file this returns is verified against
+// it: the snapshot only when its bytes hash to the recorded base, the
+// archive file likewise. A snapshot that no longer matches (corrupted,
+// stale from a setup that never ran) is REPLACED from the archive when the
+// archive still holds the recorded base — the one self-heal this function
+// performs, and only for callers allowed to write. Neither file matching
+// the recorded hash means the base this checkout was set up from is gone:
+// die loudly (never silently reconstruct from wrong content).
+//
+// `allow_snapshot_write` is false for the read-only reconstruction paths
+// (status's live diff, `diff <f.projeny>`, freeze-mtime,
+// get-attributes): they never write the snapshot — a missing snapshot
+// means the verified archive file is used directly (still hash-checked,
+// still dying on a mismatch), so an inspection command can neither create
+// nor poison bookkeeping.
 std::string resolve_status_archive(const std::string& pdir,
                                    const ProjenyFile& pf,
                                    const std::string& what,
                                    const std::string& fallback_reason =
-                                       "conflicted projeny file")
+                                       "conflicted projeny file",
+                                   const std::string& expected_hash = "",
+                                   bool allow_snapshot_write = true)
 {
     if (pf.is_url_based())
         // announce_skip = false: read-only reconstruction (diff against the
         // recorded state, conflicted-merge side reads) must stay silent on
         // a snapshot that already matches — the user asked to inspect, not
         // to set up, and whatever announced this snapshot already ran.
+        // URL: files need no Archive-hash here: ensure_url_snapshot
+        // verifies the snapshot against the embedded URL: hashes.
         return ensure_url_snapshot(pdir, pf, what, false, fallback_reason);
     std::string archive = join_path(pdir, pf.archive);
     migrate_snapshot(archive);
     std::string snap = snapshot_path_for(archive);
-    if (path_exists(snap))
-        return snap;
+    if (path_exists(snap)) {
+        if (expected_hash.empty())
+            return snap;
+        std::string snap_hash = blake3_file_hash_hex(snap);
+        if (snap_hash == expected_hash)
+            return snap;
+        // The snapshot no longer holds the recorded base. The archive file
+        // is the last chance: when IT still hashes to the recorded base it
+        // IS the base, and (for callers allowed to write) the snapshot is
+        // re-cut from it. Otherwise both records are wrong and the base is
+        // unreconstructable — die loudly instead of picking one.
+        if (path_exists(archive) &&
+            blake3_file_hash_hex(archive) == expected_hash) {
+            if (!allow_snapshot_write)
+                return archive;
+            write_file_bytes(snap, read_file_bytes(archive));
+            return snap;
+        }
+        die_base_hash_mismatch(what, archive, snap, expected_hash, snap_hash,
+                               path_exists(archive)
+                                   ? blake3_file_hash_hex(archive)
+                                   : "");
+    }
     if (path_exists(archive)) {
+        if (!expected_hash.empty()) {
+            if (blake3_file_hash_hex(archive) != expected_hash)
+                die_base_hash_mismatch(what, archive, snap, expected_hash, "",
+                                       blake3_file_hash_hex(archive));
+            // The archive IS the recorded base. Writers copy it into the
+            // missing snapshot (the migration fallback below); readers use
+            // it directly and write nothing.
+            if (!allow_snapshot_write)
+                return archive;
+        }
         // No snapshot yet: snapshot the archive now (same copy
-        // write_status's ensure_snapshot would make) and use it.
+        // write_status's sync path would make) and use it.
         write_file_bytes(snap, read_file_bytes(archive));
         return snap;
     }
     die("archive '" + archive +
-        "' does not exist and neither does its snapshot '" + snap +
-        "'; it is needed to " + what +
-        ". This usually means the archive was deleted from git (for example "
-        "by a rebase to a newer tarball) and this checkout was last set up "
-        "by a projeny that did not keep snapshots. If the workdir has no "
-        "local changes, remove the status file and the workdir and run "
-        "'projeny setup' again; otherwise restore the archive (for example "
-        "'git checkout <commit> -- <archive>') and run 'projeny setup' "
-        "again");
+            "' does not exist and neither does its snapshot '" + snap +
+            "'; it is needed to " + what +
+            ". This usually means the archive was deleted from git (for "
+            "example by a rebase to a newer tarball) and this checkout was "
+            "last set up by a projeny that did not keep snapshots. If the "
+            "workdir has no local changes, remove the status file and the "
+            "workdir and run 'projeny setup' again; otherwise restore the "
+            "archive (for example 'git checkout <commit> -- <archive>') and "
+            "run 'projeny setup' again" +
+            (expected_hash.empty()
+                 ? ""
+                 : "; the status file records base hash " +
+                       short_hash(expected_hash) +
+                       ", which neither file holds anymore — the base this "
+                       "checkout was set up from cannot be reconstructed, "
+                       "and 'projeny erase-setup --force' followed by "
+                       "'projeny setup' is the recovery that discards it"));
 }
 
 // Best-effort extraction of the archive name from a status file's
@@ -1358,6 +1485,17 @@ std::string extract_committed_projeny(const std::string& bytes,
     // extraction is the archive unpack (resolved snapshot-preferred,
     // exactly like the status/expected-tree machinery: the snapshot
     // survives git deleting the tarball) plus this file's committed patch.
+    //
+    // THE LAW: no Archive-hash verification applies here. A chain bottom
+    // has no status of its own in scope — the referencing project's status
+    // describes the chain TOP (its own recorded base), never this link —
+    // so the recorded-hash check that guards every direct base read
+    // (`expected_hash` above) has nothing to pass. This is the documented
+    // chain limitation: when the bottom's snapshots are lost AND its
+    // tarball was rewritten in place under the same name, the chain
+    // silently reconstructs from the wrong base and the consumer
+    // mis-classifies the delta as local changes (see the limitation note
+    // in README.md, "Chains and rebasing an upstream link").
     std::string work = make_tempdir(scratch_parent, ".chain.");
     std::string archive = resolve_status_archive(
         dirname_of(file_path), pf, what,
@@ -1901,7 +2039,8 @@ void print_tree_deletions(const std::vector<std::string>& paths)
         printf("  ... and %zu more\n", paths.size() - shown);
 }
 
-void write_status(const Ctx& ctx, const StatusData& sd)
+void write_status(const Ctx& ctx, const StatusData& sd,
+                  bool sync_archive = false)
 {
     // Maintain the archive snapshot (see snapshot_path_for) so later setups
     // can reconstruct the tree this status file records even after git
@@ -1919,7 +2058,21 @@ void write_status(const Ctx& ctx, const StatusData& sd)
     // file's bytes here and never overwritten — the snapshot is frozen, and
     // only an adoption setup (a hand-edited Projeny: header) or a rebase
     // re-freezes it.
-    if (!trim(sd.embedded).empty()) {
+    //
+    // sync_archive gates ALL of that bookkeeping, and only the callers that
+    // genuinely ADOPTED the base content this status records may pass true:
+    // the four setup paths, the conflicted merge, and rebase — each of
+    // which also stores the adopted archive's blake3 hash in sd.archive_hash
+    // (Archive:-based bases only), making the recorded base verifiable for
+    // every later consumer. Everyone else — commit, add, rm, mv, resolve,
+    // apply — keeps the previously recorded base and MUST NOT re-sync:
+    // re-cutting the snapshot (or re-freezing the base snapshot) from the
+    // live files here would destroy the only record of the base the status
+    // still describes (an in-place rewritten tarball would silently become
+    // the "recorded" base before any setup adopted it). Those callers
+    // carry the recorded hash over verbatim instead, so the base stays
+    // verifiable until a setup adopts new content.
+    if (sync_archive && !trim(sd.embedded).empty()) {
         ProjenyFile pf = ProjenyFile::parse_bytes(
             sd.embedded, "embedded copy for '" + ctx.statusfile + "'");
         if (pf.is_url_based())
@@ -1988,9 +2141,12 @@ std::string build_fresh_tree(const Ctx& ctx, const ProjenyFile& cur,
 // dropped are upstream deletions and must vanish, not resurrect (see
 // reconcile_binaries) — and lets the caller report them:
 // `out_deletions` collects the files `tracked_tree` holds that the fresh
-// tree drops, before the workdir is removed. `out_conflicts` (see
-// build_fresh_tree) collects a Projeny:-based project's conflict-markered
-// paths; the caller records and reports them.
+// tree drops, before the workdir is removed. That report compares the two
+// TREES, so it runs even when there is no workdir to carry from — the
+// routed Name:-change path (see setup_impl) removes the recorded checkout
+// itself, and its fresh setup must still report what the new base drops.
+// `out_conflicts` (see build_fresh_tree) collects a Projeny:-based
+// project's conflict-markered paths; the caller records and reports them.
 void do_fresh_setup(const Ctx& ctx, const ProjenyFile& cur,
                     std::vector<std::string>* out_conflicts = nullptr,
                     const std::string& tracked_tree = std::string(),
@@ -1999,11 +2155,10 @@ void do_fresh_setup(const Ctx& ctx, const ProjenyFile& cur,
     std::string workdir = join_path(ctx.pdir, cur.name);
     TempDir tmp(make_scratch(ctx.pdir, ctx.filebase, "setup"));
     std::string fresh = build_fresh_tree(ctx, cur, tmp, out_conflicts);
-    if (path_exists(workdir)) {
+    if (path_exists(workdir))
         reconcile_binaries(workdir, fresh, true, tracked_tree);
-        if (out_deletions != nullptr && !tracked_tree.empty())
-            collect_tree_deletions(tracked_tree, fresh, out_deletions);
-    }
+    if (out_deletions != nullptr && !tracked_tree.empty())
+        collect_tree_deletions(tracked_tree, fresh, out_deletions);
     if (path_exists(workdir) && !remove_recursive(workdir))
         die("cannot remove existing workdir '" + workdir + "'");
     move_path(fresh, workdir);
@@ -2102,8 +2257,34 @@ void do_fresh_setup_into_existing(
             detail);
     }
 
-    // Compatible: merge the fresh tree's entries into the directory.
+    // Compatible: merge the fresh tree's entries into the directory. The
+    // adoption is honest about what it keeps: every pre-existing entry the
+    // fresh tree does not manage rides along untracked (like a user-added
+    // file), and each one is reported here — a silent keep is how an
+    // archive member of a previous setup survived a setup that should have
+    // deleted it. Directory entries are not listed (their contents are,
+    // when unmanaged); lstat kinds throughout, so a symlink counts as a
+    // file, exactly like collect_rel_entries above.
     merge_tree_into(fresh, workdir);
+    std::vector<std::string> kept;
+    for (const auto& e : existing) {
+        if (incoming.count(e.first) > 0)
+            continue; // the fresh tree writes (or nests into) this path
+        if (e.second)
+            continue; // a directory: only its unmanaged contents matter
+        kept.push_back(e.first);
+    }
+    if (!kept.empty()) {
+        const size_t kMaxListed = 10;
+        size_t shown = std::min(kept.size(), kMaxListed);
+        printf("projeny: kept %zu pre-existing file(s) this setup does not "
+               "manage (they stay untracked):\n",
+               kept.size());
+        for (size_t i = 0; i < shown; ++i)
+            printf("  %s\n", kept[i].c_str());
+        if (kept.size() > shown)
+            printf("  ... and %zu more\n", kept.size() - shown);
+    }
 }
 
 // Conflicted setup: the .projeny file holds git conflict markers (from
@@ -2758,6 +2939,67 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
     ProjenyFile cur = ProjenyFile::parse_bytes(
         upstream_text, "upstream side of '" + ctx.projeny_arg + "'");
 
+    // The base identities the status records, applied only where they are
+    // provably about this merge's sides: `union_status` is the on-disk (or
+    // pre-crash) status, and its Archive-hash describes the base of the
+    // side it embeds. When the LOCAL side is that very copy (the common
+    // git-conflict case: only the .projeny headers conflicted), its base
+    // reconstruction is hash-verified; the journal-derived harder base and
+    // any side the status does not embed stay unverified (no knowledge —
+    // the old blind snapshot law applies). The upstream side is adopted
+    // fresh below and gets a newly computed hash in the status write.
+    std::string local_hash;
+    if (union_status != nullptr && local.raw == union_status->embedded)
+        local_hash = union_status->archive_hash;
+
+    // The recorded base's archive NAME, for the same-name content-change
+    // announcement below: which side the status's recorded hash describes,
+    // when this merge can see it — the local side when it IS the status's
+    // embedded copy (the common git-conflict case, local_hash above), else
+    // the harder base when that is the copy. Empty — the announcement stays
+    // silent with it — when neither side is the copy, or the recorded base
+    // is not archive-based (its status records no Archive-hash, so there is
+    // nothing to compare against).
+    std::string recorded_archive;
+    std::string recorded_hash;
+    if (union_status != nullptr) {
+        const ProjenyFile* recorded_pf = nullptr;
+        if (local.raw == union_status->embedded)
+            recorded_pf = &local;
+        else if (harder_base != nullptr &&
+                 harder_base->raw == union_status->embedded)
+            recorded_pf = harder_base;
+        if (recorded_pf != nullptr && recorded_pf->is_archive_based()) {
+            recorded_archive = recorded_pf->archive;
+            recorded_hash = union_status->archive_hash;
+        }
+    }
+    // The archive the upstream side adopts: hashed once here (before any
+    // tree work) for the announcement below and reused for the status write
+    // at the end — by then the tree builds have unpacked this very file, so
+    // a missing archive died there and the write never sees the empty hash
+    // for an archive-based upstream side. Empty unless cur is archive-based
+    // and the file exists.
+    std::string adopted_archive_hash;
+    if (cur.is_archive_based()) {
+        std::string adopted_path = join_path(ctx.pdir, cur.archive);
+        if (path_exists(adopted_path))
+            adopted_archive_hash = blake3_file_hash_hex(adopted_path);
+    }
+    // Same-name, content-only-changed archive adoption (see setup_impl):
+    // the upstream side being adopted names the SAME archive the status's
+    // recorded base used, but its bytes hash differently — the checkout's
+    // base moved under a familiar name and the merge below adopts it. Say
+    // so before any tree work. A renamed archive stays silent: the git
+    // conflict being resolved already shows both names.
+    if (!adopted_archive_hash.empty() && !recorded_hash.empty() &&
+        recorded_archive == cur.archive &&
+        adopted_archive_hash != recorded_hash)
+        printf("projeny: the archive '%s' changed content under the same "
+               "name since the last setup; this setup adopts the new "
+               "content\n",
+               cur.archive.c_str());
+
     std::string cur_workdir = join_path(ctx.pdir, cur.name);
     std::string local_workdir = join_path(ctx.pdir, local.name);
     std::string status_workdir =
@@ -2834,10 +3076,19 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
                 die_projeny_chain_moved("set up", ctx.projeny_arg);
             }
         } else {
+            // The recorded hash applies only when the harder base IS the
+            // status's own embedded copy (setup_conflicted passes it so;
+            // the journal-recovery path passes a journal side instead).
+            std::string harder_hash;
+            if (union_status != nullptr &&
+                harder_base->raw == union_status->embedded)
+                harder_hash = union_status->archive_hash;
             Etree = build_tree_from_patch(
                 tE, resolve_status_archive(ctx.pdir, *harder_base,
                                            "reconstruct the base tree for '" +
-                                               ctx.projeny_arg + "'"),
+                                               ctx.projeny_arg + "'",
+                                           "conflicted projeny file",
+                                           harder_hash),
                 harder_base->origname, harder_base->name, harder_base->patch,
                 "embedded patch in '" + ctx.statusfile + "'");
         }
@@ -2899,7 +3150,8 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
     } else {
         std::string local_archive = resolve_status_archive(
             ctx.pdir, local,
-            "reconstruct the local side of '" + ctx.projeny_arg + "'");
+            "reconstruct the local side of '" + ctx.projeny_arg + "'",
+            "conflicted projeny file", local_hash);
         Otree = build_tree_from_patch(
             tO, local_archive, local.origname, local.name, local.patch,
             "local side of '" + ctx.projeny_arg + "'");
@@ -2938,7 +3190,8 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
         unpack_single_top(resolve_status_archive(
                               ctx.pdir, local,
                               "reconstruct the local side of '" +
-                                  ctx.projeny_arg + "'"),
+                                  ctx.projeny_arg + "'",
+                              "conflicted projeny file", local_hash),
                           tB.path, local.origname);
         Btree = join_path(tB.path, local.origname);
     }
@@ -3035,7 +3288,13 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
     }
     sort_unique(&sd.conflicts);
     sd.embedded = upstream_text;
-    write_status(ctx, sd);
+    // The upstream side is the base this merge adopts: record its archive's
+    // content identity and sync the snapshot bookkeeping to it (the
+    // sanctioned sync — the trees above were cut from exactly these bytes).
+    // Hashed once up front, before the tree builds (the same-name
+    // content-change announcement read it there).
+    sd.archive_hash = adopted_archive_hash;
+    write_status(ctx, sd, true);
     write_file_bytes(ctx.projeny_arg, upstream_text);
     if (!actual_workdir.empty())
         // Etree (when the harder case built it) is the base this workdir was
@@ -3430,6 +3689,223 @@ int cmd_setup(const std::string& projeny_arg)
 
 namespace {
 
+// Rename a directory the status file does not record out of the way:
+// '<dir>' becomes '<dir>.stale', or '<dir>.stale2', '<dir>.stale3', ... when
+// that name is taken (the same collision-avoidance numbering as
+// disregard_stale_state's stale renames). Used by setup when the checkout
+// name (Name:) changed and a directory exists at BOTH the name the status
+// records and the new one: the directory at the new name is unexplained
+// residue (a previous generation's checkout restored by hand, say), so it
+// must never be silently deleted by the setup that is about to replace it —
+// it is renamed instead, with a loud warning naming both paths and saying
+// plainly that its contents were not merged.
+void stale_rename_unexplained_dir(const std::string& dir,
+                                  const std::string& recorded_at)
+{
+    for (int n = 1;; ++n) {
+        std::string dest = dir + ".stale";
+        if (n > 1)
+            dest += std::to_string(n);
+        if (path_exists(dest))
+            continue;
+        move_path(dir, dest);
+        warn("'" + dir + "' exists but the status file records the checkout "
+             "as '" + recorded_at + "'; renamed the unexplained directory to "
+             "'" + dest + "' (its contents were not merged — move anything "
+             "you need out of it by hand)");
+        return;
+    }
+}
+
+// setup's workdir-routing probe: a tolerant, entirely silent parse of the
+// status file, used when the checkout directory is missing to decide
+// whether the recorded checkout actually lives under the OLD Name: header
+// (the .projeny file's Name: changed, or the user renamed the directory) —
+// in which case setup must not stale the recorded state, and the
+// status-produced checkout is merged onto the new name instead (see
+// setup_impl).
+//
+// Returns false on ANY doubt — a status file StatusData::parse_bytes would
+// reject, or an embedded .projeny copy ProjenyFile::parse_bytes would
+// reject — and the caller then behaves exactly as before this probe
+// existed (the status file is stale state: renamed out of the way with a
+// warning, then a fresh setup). On true, *out_sd and *out_pf hold exactly
+// what the two parsers return for these bytes, and the routed path uses
+// them directly: the routing decision and the merge machinery can never
+// see different data, because the file is read and parsed once.
+//
+// The silence matters: die() prints its full error report BEFORE throwing,
+// so a probe that merely caught the parsers' ProjenyFatalError would spew
+// a "projeny: error: ..." line for a corrupt status file this flow is
+// supposed to disregard quietly (the same reason physical_or_lexical
+// pre-checks before a dying call). The acceptance checks below therefore
+// mirror every die() condition of the two parsers (each is marked with the
+// check it mirrors), and the real parses run only once acceptance is
+// proven; if a parse still fails, the checks have drifted from the parsers
+// and the probe falls back to false — today's behavior — as the last
+// resort.
+bool probe_recorded_checkout(const std::string& data,
+                             const std::string& status_path,
+                             StatusData* out_sd, ProjenyFile* out_pf)
+{
+    // -- status acceptance (mirrors StatusData::parse_bytes' die
+    //    conditions: an unrecognized status line, a malformed Renamed:
+    //    line, a missing Status: line). Field values are not parsed here;
+    //    the real parse below supplies them once acceptance is proven.
+    std::vector<std::string> lines = split_lines(data);
+    size_t delim_i = lines.size(); // no delimiter found (yet)
+    bool saw_status = false;
+    for (size_t k = 0; k < lines.size(); ++k) {
+        const std::string& l = lines[k];
+        if (l == kStatusDelim) {
+            delim_i = k;
+            break;
+        }
+        if (l.empty())
+            continue; // parse_bytes skips empty lines
+        if (starts_with(l, "Status:")) {
+            saw_status = true;
+        } else if (starts_with(l, "Renamed:")) {
+            // parse_bytes: strip ONE delimiter space, then the " -> "
+            // separator must exist ('>' is escaped inside values, so the
+            // first raw " -> " is always the real separator).
+            std::string rest = l.substr(8);
+            if (!rest.empty() && rest[0] == ' ')
+                rest = rest.substr(1);
+            if (rest.find(" -> ") == std::string::npos)
+                return false; // "malformed Renamed: line"
+        } else if (!(starts_with(l, "Conflict:") || starts_with(l, "Added:") ||
+                     starts_with(l, "Removed:") ||
+                     starts_with(l, "Archive-hash:"))) {
+            return false; // "unrecognized status line"
+        }
+    }
+    if (!saw_status)
+        return false; // "missing the Status: line"
+    if (delim_i == lines.size())
+        return false; // no delimiter: the embedded copy would be empty,
+                      // and ProjenyFile::parse_bytes would die on it
+
+    // The embedded copy is byte-exact: the raw bytes after the delimiter
+    // line through EOF — the same newline walk StatusData::parse_bytes
+    // runs, so interior CR bytes and the trailing-newline state survive
+    // identically.
+    std::string embedded;
+    {
+        size_t pos = 0;
+        for (size_t k = 0; k <= delim_i; ++k) {
+            size_t nl = data.find('\n', pos);
+            if (nl == std::string::npos) {
+                pos = data.size();
+                break;
+            }
+            pos = nl + 1;
+        }
+        embedded = data.substr(pos);
+    }
+
+    // -- embedded acceptance, part one: the non-dying validator covers NUL
+    //    bytes, git conflict markers, the required headers, and the
+    //    empty-Projeny: mistake (everything validate_projeny_bytes exists
+    //    to report without dying).
+    if (!validate_projeny_bytes(embedded).empty())
+        return false;
+
+    // -- embedded acceptance, part two: the die conditions
+    //    ProjenyFile::parse_bytes enforces beyond the validator. Head scan
+    //    first, under the same law parse_bytes uses: "Key: value" lines
+    //    until the first blank line or the first non-header line
+    //    (split_lines already strips one trailing '\r' per line).
+    auto is_header_line = [](const std::string& line) {
+        // Mirror of is_header_line in projeny_file.cc.
+        if (line.empty() || line[0] == ' ' || line[0] == '\t')
+            return false;
+        size_t colon = line.find(':');
+        if (colon == std::string::npos || colon == 0)
+            return false;
+        for (size_t i = 0; i < colon; ++i) {
+            if (line[i] == ' ' || line[i] == '\t')
+                return false;
+        }
+        return true;
+    };
+    std::string archive, origname, name, base, first_url;
+    bool have_url = false;
+    for (const std::string& l : split_lines(embedded)) {
+        if (l.empty() || !is_header_line(l))
+            break; // blank-line terminator, or free text: head is over
+        size_t colon = l.find(':');
+        std::string key = l.substr(0, colon);
+        std::string value = trim(l.substr(colon + 1));
+        if (key == "Archive") {
+            archive = value;
+        } else if (key == "Origname") {
+            origname = value;
+        } else if (key == "Name") {
+            name = value;
+        } else if (key == "Projeny") {
+            base = value;
+        } else if (key == "URL") {
+            // parse_url_value's shape law, mirrored: exactly
+            // "<url> <64-hex>", every URL: header checked, the first
+            // one's URL remembered (it names the snapshot).
+            std::string v = trim(l.substr(colon + 1));
+            size_t sp = v.find_first_of(" \t");
+            if (sp == std::string::npos)
+                return false; // "malformed URL: header"
+            std::string url = v.substr(0, sp);
+            std::string hash = trim(v.substr(sp + 1));
+            if (url.empty() || hash.size() != 64)
+                return false;
+            for (char c : hash) {
+                if (!std::isxdigit(static_cast<unsigned char>(c)))
+                    return false;
+            }
+            if (!have_url) {
+                first_url = url;
+                have_url = true;
+            }
+        }
+    }
+    // Value-level required headers (parse_bytes checks the VALUES; the
+    // validator above only checks header presence).
+    if (name.empty() || origname.empty() ||
+        (archive.empty() && !have_url && base.empty()))
+        return false;
+    // Base exclusivity (parse_bytes: any two base headers at once die).
+    int modes = (archive.empty() ? 0 : 1) + (have_url ? 1 : 0) +
+                (base.empty() ? 0 : 1);
+    if (modes > 1)
+        return false;
+    // A URL:-based copy must be able to derive the archive name the
+    // verified download is cached as.
+    if (have_url && archive_name_from_url(first_url).empty())
+        return false;
+    // The plain-filename laws parse_bytes enforces on every header value.
+    if (archive.find('/') != std::string::npos)
+        return false;
+    if (!base.empty() && (base.find('/') != std::string::npos ||
+                          base == "." || base == ".."))
+        return false;
+    if (origname.find('/') != std::string::npos || origname == "." ||
+        origname == "..")
+        return false;
+    if (name.find('/') != std::string::npos || name == "." || name == "..")
+        return false;
+
+    // Acceptance proven: the strict parsers cannot die on these bytes. Run
+    // them for the actual data — values, escapes and all — in one pass;
+    // this is the parse the routed path consumes.
+    try {
+        *out_sd = StatusData::parse_bytes(data, "'" + status_path + "'");
+        *out_pf = ProjenyFile::parse_bytes(
+            out_sd->embedded, "embedded copy in '" + status_path + "'");
+    } catch (const ProjenyFatalError&) {
+        return false; // the checks above drifted from the parsers
+    }
+    return true;
+}
+
 int setup_impl(const Ctx& ctx)
 {
     std::string raw;
@@ -3478,16 +3954,45 @@ int setup_impl(const Ctx& ctx)
         ProjenyFile::parse_bytes(raw, "'" + ctx.projeny_arg + "'");
     std::string workdir = join_path(ctx.pdir, cur.name);
 
+    // The checkout directory is missing: before treating the recorded
+    // state as stale, probe the status file TOLERANTLY (never dying, never
+    // printing — see probe_recorded_checkout). When it parses and records
+    // the checkout under a DIFFERENT Name: whose directory still exists,
+    // the checkout was found under the name the status recorded (the
+    // .projeny file's Name: changed, or the user renamed the directory):
+    // route into the status/merge machinery below instead of staling — a
+    // Name: change must merge the recorded checkout onto the new name, not
+    // discard it. Every other missing-workdir case falls through to the
+    // stale-and-fresh path below byte-for-byte as before the probe
+    // existed: the checkout truly gone, a status that fails to parse, or
+    // an unchanged Name:.
+    bool route_name_change = false;
+    StatusData routed_old;
+    ProjenyFile routed_oldpf;
     if (!path_exists(workdir)) {
-        // The checkout directory is gone, so the status file and any
-        // archive snapshots are stale state from the removed checkout:
-        // disregard them (warn + rename to '<name>.stale', '.stale2', ...)
-        // before the fresh setup rebuilds everything. This is the plain
-        // fresh-setup path — journal recovery and conflict handling
-        // returned above — so the reconciliation is safe here. The old
-        // status is parsed best-effort only to also catch the snapshot of
-        // the archive IT recorded (which may differ from the current one);
-        // an unparseable status file is renamed just the same.
+        std::string old_raw;
+        if (try_read_file_bytes(ctx.statusfile, &old_raw) &&
+            probe_recorded_checkout(old_raw, ctx.statusfile, &routed_old,
+                                    &routed_oldpf)) {
+            std::string probed_old_workdir =
+                join_path(ctx.pdir, routed_oldpf.name);
+            if (routed_oldpf.name != cur.name && is_dir(probed_old_workdir))
+                route_name_change = true;
+        }
+    }
+
+    if (!path_exists(workdir) && !route_name_change) {
+        // The checkout directory is gone (and the probe above did not
+        // route to a checkout recorded under the old Name:), so the status
+        // file and any archive snapshots are stale state from the removed
+        // checkout: disregard them (warn + rename to '<name>.stale',
+        // '.stale2', ...) before the fresh setup rebuilds everything. This
+        // is the plain fresh-setup path — journal recovery and conflict
+        // handling returned above — so the reconciliation is safe here.
+        // The old status is parsed best-effort only to also catch the
+        // snapshot of the archive IT recorded (which may differ from the
+        // current one); an unparseable status file is renamed just the
+        // same.
         std::vector<std::string> stale_archives;
         stale_archives.push_back(cur.archive);
         // For a Projeny:-based file — the current one or the one the old
@@ -3533,7 +4038,10 @@ int setup_impl(const Ctx& ctx)
         sd.conflicts = fresh_conflicts;
         sort_unique(&sd.conflicts);
         sd.embedded = cur.raw;
-        write_status(ctx, sd);
+        // This setup adopted the current archive: record its content
+        // identity and sync the snapshot to it.
+        sd.archive_hash = status_archive_hash(ctx.pdir, cur);
+        write_status(ctx, sd, true);
         if (!sd.conflicts.empty()) {
             printf("projeny: set up '%s' from '%s' with %zu conflict(s):\n",
                    rel_to_cwd(workdir).c_str(), setup_from_name(cur).c_str(),
@@ -3548,7 +4056,11 @@ int setup_impl(const Ctx& ctx)
                setup_from_name(cur).c_str());
         return 0;
     }
-    if (!is_dir(workdir))
+    // The routed case skips both guards below and lands in the status/
+    // merge machinery: its checkout directory is (still) missing by
+    // definition — the checkout the status records lives at the old Name:
+    // — and its status file exists (the probe read and parsed it).
+    if (!route_name_change && !is_dir(workdir))
         die("workdir '" + workdir + "' exists but is not a directory");
 
     // Workdir exists but no status file does (neither the dotted form nor
@@ -3560,7 +4072,7 @@ int setup_impl(const Ctx& ctx)
     // user-added files. Otherwise refuse: without a status file there is no
     // way to merge, so overwriting any existing path could destroy the only
     // copy of it.
-    if (!path_exists(ctx.statusfile)) {
+    if (!route_name_change && !path_exists(ctx.statusfile)) {
         // Conflict-markered fresh setup for a Projeny:-based project whose
         // patch no longer applies (same recovery as above, into an
         // existing directory).
@@ -3571,7 +4083,9 @@ int setup_impl(const Ctx& ctx)
         sd.conflicts = fresh_conflicts;
         sort_unique(&sd.conflicts);
         sd.embedded = cur.raw;
-        write_status(ctx, sd);
+        // Adoption of the current archive (see the fresh path above).
+        sd.archive_hash = status_archive_hash(ctx.pdir, cur);
+        write_status(ctx, sd, true);
         if (!sd.conflicts.empty()) {
             printf("projeny: set up '%s' from '%s' (into existing directory) "
                    "with %zu conflict(s):\n",
@@ -3588,9 +4102,20 @@ int setup_impl(const Ctx& ctx)
         return 0;
     }
 
-    StatusData old = StatusData::parse(ctx.statusfile);
+    // The status file records the last setup. The routed case reuses the
+    // probe's parse of the SAME bytes (the file was read and parsed once,
+    // so the routing decision and everything below can never see different
+    // data); every other case parses strictly, dying loudly on a corrupt
+    // file exactly as before.
+    StatusData old = route_name_change
+                         ? routed_old
+                         : StatusData::parse(ctx.statusfile);
     ProjenyFile oldpf =
-        ProjenyFile::parse_bytes(old.embedded, "embedded copy in '" + ctx.statusfile + "'");
+        route_name_change
+            ? routed_oldpf
+            : ProjenyFile::parse_bytes(
+                old.embedded,
+                "embedded copy in '" + ctx.statusfile + "'");
     std::string old_workdir = join_path(ctx.pdir, oldpf.name);
 
     // A re-setup whose live .projeny file differs from the copy the status
@@ -3615,6 +4140,41 @@ int setup_impl(const Ctx& ctx)
                    setup_from_name(cur).c_str());
     }
 
+    // The adopted archive's content identity, hashed ONCE here (before any
+    // tree work) so the same-name content-change announcement below and the
+    // status writes in the pristine and merge paths share one hash. Empty
+    // unless cur is archive-based and the archive file exists: a missing
+    // archive stays empty here so the tree builds below still die with
+    // their own plain unpack messages — and both relevant paths unpack the
+    // archive before their status write runs, so the write never sees the
+    // empty hash for an archive-based cur. (The fresh-setup paths above —
+    // a missing workdir, a missing status file — keep their own
+    // status_archive_hash calls: there is no checkout whose base could
+    // have moved, so there is nothing to announce.)
+    std::string adopted_archive_hash;
+    if (cur.is_archive_based()) {
+        std::string adopted_path = join_path(ctx.pdir, cur.archive);
+        if (path_exists(adopted_path))
+            adopted_archive_hash = blake3_file_hash_hex(adopted_path);
+    }
+    // Same-name, content-only-changed archive adoption: the archive this
+    // setup adopts keeps the NAME the previous setup's archive used (the
+    // identity-equal clause — when the name differs, the base-change notice
+    // above already tells that story) but hashes differently from the base
+    // the status records, so the checkout's base was swapped in place while
+    // the output would otherwise read as a no-op (or a plain merge). Say so
+    // here, before any tree work — independent of `rebasing`: an UNCHANGED
+    // .projeny file with a rewritten tarball must still announce, and this
+    // line then fires alone.
+    if (cur.is_archive_based() && !adopted_archive_hash.empty() &&
+        !old.archive_hash.empty() &&
+        setup_base_identity(oldpf) == setup_base_identity(cur) &&
+        adopted_archive_hash != old.archive_hash)
+        printf("projeny: the archive '%s' changed content under the same "
+               "name since the last setup; this setup adopts the new "
+               "content\n",
+               cur.archive.c_str());
+
     // Reconstruct the expected tree E from the statusfile's copy. The
     // archive comes from the status file, so it may have been deleted from
     // git since (upstream rebase): read the snapshot copy when it exists.
@@ -3625,7 +4185,14 @@ int setup_impl(const Ctx& ctx)
     // else the live base file named by the embedded copy, frozen into it on
     // first use) plus the embedded patch — this runs BEFORE any adoption
     // below, so the reconstruction still sees the snapshot's old bytes when
-    // the hand-edited header names a different base file.
+    // the hand-edited header names a different base file. Chain caveat: a
+    // Projeny:-based recorded base has no Archive-hash of its own, and the
+    // chain walk resolves the chain BOTTOM's archive without recorded-hash
+    // verification (a chain bottom has no status in scope — the law is
+    // stated at extract_committed_projeny's chain bottom), so lost chain
+    // snapshots plus a same-name-rewritten bottom tarball reconstruct E
+    // from wrong content (the README "Chains and rebasing an upstream
+    // link" limitation note).
     TempDir tE(make_scratch(ctx.pdir, ctx.filebase, "E"));
     TempDir tN(make_scratch(ctx.pdir, ctx.filebase, "N"));
     std::string Etree;
@@ -3653,21 +4220,26 @@ int setup_impl(const Ctx& ctx)
         Etree = build_tree_from_patch(
             tE, resolve_status_archive(ctx.pdir, oldpf,
                                        "reconstruct the tree recorded by '" +
-                                           ctx.statusfile + "'"),
+                                           ctx.statusfile + "'",
+                                       "conflicted projeny file",
+                                       old.archive_hash),
             oldpf.origname, oldpf.name, oldpf.patch,
             "embedded patch in '" + ctx.statusfile + "'");
     }
 
     // User diff U = workdir vs E. Note diff direction: diff_trees(base,
     // workdir) so applying U to a fresh tree reproduces the workdir.
-    // Careful: if old Name != current Name, workdir lives at the OLD name.
-    // The spec assumes Name is stable across the merge; if it changed, the
-    // current workdir path (new name) doesn't exist. Handle: work at the
-    // actual existing dir.
+    // When the Name: changed and the checkout the status records still
+    // exists under the old name — the routed missing-workdir case, or an
+    // unexplained directory sitting beside it at the new name — the
+    // checkout lives at the OLD name, so the diff runs there (the
+    // new-name directory, when it exists at all, is residue and is
+    // stale-renamed below; it is never a diff side). A directory recorded
+    // under the old name wins over the new-name path even when BOTH exist.
+    // When the name did not change, nothing differs from before.
     std::string actual_workdir = workdir;
     std::string actual_wid = cur.name;
-    if (!path_exists(actual_workdir) && path_exists(old_workdir) &&
-        oldpf.name != cur.name) {
+    if (oldpf.name != cur.name && is_dir(old_workdir)) {
         actual_workdir = old_workdir;
         actual_wid = oldpf.name;
     }
@@ -3727,11 +4299,30 @@ int setup_impl(const Ctx& ctx)
         std::vector<std::string> fresh_conflicts;
         // The pristine path's upstream deletions: files the previous setup
         // held that this fresh setup drops (collected inside do_fresh_setup,
-        // before the workdir it mirrors is removed). U is empty here, so
-        // every collected path is a pure upstream deletion — nothing the
-        // user touched can be in the list.
+        // from the tracked tree — with no workdir to mirror, the routed
+        // Name:-change case included). U is empty here, so every collected
+        // path is a pure upstream deletion — nothing the user touched can
+        // be in the list.
         std::vector<std::string> upstream_deletions;
+        // Residue: when the checkout name changed and BOTH the recorded
+        // checkout and a directory at the new name exist, the new-name
+        // directory is unexplained — stale-rename it (with a warning)
+        // before do_fresh_setup, which would otherwise remove it silently
+        // on its way to the fresh checkout.
+        if (oldpf.name != cur.name && is_dir(old_workdir) &&
+            path_exists(workdir))
+            stale_rename_unexplained_dir(workdir, old_workdir);
         do_fresh_setup(ctx, cur, &fresh_conflicts, Etree, &upstream_deletions);
+        // The recorded checkout was consumed: this setup merged it (it was
+        // pristine) and the fresh tree replaced it at the new name, so the
+        // old-name directory must not linger as junk — remove it, exactly
+        // like the merge path below. Never fires when the name did not
+        // change (old_workdir == workdir then, and do_fresh_setup just
+        // replaced that directory in place).
+        if (path_exists(old_workdir) && old_workdir != workdir) {
+            if (!remove_recursive(old_workdir))
+                die("cannot remove old workdir '" + old_workdir + "'");
+        }
         StatusData sd;
         sd.status = "setup";
         sd.added = old.added;
@@ -3745,7 +4336,11 @@ int setup_impl(const Ctx& ctx)
         }
         sort_unique(&sd.conflicts);
         sd.embedded = cur.raw;
-        write_status(ctx, sd);
+        // Adoption of the current archive (see the fresh path above); the
+        // hash was computed once up front, before the tree builds (the
+        // same-name content-change announcement read it there).
+        sd.archive_hash = adopted_archive_hash;
+        write_status(ctx, sd, true);
         if (!fresh_conflicts.empty()) {
             printf("projeny: re-set up '%s' from '%s' (no local changes) "
                    "with %zu conflict(s):\n",
@@ -3851,12 +4446,26 @@ int setup_impl(const Ctx& ctx)
         }
         upstream_deletions.swap(pure);
     }
+    // Both-exist residue, decided before the recorded checkout is consumed
+    // below: the Name: changed, the checkout the status records still sits
+    // (as a directory) at the old name, and a directory ALSO exists at the
+    // new one. That directory is unexplained residue — it is stale-renamed
+    // with a warning instead of being silently deleted by the replacement
+    // below (when only the recorded checkout exists, the replacement simply
+    // moves into the empty spot; when only the new-name directory exists,
+    // it is the checkout being merged and is replaced as always).
+    bool residue_at_workdir =
+        oldpf.name != cur.name && is_dir(old_workdir) && path_exists(workdir);
     if (path_exists(old_workdir) && old_workdir != workdir) {
         if (!remove_recursive(old_workdir))
             die("cannot remove old workdir '" + old_workdir + "'");
     }
-    if (path_exists(workdir) && !remove_recursive(workdir))
-        die("cannot remove existing workdir '" + workdir + "'");
+    if (path_exists(workdir)) {
+        if (residue_at_workdir)
+            stale_rename_unexplained_dir(workdir, old_workdir);
+        else if (!remove_recursive(workdir))
+            die("cannot remove existing workdir '" + workdir + "'");
+    }
     move_path(Ntree, workdir);
 
     StatusData sd;
@@ -3877,7 +4486,14 @@ int setup_impl(const Ctx& ctx)
     sd.removed = old.removed;
     sd.renamed = old.renamed;
     sd.embedded = cur.raw;
-    write_status(ctx, sd);
+    // The merge adopted the current archive as the new base: record its
+    // content identity and sync the snapshot to it (the merged tree was cut
+    // from exactly these bytes). From here on, commit/add/rm/mv/resolve
+    // carry this hash over instead of ever re-deriving it from the live
+    // archive file. Hashed once up front, before the tree builds (the
+    // same-name content-change announcement read it there).
+    sd.archive_hash = adopted_archive_hash;
+    write_status(ctx, sd, true);
     // The upstream-deletion report comes before whichever summary applies:
     // a real merge, or the untracked-only rider case that must not claim
     // one.
@@ -3957,7 +4573,42 @@ int cmd_commit(const std::string& projeny_arg)
     // Removed entries: file should be gone from workdir (rm deletes it).
     // Tolerate either state; the diff decides.
 
+    // The checked-in archive changed content in place since the last setup
+    // (same name — require_status_matches above already pinned the .projeny
+    // file to the status copy — different bytes than the recorded
+    // Archive-hash): the diff below still uses the RECORDED base, the
+    // snapshot hash-verified against the status's record, so the new
+    // archive's content is never folded into the regenerated patch. Say so
+    // once, before any commit work. Silent when the recorded hash is empty
+    // (a status from before the field existed) or the bytes still match; a
+    // missing live archive has no content story to tell (the recorded-base
+    // resolution below handles it, dying loudly when it must).
+    if (cur.is_archive_based() && !st.archive_hash.empty()) {
+        std::string live_archive = join_path(ctx.pdir, cur.archive);
+        if (path_exists(live_archive) &&
+            status_archive_hash(ctx.pdir, cur) != st.archive_hash)
+            printf("projeny: the checked-in archive '%s' changed content "
+                   "since the last setup; diffing against the base the "
+                   "status records\n",
+                   cur.archive.c_str());
+    }
+
     TempDir tmp(make_scratch(ctx.pdir, ctx.filebase, "commit"));
+    // The diff base is the RECORDED base, not the live archive file: for a
+    // classic Archive: project that means the status's snapshot first,
+    // verified against the Archive-hash the status records (so an in-place
+    // rewritten tarball is never silently adopted as the diff base — commit
+    // keeps working against the old base until a setup adopts the new
+    // archive). URL: projects verify through their own URL: hashes and
+    // keep materialize_archive's talking materialization (the announce
+    // dedup makes the two unpacks report one skip line, as always).
+    auto commit_archive = [&](const std::string& what) {
+        if (cur.is_archive_based())
+            return resolve_status_archive(ctx.pdir, cur, what,
+                                          "conflicted projeny file",
+                                          st.archive_hash);
+        return materialize_archive(ctx.pdir, cur, what);
+    };
     std::string base;
     if (cur.is_projeny_based()) {
         // bar's patch is relative to the base file's FULL committed
@@ -3982,9 +4633,8 @@ int cmd_commit(const std::string& projeny_arg)
             die_projeny_chain_moved("commit", ctx.projeny_arg);
         }
     } else {
-        unpack_single_top(
-            materialize_archive(ctx.pdir, cur, "commit '" + ctx.projeny_arg + "'"),
-            tmp.path, cur.origname);
+        unpack_single_top(commit_archive("commit '" + ctx.projeny_arg + "'"),
+                          tmp.path, cur.origname);
         base = join_path(tmp.path, cur.origname);
     }
     // Binary files travel in the patch as base64 blocks (add/delete/modify),
@@ -4080,9 +4730,7 @@ int cmd_commit(const std::string& projeny_arg)
             }
         } else {
             Etree = build_tree_from_patch(
-                tmpE,
-                materialize_archive(ctx.pdir, cur,
-                                    "commit '" + ctx.projeny_arg + "'"),
+                tmpE, commit_archive("commit '" + ctx.projeny_arg + "'"),
                 cur.origname, cur.name, cur.patch,
                 "patch in '" + ctx.projeny_arg + "'");
         }
@@ -4182,6 +4830,11 @@ int cmd_commit(const std::string& projeny_arg)
     StatusData sd;
     sd.status = "setup";
     sd.embedded = cur.raw;
+    // Commit does not change the base: carry the recorded Archive-hash over
+    // (never re-derive it from the live archive) and skip the snapshot
+    // bookkeeping — re-syncing here would destroy the record of the base
+    // the patch was just diffed against.
+    sd.archive_hash = st.archive_hash;
     write_status(ctx, sd);
     printf("projeny: committed new patch to '%s'\n", ctx.projeny_arg.c_str());
     return 0;
@@ -5111,6 +5764,11 @@ int cmd_rebase(const std::string& projeny_arg,
     StatusData st = require_status_matches(ctx);
     ProjenyFile cur =
         ProjenyFile::parse_bytes(st.embedded, "'" + ctx.projeny_arg + "'");
+    // The archive name this rebase replaces: the header rewrite below
+    // overwrites cur.archive, and the same-name content-change announcement
+    // (once the new tarball is in place) needs the OLD name to detect an
+    // in-place content swap.
+    const std::string old_archive = cur.archive;
     std::string workdir = join_path(ctx.pdir, cur.name);
     if (!is_dir(workdir))
         die("workdir '" + workdir + "' is missing; run setup first");
@@ -5159,6 +5817,15 @@ int cmd_rebase(const std::string& projeny_arg,
     // without destroying anything); when every touched file matches, the
     // mismatch lies entirely outside the patch's file set and the classic
     // refusal stands (reworded, since neither half of the old advice held).
+    //
+    // Both fallback triggers adopt the frozen chain's content without
+    // recorded-hash verification: a chain bottom has no status of its own
+    // in scope, so no Archive-hash check applies anywhere in the walk (the
+    // law is stated at extract_committed_projeny's chain bottom) — lost
+    // chain snapshots plus a same-name-rewritten bottom tarball feed the
+    // merge wrong base content (the README "Chains and rebasing an
+    // upstream link" limitation note; the displacement flags below are
+    // what keeps the adoption visible).
     require_no_conflicts(
         st, "workdir '" + workdir +
                 "' has unresolved conflicts; resolve them before rebasing");
@@ -5470,6 +6137,13 @@ int cmd_rebase(const std::string& projeny_arg,
     std::string new_base;      // the new archive's basename (report + headers)
     std::string verified_data; // URL mode: the verified new tarball's bytes
     std::string new_origname;  // the new base's single top-level directory
+    // Tarball mode: the adopted (copied-in) archive's blake3 hash, computed
+    // once when the tarball lands (before any tree work) — the same-name
+    // content-change announcement reads it and the final status write
+    // reuses it. Empty in the URL: and .projeny forms, whose bases verify
+    // through their own records and leave the status field empty (the
+    // status write then re-derives nothing, exactly as before).
+    std::string new_archive_hash;
     // .projeny mode: the new base file's LIVE bytes and its real path (the
     // chain walk's second step, and the cycle identities' anchor).
     std::string new_projeny_bytes;
@@ -5539,6 +6213,17 @@ int cmd_rebase(const std::string& projeny_arg,
         if (new_base.empty() || new_base.find('/') != std::string::npos)
             die("bad tarball path '" + new_tarball + "'");
 
+        // Validate the new tarball BEFORE anything replaces the checked-in
+        // archive: naming its single top-level directory runs the full
+        // `tar -tf` listing, so a garbage tarball (or one with several
+        // top-level entries) dies here and leaves the checkout's base file
+        // untouched — the status file and the snapshot still record the old
+        // content, and the archive on disk must not be the one thing that
+        // no longer matches them. unpack_single_top below re-checks the
+        // copied file; on the success path this is the same name either
+        // way.
+        new_origname = archive_single_top_name(new_tarball);
+
         // Copy the tarball into pdir if it isn't already there. When the new
         // tarball's basename matches the current Archive but its bytes differ,
         // warn (content changed under a familiar name) and continue with the new
@@ -5556,7 +6241,26 @@ int cmd_rebase(const std::string& projeny_arg,
         }
         if (new_abs != dest_abs)
             copy_file_bytes(new_tarball, dest_archive);
-        new_origname = archive_single_top_name(dest_archive);
+
+        // The adopted archive's content identity, hashed once here (before
+        // any tree work): the same-name content-change announcement below
+        // reads it and the final status write reuses it (the adopted file
+        // is exactly this one — the copy above validated its top-level
+        // directory, and unpack_single_top re-checks it below).
+        new_archive_hash = blake3_file_hash_hex(dest_archive);
+        // Same-name, content-only-changed adoption (see setup_impl): the
+        // rebase replaced the checked-in archive's bytes under the SAME
+        // name the status records, so the final "rebased onto" line alone
+        // cannot tell the reader the base content moved — say so before
+        // any tree work. A renamed archive stays silent ("rebased onto"
+        // names the new file); an empty recorded hash (a URL:- or
+        // Projeny:-based checkout being converted) has nothing to compare.
+        if (!st.archive_hash.empty() && old_archive == new_base &&
+            new_archive_hash != st.archive_hash)
+            printf("projeny: the archive '%s' changed content under the "
+                   "same name since the last setup; this rebase adopts the "
+                   "new content\n",
+                   new_base.c_str());
     }
 
     // Build the new tree: unpack the new base (or extract the .projeny
@@ -6128,7 +6832,16 @@ int cmd_rebase(const std::string& projeny_arg,
     sd.removed = st.removed;
     sd.renamed = st.renamed;
     sd.embedded = cur.raw;
-    write_status(ctx, sd);
+    // The rebase adopted the new base (the checked-in archive after the
+    // validated copy; the URL: and Projeny: forms verify through their own
+    // records and leave the field empty): record its content identity and
+    // sync the snapshot bookkeeping to it. Tarball mode hashed the adopted
+    // archive once up front (the content-change announcement read it
+    // there); the other forms re-derive nothing and keep the empty field.
+    sd.archive_hash = new_archive_hash.empty()
+                          ? status_archive_hash(ctx.pdir, cur)
+                          : new_archive_hash;
+    write_status(ctx, sd, true);
     // The rebased tree's frozen files may have been rewritten by the applier
     // ("now" timestamps): re-stamp them to the refreshed values the new
     // patch carries (the new archive's member mtimes).
@@ -6350,18 +7063,55 @@ LiveDiff compute_live_diff(const std::string& pdir, const StatusData& st,
         std::lock_guard<std::mutex> lk(g_fallback_download_mu);
         migrate_snapshot(archive_path);
         std::string snap = snapshot_path_for(archive_path);
+        // The read-only law: this half never writes the snapshot. When the
+        // status records a base hash, the file used here is verified
+        // against it, and a base neither file holds anymore dies loudly —
+        // the same report resolve_status_archive gives — instead of
+        // silently diffing (and reporting "clean") against rewritten
+        // content. Only a legacy status (no recorded hash) keeps the
+        // old blind-snapshot and copy-on-fallback behaviors.
         if (path_exists(snap)) {
-            archive_path = snap;
-        } else if (path_exists(archive_path)) {
-            // Copy-on-fallback, best effort: status must never hard-fail
-            // just because the snapshot cannot be written.
-            std::string err;
-            if (try_copy_file_bytes(archive_path, snap, &err))
+            if (st.archive_hash.empty()) {
                 archive_path = snap;
-            else
-                warn("could not create snapshot '" + snap +
-                     "' from archive '" + archive_path + "': " + err +
-                     " (continuing)");
+            } else {
+                std::string snap_hash = blake3_file_hash_hex(snap);
+                if (snap_hash == st.archive_hash) {
+                    archive_path = snap;
+                } else if (path_exists(archive_path) &&
+                           blake3_file_hash_hex(archive_path) ==
+                               st.archive_hash) {
+                    // The archive still holds the recorded base: use it
+                    // directly, writing nothing.
+                } else {
+                    die_base_hash_mismatch(
+                        "reconstruct the tree recorded by '" + statusfile +
+                            "'",
+                        archive_path, snap, st.archive_hash, snap_hash,
+                        path_exists(archive_path)
+                            ? blake3_file_hash_hex(archive_path)
+                            : "");
+                }
+            }
+        } else if (path_exists(archive_path)) {
+            if (st.archive_hash.empty()) {
+                // Copy-on-fallback, best effort: status must never hard-fail
+                // just because the snapshot cannot be written.
+                std::string err;
+                if (try_copy_file_bytes(archive_path, snap, &err))
+                    archive_path = snap;
+                else
+                    warn("could not create snapshot '" + snap +
+                         "' from archive '" + archive_path + "': " + err +
+                         " (continuing)");
+            } else if (blake3_file_hash_hex(archive_path) !=
+                       st.archive_hash) {
+                die_base_hash_mismatch(
+                    "reconstruct the tree recorded by '" + statusfile + "'",
+                    archive_path, snap, st.archive_hash, "",
+                    blake3_file_hash_hex(archive_path));
+            }
+            // else: the archive IS the recorded base — use it directly,
+            // writing nothing.
         } else {
             return live;
         }
@@ -6633,8 +7383,12 @@ int cmd_diff_projeny(const std::string& projeny_arg)
             die_projeny_chain_moved("diff", ctx.projeny_arg);
         }
     } else {
+        // Read-only: never write the snapshot; verify the base against the
+        // recorded Archive-hash and die loudly when it is unrecoverable.
         std::string archive_path = resolve_status_archive(
-            ctx.pdir, cur, "diff '" + ctx.projeny_arg + "'");
+            ctx.pdir, cur, "diff '" + ctx.projeny_arg + "'",
+            "conflicted projeny file", st.archive_hash,
+            /*allow_snapshot_write=*/false);
         Etree = build_tree_from_patch(
             tmp, archive_path, cur.origname, cur.name, cur.patch,
             "patch in '" + ctx.projeny_arg + "'");
@@ -9342,10 +10096,14 @@ int cmd_freeze_mtime(const std::string& projeny_arg,
             die_projeny_chain_moved("freeze mtimes in", t.ctx.projeny_arg);
         }
     } else {
+        // Read-only: verify against the recorded Archive-hash and never
+        // write the snapshot.
         std::string archive_path =
             resolve_status_archive(t.ctx.pdir, t.cur,
                                    "freeze mtimes from the archive of '" +
-                                       t.ctx.projeny_arg + "'");
+                                       t.ctx.projeny_arg + "'",
+                                   "conflicted projeny file", t.st.archive_hash,
+                                   /*allow_snapshot_write=*/false);
         unpack_single_top(archive_path, tmp.path, t.cur.origname);
         rawtree = join_path(tmp.path, t.cur.origname);
     }
@@ -9497,9 +10255,20 @@ int cmd_get_attributes(const std::string& projeny_arg,
             die_projeny_chain_moved("get the attributes of", ctx.projeny_arg);
         }
     } else {
+        // Read-only: verify against the recorded Archive-hash and never
+        // write the snapshot. The recorded hash applies only when the live
+        // file IS the status's embedded copy (this command, unlike
+        // commit/freeze-mtime, does not require that match itself); a
+        // drifted file has no known base identity, so the old blind law
+        // applies.
+        std::string attr_hash;
+        if (!st.embedded.empty() && st.embedded == cur.raw)
+            attr_hash = st.archive_hash;
         fresh = build_tree_from_patch(
             tmp, resolve_status_archive(ctx.pdir, cur,
-                                        "get the attributes of '" + pj + "'"),
+                                        "get the attributes of '" + pj + "'",
+                                        "conflicted projeny file", attr_hash,
+                                        /*allow_snapshot_write=*/false),
             cur.origname, cur.name, cur.patch, "patch in '" + pj + "'");
     }
 

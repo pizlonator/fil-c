@@ -187,6 +187,16 @@ struct StatusData {
     std::vector<std::string> removed;
     // Renamed pairs are (src, dst), workdir-relative paths.
     std::vector<std::pair<std::string, std::string>> renamed;
+    // The blake3 hex hash of the checked-in Archive: tarball's bytes the
+    // recorded tree was built from. Written by every setup that adopts an
+    // archive (fresh, adopt, pristine re-setup, merge, the conflicted
+    // merge, rebase) and carried over verbatim by every command that keeps
+    // the recorded base (commit/add/rm/mv/resolve/apply). Empty for URL:-
+    // and Projeny:-based embedded copies (their bases verify through their
+    // own records: the URL: hashes and the frozen base snapshot) and for
+    // status files written before the field existed — in which case every
+    // consumer skips its base verification, exactly as it did before.
+    std::string archive_hash;
     std::string embedded; // verbatim .projeny copy, exactly as stored
 
     static StatusData parse(const std::string& path);
