@@ -2437,9 +2437,13 @@ machine code today:
   scan's always-reject arm. An EXPORTED (`.globl`) label inside a live
   collected block is a clean compile-time rejection at the label's statement:
   "label 'X' is exported (.globl), and exported data objects are not supported
-  on arm64 (extern 'global ptr' access is not supported on arm64)" — exported
-  data needs the GP/GS/getter machinery (x86_64 machine code), and arm64 has
-  no `globalSupport`, so a getter would be unusable; rejection is honest.
+  on arm64 (same-file data object emission is x86_64 machine code; the arm64
+  'global ptr' getter access only reads other modules' globals)" — exported
+  data needs the GP/GS/getter EMISSION machinery (x86_64 machine code — the
+  round-D extern-getter access only CALLS another module's
+  `pizlonated_<sym>`; the arm64 glue emits no DO/GP/GS/getter for this
+  module's own data), so a getter for this module's own exported object
+  would be unusable; rejection is honest.
   Every arm64 desc is readonly and unexported, so the glue emits only the DO
   itself (dataobject.luau, the shared emission both backends use): a
   statically laid-out header makes the access checks work with no runtime
@@ -2470,12 +2474,18 @@ machine code today:
   exported-label rejection above); `adr xN, sym` (ALWAYS — even to a collected
   object: ADR's PC-relative span cannot reach the data-object symbol sarcasm
   emits for the payload base); a lone `adrp` with no immediately-following
-  matching `add :lo12:`; `ldr xN, sym` literal pools; a `:got:` relocation;
-  a `:lo12:` symbol folded into a memory operand (`ldr x0, [x1, :lo12:sym]` —
-  the checked address would not match the accessed address); and extern
-  `#! global ptr` (arm64 has no `globalSupport`, so the annotation stays an
-  unrecognized-annotation rejection). `.quad sym` pointer initializers reject
-  through the collector's symbolic-initializer rule on both arches.
+  matching `add :lo12:` (and no `#! global ptr` annotation on an extern
+  target — round D admits the annotated extern-getter adrp, seeding the
+  destination web as a pointer via the cross-module getter contract);
+  `ldr xN, sym` literal pools; a `:got:` relocation; and a `:lo12:` symbol
+  folded into a memory operand (`ldr x0, [x1, :lo12:sym]`) EXCEPT the
+  matching `[xD, #:lo12:sym]` access whose base carries a `#! global ptr`
+  getter web (the getter returns the object's exact payload address —
+  page(sym) + lo12(sym) — so the matching index strips to a plain `[base]`
+  access that checks correctly; any OTHER symbolic index, a nonzero numeric
+  offset, or writeback on a getter web rejects, since the getter provides
+  the object's exact address, not its page). `.quad sym` pointer initializers
+  reject through the collector's symbolic-initializer rule on both arches.
 - **Reference recording.** The driver's `referenced` set records both the full
   symbolic text and its base name, so a table referenced only through
   `:lo12:sym+K` stays live (previously the `+K` suffix made the reference
@@ -2524,7 +2534,7 @@ machine code today:
   fragments make their calls with rsp exactly as found (`_init`'s crti
   prologue leaves rsp 16-aligned at fragment entry).
 
-## Local subroutines (x86_64)
+## Local subroutines (x86_64 and arm64)
 
 OpenSSL's perlasm calls file-local subroutines with custom caller/callee
 register conventions (`call _aesni_encrypt2` on a non-`.globl`, non-signature
@@ -2550,8 +2560,15 @@ ret exemptions), and the transform (retaddr temps, emission, flag treatment).
   for an uncalled `.type` function (`.globl` no-signature always errors), the
   unannotated-call rejection for anything else, and the top-level scan for
   uncalled regions. `#! local` on a call that does not resolve to a local
-  subroutine is a compile error. On arm64 a discovered local subroutine is a
-  clean "not yet supported" error.
+  subroutine is a compile error. BOTH architectures claim regions, alias
+  entries (the entry-adjacent whole-body shape — aesv8-armx's
+  `bl .Lenc_key` naming the second label at `aes_v8_set_encrypt_key:`) and
+  mid-body labels of signatured functions; the claims are arch-agnostic
+  except for the region walk's branch shapes (arm64 `b`/`b.cond`/`cbz`/`tbz`
+  vs the x86 jmp/jcc/loop families — the reachable-clone-range walk runs on
+  raw source statements, before classify) and the mid-body-clone
+  frame-touching test (arm64: any sp/x29 operand; x86: push/pop/enter/leave
+  or an rsp/rbp operand).
 - **Validation at discovery.** Recursion (direct or mutual) is rejected — the
   local-call graph must be acyclic (each clone's continuations are fixed at
   compile time, so a re-entrant activation could never find its inner
@@ -2643,6 +2660,55 @@ ret exemptions), and the transform (retaddr temps, emission, flag treatment).
 - **Pollchecks.** A clone's ret edge to an earlier continuation is a back
   edge, so the continuation gets a pollcheck — sound (that IS the loop back
   edge for a call inside a loop) at a minor cost on non-loop callsites.
+- **The arm64 half.** `bl` pushes no return-address word (it rides x30, which
+  the callee's prologue saves like any callee-saved register), so the clone
+  model needs NO +8 bias: clone sp-relative accesses key depth-normally into
+  the caller's coordinate space, and the clone's OWN prologue (`stp
+  x29,x30,[sp,#-N]!` / `sub sp`) is mid-body sp movement the round-3 CFG
+  depth fixpoint models exactly. Per-arch pieces:
+  - **classify (arm64_isa).** The same mark arms as x86_64: a marked
+    localCall classifies as `branch` to the clone entry, a marked localRet as
+    `branch` to the continuations — so validateBody, the lift's
+    reaching-definitions, DCE and regalloc's buildCFG all see the true flow.
+  - **Depth/anchor integration (arm64_frame.computeDepths).** A marked local
+    ret resumes its continuations with the CLONE ENTRY's depth AND
+    frame-pointer anchor — the arm64 analog of the x86 local-ret state
+    override (the clone's own frame machinery — its stp/ldr pair, its sub/add,
+    its own x29 establishment — is dropped exactly like a top-level frame, so
+    the real sp never moved inside the clone and the continuation executes at
+    the callsite's depth with the caller's anchor). The clone entry's state
+    always exists by the time the ret is processed (the ret is reachable only
+    through the clone-internal flow), and the fixpoint re-enqueues a clone's
+    rets whenever the entry's anchor state is joined/poisoned.
+  - **In-clone fp-pop provenance (arm64_frame.analyzeFrame).** A clone's
+    mirrored epilogue pop (`ldr x29,[sp],#imm`) cannot satisfy the
+    top-level "sp returns to entry sp" condition — inside a clone the pop
+    returns sp to the CALLSITE's depth. The provenance pass accepts the
+    clone-shaped variant (the pop's immediate equals its depth minus the
+    clone entry's depth) with the matching push REQUIRED to live in the same
+    clone; the aesv8 shape (each caller's whole-body clone of
+    set_encrypt_key, whose own epilogue pop rides the caller's clone) keys on
+    it.
+  - **Emission.** Callsite: materialize the continuation address into the
+    clone's shared retaddr temp with adrp+add :lo12: (`cg.leaSymAddr`, the
+    arm64 `leaSymAddr` hook — x86_64's is the rip-relative lea) only when the
+    clone has MORE THAN ONE continuation (a single-continuation clone
+    dispatches with a plain `b` and never reads the temp), then `b entry`.
+    Clone ret: the compare-chain dispatch (`leaAdrpLo12` of each continuation
+    into a fresh scratch, `cmp` + `b.eq`, final `jmp` on the last) — the same
+    structure as x86's lea/cmpq/je chain, over the same never-a-pointer
+    retaddr web.
+  - **Frame-touching mid-body clones.** The arm64 rejection mirrors x86's:
+    a mid-body clone whose range touches the frame at all (any sp/x29
+    register or memory operand — the dropped prologue/epilogue writeback
+    forms carry an sp base) may only be called directly from its owner.
+  - **Tail joins.** Still x86_64-only (arm64 cross-function jumps —
+    annotated or not — keep their rejections), so an arm64 branch out of a
+    clone range keeps the clean "leaves the subroutine" error.
+  - The `KeccakF1600_int` shape (the sub stores into the CALLER's frame
+    above its sp — `stp x28,x30,[sp,#16]`, "32 bytes on top are mine")
+    needs nothing special: the clone executes at the callsite's depth, so the
+    sub's stores and the caller's reads key to the SAME slot webs.
 
 ## Cross-function jumps (x86_64)
 
@@ -3142,3 +3208,214 @@ time. Extension-dependent tests carry manifest keys (`needsAVX512`,
 `needsARMCrypto`, `needsLSE`, `needsFP16`) probed at startup and skip cleanly
 when the hardware lacks the feature. Transform output is deterministic across
 processes (see the determinism invariant in the transform section).
+
+### The golden-master sweep (committed script)
+
+`projects/sarcasm/sarcasm-golden-sweep.sh` is the explicit, committed
+verification step for shared-code changes. It builds the GOLDEN sarcasm from
+`git show HEAD:projects/sarcasm/sarcasm/*.luau` into a scratch prefix
+(symlinking the already-built `pizfix/bin/minilute` to satisfy install.sh's
+launcher shebang) and sweeps EVERY `filc/tests/*/*.s` input — all of
+`filc/tests`, not just the `sarcasm-*/` directories (1491 inputs today) —
+through BOTH the golden and the currently installed sarcasm (`pizfix/bin/sarcasm`),
+with BOTH `--x86_64` and `--arm64`, in `-S` (no-assemble) mode, so it runs on
+any host. For every input it compares exit code + stdout + stderr + emitted
+output bytes DIRECTLY, golden-vs-current (no set-identity shortcuts), and
+reports total comparisons, identical count, and every differing input with a
+one-line reason. It exits nonzero if ANY x86_64-arch diff exists — that is the
+hard invariant — and prints the arm64 diffs for human review (arm64 diffs are
+the arm64 port's disclosed per-round output changes). Options: `--arch
+x86_64|arm64|both`, `--scratch <dir>` (default /tmp), `--jobs <n>`, `--quiet`,
+`--keep`; per-input scratch is cleaned as it goes. The full two-arch sweep is
+2 × 1491 comparisons (≈ 6000 sarcasm invocations; ~4 minutes at `--jobs 8`).
+
+**Methodology rule:** the golden-master sweep compares OUTPUTS DIRECTLY against
+HEAD over the full corpus — diff-set identity between variants is NOT a
+substitute (the round-5 PTR_ALU regression shipped through a set-identity
+check: the round's hoist of ptrflow.luau's propagation list into a shared
+`PTR_ALU` table dropped `lea`, 32 pre-existing x86 tests fell to fail-closed
+traps, and the diff SET still matched because both variants were diffed
+against the same shifted baseline; the direct-output sweep catches it — 32
+x86_64 `output-bytes` diffs pre-fix, zero post-fix).
+
+## The OpenSSL 4 arm64 port (sarcastic-openssl4)
+
+`build_sarcastic_openssl4.sh` builds OpenSSL 4.0.3 (the `sarcastic-openssl4`
+projeny checkout) on BOTH x86_64 and aarch64 with assembly enabled: the
+perlasm generators emit sarcasm annotations (gated on `SARCASM=1` in the
+environment) and Fil-C clang assembles the generated `.s`/`.S` files with
+sarcasm. This section is the arm64 port's per-file handoff worklist and the
+feature inventory the port consumed; the x86_64 shapes live in the sections
+above (mont5's `$FR` frame, the rep/`x86_64` cross-function-jump machinery).
+
+### The x86_64 preservation note
+
+The x86_64 sarcasm codegen was verified UNCHANGED by golden-master sweeps over
+the full test corpus (all `filc/tests/*/*.s` inputs — 1491 today; the
+committed script is `projects/sarcasm/sarcasm-golden-sweep.sh`) in every
+round that touched shared code — zero x86_64 output diffs in every sweep —
+while actual x86_64 *execution* of the sarcastic OpenSSL build was not run in
+the arm64-port session (its container is aarch64). The x86_64 flow's
+correctness therefore rests on the zero-diff sweeps plus the unchanged
+x86_64-specific paths (every `global ptr`/`funcref`/cross-function feature
+this port touched is gated behind the arm64 backend hooks or `SARCASM=1`).
+
+### The 24 arm64 `.S` files: status
+
+Every arm64 assembly file OpenSSL 4.0.3 builds on linux-aarch64 (the
+`GENERATE[...]=asm/*.pl` set; the `.S` list under `crypto/` in a completed
+build), with the sarcasm state after the arm64 port:
+
+| file | status | notes |
+|------|--------|-------|
+| `crypto/aes/aesv8-armx.S` | compiling | the localcall clone machinery carries `aesv8_set_enc_key`'s whole-body clones |
+| `crypto/aes/aes-sha1-armv8.S` | compiling | multi-block AES+SHA1 stitch |
+| `crypto/aes/aes-sha256-armv8.S` | compiling | " |
+| `crypto/aes/aes-sha512-armv8.S` | compiling | " |
+| `crypto/aes/bsaes-armv8.S` | compiling | `__END__` template substitutions under SARCASM (see below) |
+| `crypto/aes/vpaes-armv8.S` | compiling | |
+| `crypto/arm64cpuid.S` | compiling | `CRYPTO_memcmp`'s 16-byte fast path got a SARCASM alignment guard (below) |
+| `crypto/bn/armv8-mont.S` | compiling | dispatcher CALL shims + the GC-`.alloca` tp[] regions + the region-relative sliding-window bound (below) |
+| `crypto/chacha/chacha-armv8.S` | compiling | dispatcher CALL shims; misaligned buffers route to the scalar path (below) |
+| `crypto/ec/ecp_nistz256-armv8.S` | compiling | the largest file (~815 KB generated) |
+| `crypto/ec/ecp_sm2p256-armv8.S` | compiling | macro-expanded `ONE`/`xMOD` shapes |
+| `crypto/md5/md5-aarch64.S` | compiling | |
+| `crypto/modes/aes-gcm-armv8_64.S` | compiling | |
+| `crypto/modes/aes-gcm-armv8-unroll8_64.S` | compiling | the EOR3 unroll8 shape; `.alloca` round-key treatment |
+| `crypto/modes/ghashv8-armx.S` | compiling | |
+| `crypto/poly1305/poly1305-armv8.S` | compiling | funcref pairs, the cross-function dispatch shims (below), 8-byte-granular message/MAC accesses (below) |
+| `crypto/sha/keccak1600-armv8.S` | compiling | the KeccakF1600_int local-call clone shape |
+| `crypto/sha/sha1-armv8.S` | compiling | |
+| `crypto/sha/sha256-armv8.S` | compiling | |
+| `crypto/sha/sha512-armv8.S` | compiling | the mid-body `blr`-into-own-block dispatch shape |
+| `crypto/sm3/sm3-armv8.S` | compiling | |
+| `crypto/sm4/sm4-armv8.S` | compiling | |
+| `crypto/sm4/vpsm4-armv8.S` | compiling | the 12-push writeback walk restructured under SARCASM (below) |
+| `crypto/sm4/vpsm4_ex-armv8.S` | compiling | " plus the `.rodata` consts split |
+
+Excluded by design (SVE — sanctioned path exclusion, not a C fallback: the
+NEON paths still run, and SVE ChaCha20/Poly1305 are constant-time-equivalent
+to the NEON paths that remain; the Fil-C build never advertises the SVE/SVE2
+bits — see the `__FILC__` gates in `crypto/armcap.c`):
+
+| file | status | notes |
+|------|--------|-------|
+| `crypto/chacha/chacha-armv8-sve.S` | excluded (SVE) | SVE vector state is not representable; `crypto/chacha/build.info` drops it under `SARCASM` |
+| `crypto/poly1305/poly1305-armv9-sve2.S` | excluded (SVE) | " plus the SVE2 vector-length probe in `armcap.c`/`arm64cpuid.pl` is `__FILC__`-gated off |
+
+Remaining walls (none block the build; each is a fail-closed compile-time
+rejection today): SVE/SVE2 vector state (the excluded files above); arm64
+`adr` to a data object (its PC-relative span cannot reach the data-object
+symbol sarcasm emits); register-valued `add x29, sp, <reg>` establishments;
+x29-relative accesses after a proven fp-restore pop (the POPPED anchor state,
+below).
+
+### The features the arm64 port added (with the formulas)
+
+The port consumed the shared machinery documented in the sections above
+(sig-encoded fast-CC calls, the `.alloca` GC regions with the
+`fpAnchorCoord`/depth keying, localcall clones, pointer-flow webs) and added
+these arm64-specific pieces (each pinned by `filc/tests/sarcasm-*-arm`
+tests):
+
+- **Cross-function dispatch shims** (`bn/armv8-mont.pl`, `chacha/armv8.pl`,
+  `poly1305/armv8.pl`, `sha512-armv8.pl`): upstream perlasm tail-branches
+  between functions (`b.eq __bn_sqr8x_mont`, `cbz ...,poly1305_emit`,
+  `b.ne .LChaCha20_neon`) are not modeled; the SARCASM hunks invert the
+  branch into a full-CC CALL of the same-file sibling with its signature
+  (`bl __bn_sqr8x_mont ;! int(ptr,ptr,ptr,ptr,ptr,int)`) returning through a
+  frame-saved link register. Semantics-preserving shapes only: poly1305's
+  NEON dispatch falls into the NEON body when the state flag is set, so the
+  shim keeps `.Lblocks_neon`/`.Lblocks_neon_emit` reachable BEFORE the scalar
+  CALL shim (`cbz $is_base2_26,.Lsarc_to_scalar; b .Lblocks_neon` — the
+  `.Lsarc_to_emit` label sits AFTER the NEON emit body, or a NEON-path base-2^26
+  state would be consumed by the scalar body as base 2^64).
+- **The GC-`.alloca` tp[] regions** (`armv8-mont.pl`, `x86_64-mont.pl`'s
+  `$FR` treatment): upstream lowers sp with `sub tp,sp,#16*num; mov sp,tp`;
+  under SARCASM the scratch becomes
+  `.alloca x17,#16,$TPs` (x17 = 16*num + 256 slack, a pseudo register base)
+  and every tp[] access the body spelled against the moved sp rides the base
+  with the SAME offsets. The sliding reduction window's bound is
+  **region-relative**: upstream compares the window cursor against x29 (the
+  frame bottom — the sp-relative alloca made the region end exactly there);
+  the GC region does not, so the bound is `cmp $cnt,($TPs + 2*$num)` — the
+  algorithmic top, base+16*num, the same geometry upstream keyed (the window
+  slides the same number of steps and the result is unchanged).
+- **Natural-alignment routing** (`arm64cpuid.pl`, `poly1305-armv8.pl`,
+  `chacha/armv8.pl`): sarcasm's arm64 access model demands natural alignment
+  for accesses WIDER than 8 bytes (16/32-byte ldp/stp/ld1/st1 pairs and
+  vectors check `ptr % 8 == 0`) while ≤8-byte scalar accesses are
+  alignment-free — mirroring what pizlonated clang itself emits. Upstream
+  arm64 asm relies on the hardware's unaligned-load support; the port routes
+  user-buffer accesses (whose alignment the ABI does not guarantee — GCM
+  tags, Poly1305 MACs and messages, ChaCha20 keystream inputs/outputs at
+  arbitrary TLS record offsets) to alignment-free forms: `CRYPTO_memcmp`'s
+  len==16 `ldp` fast path guards with `tst x0,#7`/`tst x1,#7` and falls back
+  to the byte loop; poly1305's message loads spell two 8-byte `ldr`s instead
+  of each `ldp` pair and its 16-byte MAC store spells two `str`s instead of
+  the `stp`; ChaCha20's two dispatchers route misaligned in/out buffers to
+  the scalar path, whose `ldp`/`stp` quad spells 8-byte `ldr`/`str` pairs.
+  Same bytes, same order, identical arithmetic.
+- **The `.arch` extension list** (`arm64cpuid.pl`): the crypto-extension
+  mnemonics the default build hand-encodes as `.inst` words are spelled as
+  real mnemonics under SARCASM, so `.arch armv8-a+crypto+sm4+sha3` names the
+  extensions GNU as gates (SM3 shares the sm4 feature bit).
+- **`adrp+add :lo12:` same-file data pairs** (the codegen's `matchAdrpGlobalPair`
+  admission): an `adrp xA, sym` immediately followed by the matching
+  `add xD, xA, #:lo12:sym` whose symbol is a same-file READONLY data object
+  lowers verbatim with a synthesized `adrp/add :lo12:.Lglobalbase_<sym>`
+  defining the capability lower — the arm64 shape of x86_64's global lea.
+- **The `#! global ptr` getter** (arm64 form): `adrp xD, sym ;! global ptr`
+  materializes the EXTERN global's flight pointer through its getter
+  (`pizlonated_<sym>`; x0=intval, x1=lower) and seeds the destination web as
+  a pointer; the following `[xD, #:lo12:sym]` access rides it (the transform
+  strips the matching `:lo12:` index — page(sym) + lo12(sym) is exactly the
+  payload address the getter returns). A same-file DATA object is a conflict
+  (the pair machinery owns it), a body-local code label is not a global, and
+  a same-file FUNCTION is a clean compile-time rejection: the getter exists
+  for every function and would hand the body the function OBJECT pointer,
+  which the following access would read as data (`#! funcref` + the
+  flight-pointer pair is the spelling for function addresses).
+- **The fp-anchor coordinate** (see "The x29 frame-slot keying rule" above):
+  `fpAnchorCoord = frameSize - establishmentDepth + delta`, keyed
+  per-statement by the CFG fixpoint. The port's consumers: x29 frame-slot
+  accesses, the region redirect's `stackOff` normalization, `.alloca`
+  spill-slot operands, and the fast-CC stack-argument bands. The negative
+  `add sp, x29, #imm` restore form is handled by the same algebra as the
+  positive one: the post-restore depth is `frameSize - fpAnchorCoord - imm`,
+  so `#-16` lands 16 bytes BELOW the anchor's byte (depth anchor+16) —
+  verified by the aliasing probes in `sarcasm-fp-reset-add-neg-arm` (store
+  via the post-reset `[sp]`, reload via `[x29, #-16]`, and vice versa, with
+  distinct neighbor values in the adjacent slots).
+- **The fp-restore pop provenance + the POPPED anchor** (`arm64_frame.luau`):
+  the single-register pop `ldr x29,[sp],#imm` is accepted only in its
+  mirrored-epilogue shape (an earlier push whose saved slot the pop's depth
+  provably matches). After a proven pop the anchor enters the POPPED state:
+  the modeled x29 still keys the body's own byte, but the HARDWARE x29 holds
+  the CALLER's frame pointer, so every later x29-relative access and address
+  derivation rejects fail-closed ("the pop restored the CALLER's frame
+  pointer into the hardware x29, so the frame slot this access names is in
+  the caller's frame") — re-establish x29 with `mov x29, sp` if the body
+  needs a frame base after the pop. POPPED is absorbing under CFG joins
+  (one path popped ⇒ the merge popped), and a later `mov x29, sp` /
+  `add x29, sp, #imm` establishment overrides it. The proven shapes
+  (`sarcasm-fp-pop-arm`) all `ret` right after the pop and are unaffected.
+
+### Verification status (arm64)
+
+- `filc/run-tests -f sarcasm` — SUCCESS (the whole suite; the arm64 corpus is
+  285 `sarcasm-*-arm` directories — 27 of them added by the port, plus three
+  arm64-only `sarcasm-reject-global-arm-*` reject tests).
+- The golden-master sweep over all 1491 `filc/tests/*/*.s` inputs (the
+  committed script `projects/sarcasm/sarcasm-golden-sweep.sh`; see the
+  verification section) — zero x86_64 diffs in every round that touched shared
+  code (see the preservation note above). The sweep compares OUTPUTS DIRECTLY
+  against HEAD over the full corpus; diff-set identity between variants is NOT
+  a substitute (the round-5 PTR_ALU regression shipped through a set-identity
+  check).
+- `build_sarcastic_openssl4.sh` on aarch64: Configure → `make` (all 24 arm64
+  `.S` objects + libcrypto/libssl) → `HARNESS_JOBS=8 make test` —
+  **366 recipe files, 4407 tests, all passing** (`Result: PASS`), including
+  the full TLS 1.3/QUIC/DTLS/ECH suites, `30-test_evp.t`, `80-test_ssl_old.t`
+  and the RSA/DSA/ECDSA speed paths through `bn_mul_mont`'s squaring
+  reduction.

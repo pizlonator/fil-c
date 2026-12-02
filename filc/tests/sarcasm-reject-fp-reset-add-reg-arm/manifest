@@ -1,0 +1,7 @@
+return:
+  compileFailure
+only-on-platform:
+  aarch64
+output-includes:
+  - "sp restore from x29 with a register-valued offset"
+  - "rsetreg.s:15:"

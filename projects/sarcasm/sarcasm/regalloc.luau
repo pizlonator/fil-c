@@ -248,6 +248,7 @@ function regalloc.color(insns, temps, opts)
 		end
 	end
 
+
 	-- Build moves + interference from liveness.
 	for i, ins in insns do
 		local live = newSet()

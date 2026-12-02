@@ -369,17 +369,116 @@ function glue.originName(funcName: string): string
 	return ".Lfilc_origin_" .. funcName
 end
 
--- Same-file data objects (arm64): readonly LOCAL ro-section blocks only (see
--- collectData in sarcasm.luau and DESIGN.md's arm64 global-variables section).
--- Every arm64 DO is readonly and unexported — exported labels in a live block
--- reject cleanly at collection time, and writable sections are never collected —
--- so unlike x86_64 there is no GP flight-pointer cache, no GS slow-init function
--- and no getter: the DO alone is emitted, exactly like x86_64's readonly local
--- data (a statically laid-out header makes the access checks work with no
--- runtime registration).
+-- Same-file data objects (arm64): readonly ro-section blocks (see collectData
+-- in sarcasm.luau and DESIGN.md's arm64 global-variables section), including
+-- EXPORTED (.globl) labels. Every arm64 DO is readonly — writable sections are
+-- never collected — so a locally-referenced DO emits alone (a statically
+-- laid-out header makes the access checks work with no runtime registration),
+-- while an EXPORTED DO additionally emits the GP flight-pointer cache, the GS
+-- slow-init function and the `pizlonated_<sym>` getter (the round-F arm64 port
+-- of x86_64_glue's exported-data shapes — the contracts verified against
+-- libpas's filc_global_initialization_start/end: start(my_thread, origin, gp,
+-- object) returns true when the caller must run end(my_thread); the getter
+-- returns the GP's (intval, lower) once populated, materializing the payload
+-- address after the slow-init call, exactly the x86 getter's structure).
+
+local dataobject = require("./dataobject")
+
+local function emitDataGP(out, doRec)
+	table.insert(out, "\t.type\t" .. doRec.gpSym .. ",@object")
+	table.insert(out, "\t.local\t" .. doRec.gpSym)
+	table.insert(out, "\t.comm\t" .. doRec.gpSym .. ",16,16")
+end
+
+local function emitDataSlowInit(out, doRec)
+	local gsSym, gpSym, doSym = doRec.gsSym, doRec.gpSym, doRec.doSym
+	local initL = gsSym .. "_init"
+	local objAddr = doSym .. (doRec.pad > 0 and ("+" .. tostring(doRec.pad)) or "")
+	table.insert(out, "\t.text")
+	table.insert(out, "\t.p2align\t4")
+	table.insert(out, "\t.type\t" .. gsSym .. ",@function")
+	table.insert(out, gsSym .. ":")
+	table.insert(out, "\tstp\tx29, x30, [sp, #-32]!")
+	table.insert(out, "\tstp\tx19, x20, [sp, #16]")
+	table.insert(out, "\tmov\tx19, x0")
+	table.insert(out, "\tadrp\tx2, " .. gpSym)
+	table.insert(out, "\tadd\tx2, x2, :lo12:" .. gpSym)
+	table.insert(out, "\tadrp\tx3, " .. objAddr)
+	table.insert(out, "\tadd\tx3, x3, :lo12:" .. objAddr)
+	table.insert(out, "\tbl\tfilc_global_initialization_start")
+	table.insert(out, "\ttbnz\tw0, #0, " .. initL)
+	table.insert(out, "\tldp\tx19, x20, [sp, #16]")
+	table.insert(out, "\tldp\tx29, x30, [sp], #32")
+	table.insert(out, "\tret")
+	table.insert(out, initL .. ":")
+	table.insert(out, "\tmov\tx0, x19")
+	table.insert(out, "\tbl\tfilc_global_initialization_end")
+	table.insert(out, "\tldp\tx19, x20, [sp, #16]")
+	table.insert(out, "\tldp\tx29, x30, [sp], #32")
+	table.insert(out, "\tret")
+	table.insert(out, "\t.size\t" .. gsSym .. ", .-" .. gsSym)
+	table.insert(out, "")
+end
+
+local function emitDataGetter(out, doRec, sym)
+	local gpSym, gsSym, doSym = doRec.gpSym, doRec.gsSym, doRec.doSym
+	local slowL = ".Lglobalgetter_slow_" .. sym
+	local payloadAddr = doSym .. "+" .. tostring(doRec.pad + 16)
+	table.insert(out, "\t.text")
+	if doRec.hidden then table.insert(out, "\t.hidden\tpizlonated_" .. sym) end
+	table.insert(out, "\t.globl\tpizlonated_" .. sym)
+	table.insert(out, "\t.p2align\t4")
+	table.insert(out, "\t.type\tpizlonated_" .. sym .. ",@function")
+	table.insert(out, "pizlonated_" .. sym .. ":")
+	-- Save lr: the slow path's GS call clobbers it (arm64 returns through x30,
+	-- while the x86 getter's return address lives on the stack, so its shape
+	-- needs no save).
+	table.insert(out, "\tstp\tx30, xzr, [sp, #-16]!")
+	table.insert(out, "\tadrp\tx8, " .. gpSym)
+	table.insert(out, "\tadd\tx8, x8, :lo12:" .. gpSym)
+	table.insert(out, "\tldr\tx9, [x8]")
+	table.insert(out, "\tldr\tx10, [x8, #8]")
+	table.insert(out, "\tcmp\tx9, #0")
+	table.insert(out, "\tcset\tx11, eq")
+	table.insert(out, "\tcmp\tx10, #0")
+	table.insert(out, "\tcset\tx12, eq")
+	table.insert(out, "\torr\tx11, x11, x12")
+	table.insert(out, "\tcbnz\tx11, " .. slowL)
+	table.insert(out, "\tmov\tx0, x9")
+	table.insert(out, "\tmov\tx1, x10")
+	table.insert(out, "\tldp\tx30, xzr, [sp], #16")
+	table.insert(out, "\tret")
+	table.insert(out, slowL .. ":")
+	-- x0 still holds the caller's myth (the loads went to x9/x10) and x1 still
+	-- holds the caller's origin, exactly the x86 getter's rdi/rsi contract.
+	table.insert(out, "\tbl\t" .. gsSym)
+	table.insert(out, "\tadrp\tx0, " .. payloadAddr)
+	table.insert(out, "\tadd\tx0, x0, :lo12:" .. payloadAddr)
+	table.insert(out, "\tmov\tx1, x0")
+	table.insert(out, "\tldp\tx30, xzr, [sp], #16")
+	table.insert(out, "\tret")
+	table.insert(out, "\t.size\tpizlonated_" .. sym .. ", .-pizlonated_" .. sym)
+	table.insert(out, "")
+	-- unsafe-export alias: the plain name addresses the payload (so yolo code
+	-- and other modules' references resolve), exactly FilPizlonator's
+	-- `.filc_unsafe_export` shape.
+	if doRec.hidden then table.insert(out, "\t.hidden\t" .. sym) end
+	table.insert(out, "\t.globl\t" .. sym)
+	table.insert(out, ".set " .. sym .. ", " .. payloadAddr)
+	table.insert(out, "")
+end
+
 function glue.dataGlobals(out, dos)
 	for _, doRec in dos do
 		dataobject.emitDataObject(out, doRec)
+		-- Exported DOs need registration (their getter goes through the GP/GS
+		-- contract); locally-referenced readonly DOs never hold a
+		-- capability-tracked pointer, so they emit only the DO.
+		if doRec.exportedSym then
+			emitDataGP(out, doRec)
+			emitDataSlowInit(out, doRec)
+			emitDataGetter(out, doRec, doRec.exportedSym)
+		end
 	end
 end
 
@@ -551,7 +650,14 @@ function glue.callsiteThunk(out, callee: string, sigDesc)
 			if args[k].lo then e("\tmov\tx" .. loLoc[k].reg .. ", x" .. args[k].lo) end
 			-- stack-resident words flow through in place: the tail call restores
 			-- sp to the thunk's entry sp (and the incoming words above it)
-			-- exactly as the caller left them.
+			-- exactly as the caller left them. A callee whose entry reads its
+			-- own incoming stack words through ITS frame layout (the sarcasm
+			-- entry's [sp, #total + 8*w] loads) re-reads them there — the
+			-- frame layout is the callee's own, so the words land in exactly
+			-- the callee's modeled band; but a callee that re-marshals ITS
+			-- own outgoing window from a misread incoming band propagates
+			-- garbage — the arm64 total IS the push (the prologue's single
+			-- sub), so the band offsets line up by construction.
 		end
 	end
 	for i, r in saved do e("\tldr\tx" .. r .. ", [sp, #" .. (8 * i) .. "]") end

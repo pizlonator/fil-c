@@ -61,8 +61,14 @@ set -x
 
 ./build_zunsafe_openssl3.sh
 
+# The sarcastic OpenSSL 3 build stays x86_64-only: its padlock engine's
+# rep-movsq/xcrypt implicit-memory instructions are unmodelable in sarcasm and
+# the x86_64 file set has no arm64 counterpart.  The sarcastic OpenSSL 4 build
+# runs on both architectures: the arm64 perlasm generators carry their own
+# SARCASM=1 hunks (see the aarch64 section of projects/sarcasm/DESIGN.md), and
+# the aarch64 build/tests are validated by build_sarcastic_openssl4.sh itself.
 if test $ARCH = x86_64
 then
     ./build_sarcastic_openssl3.sh
-    ./build_sarcastic_openssl4.sh
 fi
+./build_sarcastic_openssl4.sh

@@ -1,18 +1,26 @@
-// The join at .L2 merges x3's two defs into one register web, but the defs copy
-// from two different pointer origins (x0 vs x1). One temp cannot carry two
-// capabilities, so pointer-flow analysis never converges and sarcasm must reject
-// this cleanly: "pointer-flow analysis does not converge: ...".
+// Two saves capture capabilities from two different pointer origins (the two
+// pointer args, each seeded with its own lower). Two restores re-attach them
+// onto the SAME register web: the two defs of x10 join at .Lend (the return
+// keeps the join live) and both copy from x8, so the web's natural inflow
+// agrees and phase 1 converges without widening. Phase 2 then pins that joined
+// web to BOTH frozen snapshots: restore-a's assignment (arg 0's lower) and
+// restore-b's (arg 1's lower) fight forever -- one web cannot carry two
+// capabilities, and the widening cannot unify it (restore assignments write
+// the pinned web's lower directly, so the web never widens): pointer-flow
+// analysis does not converge.
 	.text
 	.global	f
 	.type	f, %function
-f:                              ;! void(ptr, ptr)
-	ldr	x2, [x0]        // scalar condition (plain load, not a pointer source)
-	cbz	x2, .L1
-	mov	x3, x0
-	b	.L2
-.L1:
-	mov	x3, x1
-.L2:
-	str	x0, [x3]        ;! store ptr
+f:                              ;! long(ptr, ptr, long)
+	mov	x8, x0  //! save capability (a)
+	mov	x9, x1  //! save capability (b)
+	cbz	x2, .Lelse
+	mov	x10, x8 //! restore capability (a)
+	b	.Lend
+.Lelse:
+	mov	x10, x8 //! restore capability (b)
+.Lend:
+	mov	x0, x10
 	ret
 	.size	f, .-f
+	.section	.note.GNU-stack,"",@progbits

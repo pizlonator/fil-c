@@ -146,6 +146,9 @@ function ptrflow.analyze(lf, seeds, allocTemp, opts)
 	local widen = opts.widenSwaps and true or false
 	local dynamic = {}        -- web -> true once widened to a lockstep lower
 	local dynSrc = {}         -- node -> { [defWeb] = sourceWeb } for dynamic defs
+	local dynamicOldLower = {} -- defWeb -> its pre-widening lower temp (the first
+	                          -- pointer origin's; the csel lockstep copy selects
+	                          -- between this and the merged source's lower)
 	local capShot = {}        -- save var -> { web, lo }: the frozen snapshot (phase 2)
 	-- Killed webs (sticky scalars). A shift/rotate result is NEVER a pointer:
 	-- shifting an address destroys its meaning, so the destination web is
@@ -287,6 +290,40 @@ function ptrflow.analyze(lf, seeds, allocTemp, opts)
 	-- as do seeded address materializations like global leas; loads and other
 	-- scalar producers yield a lower-less web, which the transform rejects
 	-- loudly).
+	-- Address arithmetic mnemonics (post-baseMnemonic) that can carry a pointer
+	-- capability into their destination web: the plain ALU forms plus the ARM64
+	-- flag-setting forms (adds/subs/ands/bics — add/sub/and/bic semantics PLUS an
+	-- NZCV write, e.g. armv8-mont's `adds $np,$np,#8*4 // clear carry bit`, which
+	-- advances a pointer AND seeds the carry a later `adc` consumes). The flags
+	-- ride the same nzcv modeling as before; the destination-web pointer flow is
+	-- identical to the plain form. The carry-contaminated forms (adc/adcs/sbc/
+	-- sbcs) and the value-destroying forms (neg/negs/ngc/eon/orn/mvn) never
+	-- propagate: their results are not valid addresses (safe default — a
+	-- lower-less web traps if it addresses memory).
+	--
+	-- This table is the EXACT UNION of the two propagation lists this file had
+	-- at HEAD — `add or sub or orr or lea or and or or`, spelled identically at
+	-- both use sites (capSaveSource below and the propagate walk further down) —
+	-- plus the ARM64 additions (adds/subs/ands/bic/bics). Both `orr` and `or`
+	-- appear because the ISAs spell their logical-or differently (x86_64's
+	-- baseMnemonic normalizes to `or`; ARM64's mnemonic IS `orr`), and `lea` is
+	-- here because x86 address materialization MUST propagate (the round-5
+	-- hoist into this table dropped `lea` and duplicated `orr`: every x86 lea
+	-- stopped propagating and 32 x86 tests fell to fail-closed traps — caught
+	-- only by the golden-master sweep,
+	-- projects/sarcasm/sarcasm-golden-sweep.sh, which compares OUTPUTS DIRECTLY
+	-- against HEAD over the whole corpus; keep this table equal to that union).
+	-- (Declared above capSaveSource, which reads it — a `local` referenced by a
+	-- function defined before the declaration resolves to the GLOBAL of the
+	-- same name, i.e. nil, and the save's snapshot computation would crash.)
+	local PTR_ALU = {
+		add = true, adds = true,
+		sub = true, subs = true,
+		orr = true, lea = true,
+		["and"] = true, ands = true,
+		["or"] = true,
+		bic = true, bics = true,
+	}
 	local function capSaveSource(snode)
 		local m = baseMnemonic(snode.stmt and snode.stmt.mnemonic or snode.mnemonic or "")
 		local us = snode.useTemps or {}
@@ -299,10 +336,9 @@ function ptrflow.analyze(lf, seeds, allocTemp, opts)
 			for _, u in us do
 				if u ~= d and not (addrUse and addrUse[u]) then src = u break end
 			end
-		elseif m == "add" or m == "sub" or m == "orr" or m == "lea"
-			or m == "and" or m == "or" then
+		elseif PTR_ALU[m] then
 			local ptrSrc, intCount = capAluSrc(snode, m, us, addrUse)
-			if ptrSrc and not (m == "sub" and intCount == 0) then src = ptrSrc end
+			if ptrSrc and not ((m == "sub" or m == "subs") and intCount == 0) then src = ptrSrc end
 		end
 		if src and isPtr[src] then return src end
 		return d
@@ -314,6 +350,10 @@ function ptrflow.analyze(lf, seeds, allocTemp, opts)
 		if dynamic[d] or not widen then return dynamic[d] and true or false end
 		dynamic[d] = true
 		isPtr[d] = true
+		-- The web's pre-widening lower (its first pointer origin's): the
+		-- conditional-select lockstep copy needs BOTH origins' lowers (the
+		-- select reads the destination's old value through the rmw union).
+		dynamicOldLower[d] = lowerTemp[d]
 		lowerTemp[d] = allocTemp({ isLower = true, forPtr = d, dynamicLower = true })
 		-- Widen the swap partner too (see above): the xchg emission swaps the lowers.
 		for _, node in nodes do
@@ -450,8 +490,8 @@ function ptrflow.analyze(lf, seeds, allocTemp, opts)
 					if d then
 						if m == "mov" and #us == 1 and not hasMemSrc then
 							markFrom(d, us[1])
-						elseif m == "cmov" then
-							-- x86 cmov: a CONDITIONAL merge of the register source into
+						elseif (m == "cmov" or m == "csel") then
+							-- x86 cmov / arm64 csel: a CONDITIONAL merge of the register source into
 							-- the destination web (the rmw union makes the def web the
 							-- destination's use web): d = cond ? src : d. A memory
 							-- source is a load — the loaded value is a scalar here
@@ -476,6 +516,28 @@ function ptrflow.analyze(lf, seeds, allocTemp, opts)
 								if dynamic[d] then
 									dynSrc[node] = dynSrc[node] or {}
 									dynSrc[node][d] = src
+								elseif not isPtr[d] and m == "csel"
+									and node.defTemps and node.defTemps[1] == d
+									and node.stmt and node.stmt.operands
+									and #node.stmt.operands >= 3 then
+									-- A csel whose destination names NO source selects
+									-- between two OTHER webs: when both carry pointer
+									-- capabilities with different lowers, no static lower
+									-- is correct and the destination's own old value is
+									-- not read (no rmw union to widen against) — reject
+									-- fail-closed rather than silently storing a
+									-- mismatched (ptr, aux) pair.
+									local s1 = node.stmt.operands[2]
+									local s2 = node.stmt.operands[3]
+									local t1 = node.opTemp and s1 and node.opTemp[s1]
+									local t2 = node.opTemp and s2 and node.opTemp[s2]
+									if t1 and t2 and isPtr[t1] and isPtr[t2]
+										and lowerTemp[t1] ~= lowerTemp[t2] then
+										err.at(node.stmt, "csel selects between two pointer webs"
+											.. " with different capabilities while its destination"
+											.. " names neither (the selected capability cannot be"
+											.. " tracked): " .. (node.stmt.raw or "?"))
+									end
 								elseif isPtr[d] and lowerTemp[d] ~= lowerTemp[src] then
 									if dynamicize(d) then
 										dynSrc[node] = dynSrc[node] or {}
@@ -491,12 +553,12 @@ function ptrflow.analyze(lf, seeds, allocTemp, opts)
 									markFrom(d, src)
 								end
 							end
-						elseif m == "add" or m == "sub" or m == "orr" or m == "lea"
-							or m == "and" or m == "or" then
+						elseif PTR_ALU[m] then
 							-- address arithmetic / alignment: a pointer combined with integers
 							-- keeps the pointer's lower (bounds checks still guard any misuse).
 							-- (Source selection lives in capAluSrc above, shared with
-							-- the save snapshot.)
+							-- the save snapshot. The list covers the plain ALU forms
+							-- and the ARM64 flag-setting forms — see PTR_ALU above.)
 							--
 							-- Explicit capability directive stashed on the node by the
 							-- transform (`#! use capability %reg` on any of these ops;
@@ -520,7 +582,7 @@ function ptrflow.analyze(lf, seeds, allocTemp, opts)
 							local ov = node.useCapTemp or node.newCapTemp
 							if ov then
 								markFrom(d, ov)
-							elseif m == "sub" then
+							elseif (m == "sub" or m == "subs") then
 								local ptrSrc, intCount = capAluSrc(node, m, us, addrUse)
 								if ptrSrc and intCount == 0 then
 									local nptr = 0
@@ -530,7 +592,22 @@ function ptrflow.analyze(lf, seeds, allocTemp, opts)
 										end
 									end
 									if nptr >= 2 then
+										-- sub of two pointer VALUE sources is an integer
+										-- difference: kill (the RMW web is shared with the
+										-- pointer inputs, so merely skipping propagation
+										-- would leave a capability on the integer).
 										if killWeb(d) then changed = true end
+									else
+										-- A single pointer source with no other REGISTER
+										-- sources is pointer-minus-scalar: `sub x12, x11,
+										-- #4` (arm64's three-operand form, a FRESH def web)
+										-- or x86's RMW `subq $imm,%rdi` / `subq mem,%rdi`
+										-- (where d IS the pointer web and this is a no-op).
+										-- Without the propagation the arm64 fresh def web
+										-- lost its capability entirely and every access
+										-- through it trapped on a null object (the aesv8
+										-- set_decrypt_key `sub $out,$out,#240` shape).
+										markFrom(d, ptrSrc)
 									end
 								elseif ptrSrc then
 									markFrom(d, ptrSrc)
@@ -677,14 +754,23 @@ function ptrflow.analyze(lf, seeds, allocTemp, opts)
 					local dstLo = d and lowerTemp[d]
 					local srcLo = srcPtr and lowerTemp[srcPtr]
 					if dstLo and srcLo and dstLo ~= srcLo then
-						table.insert(copies, { dst = dstLo, src = srcLo })
+						table.insert(copies, { dst = dstLo, src = srcLo,
+							-- the csel lockstep copy's two origins: the merged
+							-- source's lower and the destination's own pre-widening
+							-- lower (the rmw input's origin — a csel whose
+							-- destination names a source reads that value).
+							srcWeb = srcPtr, rmwLo = dynamicOldLower[d] })
 					end
 				end
-				-- A cmov's lockstep copy must be CONDITIONAL (the iv merge fires
-				-- only when the condition holds): `cmov = true` tells the
-				-- transform to emit it as a cmov with the node's own condition,
-				-- immediately after the iv cmov (the flags still hold it).
-				if #copies > 0 then dynCopy[node] = { copies = copies, cmov = (m == "cmov") or nil } end
+				-- A cmov's (and an arm64 csel's) lockstep copy must be
+				-- CONDITIONAL (the iv merge fires only when the condition
+				-- holds): `cmov = true` tells the transform to emit it as a
+				-- cmov with the node's own condition, immediately after the iv
+				-- cmov (the flags still hold it).
+				if #copies > 0 then
+					dynCopy[node] = { copies = copies,
+						cmov = (m == "cmov" or m == "csel") or nil }
+				end
 			end
 		end
 	end

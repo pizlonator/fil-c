@@ -14,6 +14,11 @@ local M = {}
 
 M.classify = isa.classify
 M.baseMnemonic = function(m) return string.lower(m) end
+-- This backend implements `//! funcref` (function flight-pointer materialization
+-- through the same-file function-object symbol): the poly1305_init shape — the
+-- `adrp xD, <fn>` / `add xD, xD, #:lo12:<alias>` pair annotated on its adrp,
+-- the selected pointer stored to C through `//! store ptr` strs.
+M.funcrefSupport = true
 M.precolorName = function(num) return "x" .. num end
 M.ALLOCATABLE = isa.ALLOCATABLE
 
@@ -38,6 +43,22 @@ M.fpSignatures = true
 -- entry unpack), and at CALLSITES the outgoing stack arguments are ordinary
 -- frame slots the transform marshals into the outgoing stack-arg window.
 M.yoloStackArgs = true
+
+-- This backend implements GLOBAL VARIABLES (the extern-getter half of the
+-- x86_64 machinery): `//! global ptr` on an `adrp xD, sym` page-symbol
+-- reference materializes an EXTERN global's flight pointer by calling the
+-- global's getter (pizlonated_<sym>; x0=myth, x1=0 -> x0=intval, x1=lower —
+-- the cross-module contract FilPizlonator emits for an address-of-global,
+-- verified against filcc -S output), seeding the adrp's destination web as a
+-- pointer. Same-file data stays with the readonly adrp/add:lo12: pair
+-- machinery (the driver's collector scope is unchanged), so a `global ptr`
+-- getter annotation on a same-file data object keeps its clean rejection
+-- (the pair machinery materializes it; the getter is only for extern
+-- globals). `funcref` IS supported here (funcrefSupport above; the round-F
+-- port): the annotation rides the adrp of the same pair shape and names a
+-- same-file FUNCTION, whose flight pointer materializes through the
+-- function-object symbol (the poly1305_init use).
+M.globalSupport = true
 
 -- Calling convention. Fast entrypoint: x0=myth; GPR-class args are packed DENSELY
 -- into the first SIX registers x2..x7 (a pointer-class arg occupies two consecutive
@@ -327,6 +348,11 @@ end
 
 function M.isMemInsn(mnem) return isa.isMemInsn(mnem) end
 
+-- Memory-neutral hint passthrough (prfm/prfum — see arm64_isa.isHint): the shared
+-- transform's hint arm keys on this hook. x86_64_codegen defines no isHint, so the
+-- arm never fires there.
+function M.isHint(stmt) return isa.isHint(stmt) end
+
 -- Condition-flag (NZCV) classification for flag liveness at instrumentation points.
 M.flagUse = isa.flagUse
 M.flagDef = isa.flagDef
@@ -374,10 +400,74 @@ end
 
 -- Base name of a symbol reference: arm64 does no dispexpr splitting, so
 -- `adrp x1, t+8` / `add x2, x1, :lo12:t+8` parse to text "t+8" (GAS accepts the
--- offset forms). The data-object lookup and the pair matcher strip the
--- "+expr" suffix into the base name.
+-- offset forms), and upstream also spells negative label-relative offsets
+-- (`adrp x23, .Lone_mont-64` — ecp_nistz256's scalar multiplication walks back
+-- into the preceding constant). The data-object lookup and the pair matcher
+-- strip the "+expr"/"-expr" suffix into the base name (the leading
+-- identifier-ish token — the same character set gas labels use here).
 local function symBaseName(text)
-	return string.match(text or "", "^([^+]+)")
+	return string.match(text or "", "^([%w_.$]+)")
+end
+
+-- The `//! global ptr` getter shape on arm64: an `adrp xD, sym` whose symbol
+-- operand is a BARE page symbol (no :reloc: decoration, no "+expr" offset —
+-- the getter returns the symbol's exact payload address, so an offset form
+-- would need address arithmetic the model does not infer). Returns the sym
+-- OPERAND, or nil when the statement is not a getter-shaped adrp. Shared by
+-- validateBody's shape check (M.validateGlobalPtr), checkForgedAddress's
+-- admission, and the shared transform's classification walk, so acceptance and
+-- lowering can never diverge.
+local function adrpGetterOperand(stmt)
+	if stmt == nil or stmt.kind ~= "insn" then return nil end
+	if string.lower(stmt.mnemonic or "") ~= "adrp" then return nil end
+	local op2 = stmt.operands and stmt.operands[2]
+	if not (op2 and op2.kind == "sym" and not op2.reloc) then return nil end
+	if string.find(op2.text or "", "+", 1, true) then return nil end
+	return op2
+end
+
+-- validateBody's `//! global ptr` shape check (the transform calls this hook so
+-- each backend states its own accepted shape): on arm64 the annotation rides an
+-- `adrp xD, sym` page-symbol reference. The following `[xD, #:lo12:sym]` access
+-- rides the getter-provided pointer (the transform strips the matching :lo12:
+-- index — page(sym) + lo12(sym) is exactly the payload address the getter
+-- returns), so a lea-style arm64 equivalent does not exist and no other shape
+-- is accepted.
+function M.validateGlobalPtr(st)
+	local op2 = adrpGetterOperand(st)
+	if not op2 then
+		err.at(st, "`global ptr` requires an `adrp xD, sym` statement naming a"
+			.. " bare symbol (a page-symbol reference to an extern global; the"
+			.. " following [xD, #:lo12:sym] access rides the getter's pointer): "
+			.. (st.raw or st.mnemonic or "?"))
+	end
+end
+
+-- validateBody's `//! funcref` shape check (arm64): the annotation rides the
+-- ADRP of an `adrp xD, sym` / `add xD, xD, #:lo12:<alias>` pair — the same
+-- bare-page-symbol shape as the `global ptr` getter adrp (the resolution to a
+-- FUNCTION happens in the transform's classification walk, which has the
+-- driver's function map; a data object or local label is a clean rejection
+-- there). The pair's add is rewritten to the flight-pointer symbol by the
+-- transform (the adrp's page address changes with it, so the add's :lo12:
+-- must name the same symbol).
+function M.validateFuncref(st)
+	local op2 = adrpGetterOperand(st)
+	if not op2 then
+		err.at(st, "`funcref` requires an `adrp xD, sym` statement naming a"
+			.. " bare function symbol (the pair's `add xD, xD, #:lo12:<alias>`"
+			.. " completes the address; the flight pointer materializes through"
+			.. " the function-object symbol): " .. (st.raw or st.mnemonic or "?"))
+	end
+end
+
+
+-- The classification walk's getter-shape probe: the getter-shaped adrp's sym
+-- operand, or nil (see adrpGetterOperand above). Defined on arm64 only — the
+-- transform gates its arm64 classification and access-strip walks on this hook,
+-- which keeps every x86_64 path byte-identical.
+function M.adrpGetterSym(stmt)
+	return adrpGetterOperand(stmt)
 end
 
 -- The same-file-data `adrp`/`add :lo12:` pair matcher. SHARED with the shared
@@ -418,14 +508,23 @@ end
 -- would dangle). `ldr xN, =constant` stays accepted: GNU as materializes the constant
 -- pool in OUR output .text.
 --
--- THE EXCEPTION: an `adrp xA, sym` that is IMMEDIATELY followed by the matching
--- `add xD, xA, :lo12:sym` and whose symbol resolves to a same-file READONLY data
--- object (the driver's collector) is ADMITTED: the shared transform seeds the
--- pair and lowers it exactly like an x86_64 global lea (verbatim pair + a
--- synthesized `adrp/add :lo12:.Lglobalbase_<sym>` defining the capability
--- lower), so every later access through the pair's result runs the ordinary
--- capability check. `adr` keeps rejecting even to a data object: its PC-relative
--- span cannot reach the data-object symbol sarcasm emits for the payload base.
+-- THE EXCEPTIONS: (1) an `adrp xA, sym` that is IMMEDIATELY followed by the
+-- matching `add xD, xA, :lo12:sym` and whose symbol resolves to a same-file
+-- READONLY data object (the driver's collector) is ADMITTED: the shared
+-- transform seeds the pair and lowers it exactly like an x86_64 global lea
+-- (verbatim pair + a synthesized `adrp/add :lo12:.Lglobalbase_<sym>` defining
+-- the capability lower), so every later access through the pair's result runs
+-- the ordinary capability check. `adr` keeps rejecting even to a data object:
+-- its PC-relative span cannot reach the data-object symbol sarcasm emits for
+-- the payload base. (2) an `adrp xA, sym` carrying the `//! global ptr`
+-- annotation (validateBody's cgm.validateGlobalPtr shape-checked it) is
+-- ADMITTED to a BARE symbol that is not a same-file data object: the transform
+-- materializes the EXTERN global's flight pointer through its getter
+-- (pizlonated_<sym>) into the adrp's destination web, seeding it as a pointer.
+-- A same-file data object keeps the pair machinery (an annotation there is a
+-- conflict — the classification walk reports it when a matching add pair
+-- exists, and this rejection catches the bare-adrp spelling), and an "+expr"
+-- offset form names an address the getter cannot produce.
 function M.checkForgedAddress(stmt, dataGlobals, nextStmt)
 	local m = string.lower(stmt.mnemonic)
 	local ops = stmt.operands
@@ -436,6 +535,65 @@ function M.checkForgedAddress(stmt, dataGlobals, nextStmt)
 				and M.matchAdrpGlobalPair(stmt, nextStmt, dataGlobals) then
 				-- same-file data object addressed by the adrp+add:lo12: pair
 				return
+			end
+			if m == "adrp" and stmt.annotation == "global ptr" then
+				local base = symBaseName(op2.text)
+				if string.find(op2.text or "", "+", 1, true) then
+					err.at(stmt, "`global ptr` target '" .. op2.text
+						.. "' carries an offset (the getter returns the symbol's"
+						.. " exact payload address, so only a bare symbol is"
+						.. " materializable): " .. (stmt.raw or m))
+				end
+				if dataGlobals and dataGlobals[base] then
+					err.at(stmt, "`global ptr` target '" .. op2.text .. "' is a"
+						.. " same-file data object (it materializes through the"
+						.. " adrp/add:lo12: pair machinery; the getter annotation is"
+						.. " only for extern globals): " .. (stmt.raw or m))
+				end
+				return
+			end
+			if m == "adrp" and stmt.annotation == "funcref" then
+				-- The funcref pair's adrp: admitted here (the target's
+				-- function-vs-data-vs-label resolution happens in the
+				-- transform's classification walk, which has the driver's
+				-- function map); the pair's add is rewritten to the
+				-- flight-pointer symbol there.
+				local base = symBaseName(op2.text)
+				if string.find(op2.text or "", "+", 1, true) then
+					err.at(stmt, "`funcref` target '" .. op2.text
+						.. "' carries an offset (the flight pointer materializes"
+						.. " through the function-object symbol, so only a bare"
+						.. " function symbol is materializable): " .. (stmt.raw or m))
+				end
+				if dataGlobals and dataGlobals[base] then
+					err.at(stmt, "`funcref` target '" .. op2.text .. "' is a"
+						.. " same-file data object, not a function: " .. (stmt.raw or m))
+				end
+				return
+			end
+			-- Unannotated page-symbol reference: mirror the x86_64 guidance
+			-- wording (an extern global is materializable through its getter
+			-- with `//! global ptr`), with a targeted message for the
+			-- same-file data object (its materialization is the adrp/add:lo12:
+			-- pair machinery, not the getter). `adr` keeps the raw-forge
+			-- rejection: its PC-relative span cannot reach the symbols sarcasm
+			-- emits, and there is no getter shape for it. An "+expr" symbol
+			-- keeps the forge message too: the getter shape admits bare symbols
+			-- only, so the guidance would point at an unusable annotation.
+			if m == "adrp" and not op2.reloc
+				and not string.find(op2.text or "", "+", 1, true) then
+				local base = symBaseName(op2.text)
+				if dataGlobals and dataGlobals[base] then
+					err.at(stmt, "'" .. m .. "' to symbol '" .. op2.text
+						.. "' forges a raw address to a same-file data object"
+						.. " (same-file data materializes through the matching"
+						.. " `add xD, xA, :lo12:" .. base .. "` pair): "
+						.. (stmt.raw or m))
+				end
+				err.at(stmt, "address of '" .. op2.text .. "' cannot be materialized"
+					.. " safely (if '" .. op2.text .. "' is a Fil-C global defined in"
+					.. " another module, annotate the instruction with `//! global ptr`): "
+					.. (stmt.raw or m))
 			end
 			err.at(stmt, "'" .. m .. "' to symbol '" .. op2.text
 				.. "' forges a raw address to a global (globals cannot be made memory-safe"
@@ -634,6 +792,45 @@ function M.make(ctx)
 	local cg = { cc = M.cc, casNewInRegs = true }
 
 	local function rt(t, w) return build.rt(t, w) end
+
+	-- The transform's dynamic-lower cmov lockstep copy (ptrflow widened a web
+	-- merged by a conditional select): the lower temps must be merged
+	-- CONDITIONALLY with the SAME condition the iv merge consumed. x86 cmov
+	-- encodes the condition in the mnemonic (the generic emission re-spells the
+	-- node's own mnemonic); the arm64 csel carries it as a 4th OPERAND and reads
+	-- BOTH select sources (`csel xD, xN, xM, cond` = cond ? xN : xM), so the
+	-- copy re-spells the operand form: the merged source web's lower sits at the
+	-- operand position the iv select placed that web at, and the destination's
+	-- pre-widening lower (rmwLo — the rmw input's origin) sits at the other
+	-- position. The position test is WEB identity: srcWeb is the merged source's
+	-- IV web temp (ptrflow's dynCopy carries it alongside its lower temp), and
+	-- node.opTemp[ops[2]] is the iv web the select reads at operand 2 — a web
+	-- temp, never the lower temp the copy moves (comparing against `src` would
+	-- always miss and pin the merged source's lower to operand 3, inverting the
+	-- pairing whenever the iv select placed the merged source at operand 2 —
+	-- poly1305_blocks_neon's `csel x16,x17,x16,lo`, whose false arm then checked
+	-- the input pointer's iv against .Lzeros' bounds).
+	function cg.emitDynCmov(dst, src, node, rmwLo, srcWeb)
+		local ops = node.stmt and node.stmt.operands or {}
+		local cond = ops[4]
+		if cond == nil or not (string.lower(node.stmt.mnemonic or "") == "csel") then
+			err.at(node.stmt, "internal error: dynamic-lower copy of a non-csel select")
+		end
+		if srcWeb == nil then
+			err.at(node.stmt, "internal error: dynamic-lower csel copy without a"
+				.. " merged-source web identity")
+		end
+		local s1Lo, s2Lo
+		if node.opTemp and node.opTemp[ops[2]] == srcWeb then
+			-- the iv select placed the merged source at operand 2
+			s1Lo, s2Lo = src, rmwLo
+		else
+			s1Lo, s2Lo = rmwLo, src
+		end
+		emit(build.insn("csel", { rt(dst), rt(s1Lo), rt(s2Lo), cond },
+			{ defs = { dst }, uses = { s1Lo, s2Lo } }))
+	end
+
 	local function br(cc_, lbl) emit(build.insn(cc_, { build.sym(lbl) }, { control = "condbranch", targets = {lbl} })) end
 
 	function cg.move(dst, src, coalesce)
@@ -1030,6 +1227,15 @@ function M.make(ctx)
 			{ defs = { dstTemp }, uses = { dstTemp } }))
 	end
 
+	-- The transform's localcall continuation-address materialization hook
+	-- (transform.luau): a same-file label's address into a virtual temp. On
+	-- arm64 that is the adrp+add :lo12: pair (the label's page + page offset;
+	-- the continuations and clone entries are same-file labels, so the ±4GB
+	-- adrp range and the :lo12: add cover them).
+	function cg.leaSymAddr(dstTemp, sym)
+		cg.leaAdrpLo12(dstTemp, sym)
+	end
+
 	function cg.computeAddr(node, mem)
 		if mem == nil then
 			err.at(node.stmt, "instruction has no memory operand to make memory-safe: "
@@ -1246,7 +1452,10 @@ function M.make(ctx)
 		-- TRANSPARENT (the placeholder pair around them preserves the state);
 		-- every other call (pizlonatedFI* user thunks) CLOBBERS v0-v7/v16-v31
 		-- and the upper halves of v8-v15 (AAPCS64: d8-d15's low 64 bits are
-		-- callee-saved and flow through).
+		-- callee-saved and flow through). The injected global-getter calls
+		-- (globalGetter) are transparent like the filc_* runtime calls —
+		-- mirroring x86_64: the fpSave/fpRestore pair around them preserves
+		-- the vector state.
 		local insns = {}
 		for idx, node in out do
 			if node.kind == "label" then
@@ -1261,7 +1470,8 @@ function M.make(ctx)
 				if control == "call" or control == "indcall" then
 					local sym = node.operands and node.operands[1]
 					local txt = (sym and sym.kind == "sym") and sym.text or ""
-					if not node.stmt and string.sub(txt, 1, 5) == "filc_" then
+					if not node.stmt
+						and (string.sub(txt, 1, 5) == "filc_" or node.globalGetter) then
 						d.transparent = true
 					else
 						d.killAll = true

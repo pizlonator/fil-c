@@ -208,8 +208,9 @@ local curFrameSize = 0
 --     establishments on different paths, or a path that bypasses the
 --     establishment and carries FP_ANCHOR_SYNTH into a join with a numeric
 --     anchor. Unprovable — rejects fail-closed.
--- `mov sp, x29` leaves the anchor untouched (the reset moves sp, not x29); the
--- reset's post-reset DEPTH is frameSize - anchor — the same value the round-3
+-- `mov sp, x29` / `add sp, x29, #imm` leave the anchor untouched (the reset
+-- moves sp, not x29); the reset's post-reset DEPTH is frameSize - anchor (minus
+-- the add form's immediate) — the same value the round-3
 -- reset machinery derived as establishmentDepth - delta, now expressed through
 -- the one anchor both consumers share.
 -- Unreachable statements (no CFG path reaches them) carry no entry: like the
@@ -218,7 +219,27 @@ local curFrameSize = 0
 -- dead-code keys exactly.
 local FP_ANCHOR_SYNTH = "synth"
 local FP_ANCHOR_POISON = "poison"
+-- A proven single-register fp-restore pop (`ldr x29,[sp],#imm`) executed on
+-- every path reaching the statement: the modeled x29 still keys the body's own
+-- anchor, but the HARDWARE x29 now holds the CALLER's frame pointer (the pop
+-- loaded it from the saved-fp slot, which is not part of this frame's
+-- coordinate space). Any x29-relative access after the pop would be checked
+-- against the body's slot web while the hardware access lands in the CALLER's
+-- frame - a silent cross-frame read/write. Fail closed: the popped state
+-- rejects x29-based accesses and address derivations with a clean message
+-- (re-establish x29 with `mov x29, sp` if the body needs a frame base after
+-- the pop). Absorbing under join, exactly like POISON.
+local FP_ANCHOR_POPPED = "popped"
 local fpAnchorCoordByStmt = {}
+
+-- Per-statement acceptance of the single-register frame-pointer restore pop
+-- (`ldr x29,[sp],#imm`) for the CURRENT function (analyzeFrame fills it from the
+-- fpPushes provenance pass below): a pop-shaped statement is accepted ONLY when
+-- the body contains an earlier push of x29 whose saved slot the pop's depth
+-- provably matches (the exact mirrored-epilogue shape). The rewrite's writeback
+-- arm consults this map; a pop-shaped statement absent from it rejects
+-- fail-closed.
+local fpPopProvenance = {}
 
 -- The outgoing-word depth term for the transform's callsite marshalling: the
 -- frame coordinate of the word at [sp + 8*w] executed by statement `stmt` is
@@ -243,19 +264,21 @@ end
 -- rather than guessing at the fpOffset assumption.
 function arm64_frame.fpAnchorCoordOf(stmt)
 	local a = fpAnchorCoordByStmt[stmt]
-	if a == nil or a == FP_ANCHOR_SYNTH or a == FP_ANCHOR_POISON then return nil end
+	if a == nil or a == FP_ANCHOR_SYNTH or a == FP_ANCHOR_POISON
+		or a == FP_ANCHOR_POPPED then return nil end
 	return a
 end
 
 -- The signed sp adjustment a statement performs: `sub sp` allocates (+), `add sp`
 -- releases (-), a writeback memory operand applies sp := sp +/- index (signed),
--- and `mov sp, x29` restores ABSOLUTELY to the frame pointer's own depth below
--- entry ("reset": x29 names the byte at frame coordinate fpAnchorCoord, so
--- sp := x29 lands at depth frameSize - fpAnchorCoord). The anchor derives from
--- the body's own frame-pointer establishment — NOT from fpOffset, which is only
--- correct when x29 was established at the deepest sp (see the anchor derivation
--- above). Consumed by computeDepths (the per-statement CFG depths) and by the
--- rewrite's NEON writeback placement.
+-- and the fp restores — `mov sp, x29` ("reset") and `add sp, x29, #imm`
+-- ({ reset = imm }) — restore ABSOLUTELY to the frame pointer's own depth below
+-- entry (the add form lands imm bytes BELOW the byte x29 names: sp = x29 + imm
+-- is depth frameSize - fpAnchorCoord - imm). The anchor derives from the body's
+-- own frame-pointer establishment — NOT from fpOffset, which is only correct
+-- when x29 was established at the deepest sp (see the anchor derivation above).
+-- Consumed by computeDepths (the per-statement CFG depths) and by the rewrite's
+-- NEON writeback placement.
 local function spAdjustmentOf(st)
 	local m = string.lower(st.mnemonic)
 	local ops = st.operands
@@ -266,6 +289,14 @@ local function spAdjustmentOf(st)
 	end
 	if m == "mov" and ops[1] and isSp(ops[1]) and ops[2] and ops[2].name == "x29" then
 		return "reset"
+	end
+	-- `add sp, x29, #imm`: the same absolute restore with an immediate offset
+	-- (sp = x29 + imm lands imm bytes BELOW the byte x29 names; an immediate
+	-- operand only — a register offset's depth is unprovable and stays
+	-- rejected, exactly like a register-valued establishment).
+	if m == "add" and ops[1] and isSp(ops[1]) and ops[2] and ops[2].name == "x29"
+		and ops[3] and ops[3].kind == "imm" then
+		return { reset = immVal(ops[3]) }
 	end
 	local adj = 0
 	for _, o in ops do
@@ -300,6 +331,9 @@ end
 -- fp) — poisons, and poison stays poison.
 local function joinAnchor(a, b)
 	if a == FP_ANCHOR_POISON or b == FP_ANCHOR_POISON then return FP_ANCHOR_POISON end
+	-- POPPED is absorbing too: one path already restored the caller's fp into
+	-- the hardware x29, so a merged path cannot trust any inherited anchor.
+	if a == FP_ANCHOR_POPPED or b == FP_ANCHOR_POPPED then return FP_ANCHOR_POPPED end
 	if a == b then return a end
 	return FP_ANCHOR_POISON
 end
@@ -347,6 +381,31 @@ local function computeDepths(body, frameSize, resetDepth)
 		end
 		return nil
 	end
+	-- Local-subroutine marks (localcall.luau): a marked local ret is a branch
+	-- to the clone's continuations, but it resumes them with the CLONE ENTRY's
+	-- state — the clone's own frame machinery (its stp/ldr prologue-epilogue
+	-- pair, its sub/add, its own frame-pointer establishment) is dropped
+	-- exactly like a top-level frame, so the real sp never moved inside the
+	-- clone and the continuation executes at the CALLSITE's depth with the
+	-- caller's frame-pointer anchor. Map each local ret to its clone entry's
+	-- first insn index; also collect, per clone entry insn, the local rets that
+	-- override from it — the fixpoint re-evaluates them whenever the entry's
+	-- state changes (the entry is not a CFG predecessor of the ret).
+	local localRetEntryOf = {}
+	local localRetsByEntry = {}
+	for i, st in body do
+		if st.kind == "insn" and st.localRet then
+			local e = labelIdx[st.localRet.entry]
+			if e then
+				local ei = nextInsn(e + 1)
+				if ei then
+					localRetEntryOf[i] = ei
+					if not localRetsByEntry[ei] then localRetsByEntry[ei] = {} end
+					table.insert(localRetsByEntry[ei], i)
+				end
+			end
+		end
+	end
 	local depth = {}
 	local anchor = {}
 	local queue = {}
@@ -377,6 +436,14 @@ local function computeDepths(body, frameSize, resetDepth)
 			if joined ~= anchor[i] then
 				anchor[i] = joined
 				table.insert(queue, i)
+				-- A clone entry's anchor changed: re-evaluate its local rets
+				-- (their override reads this state; see above). Only when the
+				-- ret's own flow has already reached it (a ret with no depth
+				-- has not been processed; its own propagation from the entry
+				-- will read the converged state).
+				for _, lr in (localRetsByEntry[i] or {}) do
+					if depth[lr] ~= nil then table.insert(queue, lr) end
+				end
 			end
 		end
 	end
@@ -397,19 +464,53 @@ local function computeDepths(body, frameSize, resetDepth)
 			-- untouched (the depth propagates unchanged).
 			dOut = dIn
 			aOut = frameSize - dIn + delta
-		elseif adj == "reset" then
-			-- `mov sp, x29` restores absolutely: sp := x29, and x29 names the
-			-- byte at the anchor coordinate, so the post-restore depth is
-			-- frameSize - fpAnchorCoord (= resetDepth). The anchor is UNTOUCHED
-			-- (the reset moves sp, not x29). The survey pass (resetDepth nil)
-			-- propagates the statement's own depth instead — it exists only to
-			-- locate the frame-pointer establishment's depth, and the real
-			-- anchor replaces this value in the depth pass below.
-			dOut = resetDepth or dIn
+		elseif adj == "reset" or (type(adj) == "table" and adj.reset ~= nil) then
+			-- `mov sp, x29` / `add sp, x29, #imm` restore absolutely: sp := x29
+			-- (+ the add form's immediate), and x29 names the byte at the anchor
+			-- coordinate, so the post-restore depth is frameSize - fpAnchorCoord
+			-- (minus the add form's immediate — imm bytes BELOW the byte x29
+			-- names). The anchor is UNTOUCHED (the reset moves sp, not x29). The
+			-- survey pass (resetDepth nil) propagates the statement's own depth
+			-- instead — it exists only to locate the frame-pointer
+			-- establishment's depth, and the real anchor replaces this value in
+			-- the depth pass below.
+			dOut = (resetDepth ~= nil) and (resetDepth - ((type(adj) == "table") and adj.reset or 0)) or dIn
 			aOut = aIn
 		else
 			dOut = dIn + adj
 			aOut = aIn
+			-- The single-register fp-restore pop (`ldr x29,[sp],#imm`, post-index,
+			-- positive imm): the mirrored-epilogue teardown the mem arms drop
+			-- (with PROVENANCE enforced there). The modeled anchor would key the
+			-- body's own byte, but the HARDWARE x29 now holds the CALLER's frame
+			-- pointer — mark the anchor POPPED so every later x29-based access
+			-- and address derivation rejects fail-closed (see FP_ANCHOR_POPPED).
+			-- A later `mov x29, sp` / `add x29, sp, #imm` establishment overrides
+			-- this state (the delta arm runs first).
+			do
+				local mm = string.lower(st.mnemonic)
+				local mops = st.operands
+				if mm == "ldr" and mops[1] and mops[1].kind == "reg"
+					and mops[1].name == "x29" and #mops >= 2
+					and mops[2].kind == "mem" and mops[2].base
+					and mops[2].base.name == "sp" and mops[2].writeback == "post"
+					and mops[2].index and mops[2].index.kind == "imm"
+					and (mops[2].index.value or tonumber(mops[2].index.text) or 0) > 0 then
+					aOut = FP_ANCHOR_POPPED
+				end
+			end
+		end
+		-- Local-ret state override (localcall.luau): the clone's ret resumes
+		-- its continuations at the CLONE ENTRY's depth/anchor — the clone's
+		-- own frame machinery is dropped exactly like a top-level frame. The
+		-- entry's state always exists by the time the ret is processed (the
+		-- ret is reachable only through the clone-internal flow, which starts
+		-- at the entry), and the localRetsByEntry re-enqueue above re-runs
+		-- the ret when the entry's anchor is later joined/poisoned.
+		local ei = localRetEntryOf[i]
+		if ei and depth[ei] ~= nil then
+			dOut = depth[ei]
+			aOut = anchor[ei]
 		end
 		if c.fallsThrough then
 			local ni = nextInsn(i + 1)
@@ -438,17 +539,27 @@ function arm64_frame.analyzeFrame(body, sigDesc)
 	-- below.
 	cumAdjByStmt = {}
 	fpAnchorCoordByStmt = {}
+	fpPopProvenance = {}
 	yoloArgTypes = {}
 	-- The body's frame-pointer establishments (`mov x29, sp` / `add x29, sp, #imm`)
-	-- and its `mov sp, x29` restore, collected in the scan below. The restore's
-	-- post-restore depth is the establishment's OWN depth minus the establishment
-	-- delta (x29 = entry_sp - depth + delta at the establishment, so sp := x29
-	-- lands at depth - delta) — NOT frameSize - fpOffset, which equals that only
-	-- when x29 was established at the deepest sp (the gcc idiom). See the anchor
-	-- derivation below.
+	-- and its `mov sp, x29` / `add sp, x29, #imm` restores, collected in the scan
+	-- below. A restore's post-restore depth is the establishment's OWN depth minus
+	-- the establishment delta (x29 = entry_sp - depth + delta at the establishment,
+	-- so sp := x29 [+ imm] lands at depth - delta [- imm]) — NOT frameSize -
+	-- fpOffset, which equals that only when x29 was established at the deepest sp
+	-- (the gcc idiom). See the anchor derivation below.
+	--
+	-- The scan also collects the body's PUSHES of the frame pointer — the prologue
+	-- idioms `stp x29,x30,[sp,#-N]!` (the pair push) and `str x29,[sp,#-N]!` (the
+	-- single push) — as fpPushes. A single-register fp-restore pop (`ldr
+	-- x29,[sp],#imm`) is accepted only with PROVENANCE: a push earlier in the body
+	-- whose saved slot the pop's depth provably matches (the rewrite checks both,
+	-- below). Without a matching push the slot's content is not provable and the
+	-- pop is rejected fail-closed.
 	local fpEstablish = {}
 	local fpResetStmt = nil
 	local fpResetIdx = nil
+	local fpPushes = {}
 	if sigDesc then
 		if sigDesc.retTypes[1] and sig.isFpClass(sigDesc.retTypes[1]) then
 			usesNeon = true
@@ -486,6 +597,37 @@ function arm64_frame.analyzeFrame(body, sigDesc)
 				-- Remember it for the anchor derivation below.
 				fpResetStmt = st
 				fpResetIdx = i
+			elseif m == "add" and ops[1] and isSp(ops[1]) and ops[2] and ops[2].name == "x29" then
+				-- `add sp, x29, #imm`: the same absolute restore with an immediate
+				-- offset (see spAdjustmentOf). A register offset is unprovable —
+				-- reject fail-closed, exactly like a register-valued establishment.
+				if not ops[3] or ops[3].kind ~= "imm" then
+					err.at(st, "sp restore from x29 with a register-valued offset is"
+						.. " not supported (its depth below entry is not provable; use"
+						.. " `add sp, x29, #imm`): " .. (st.raw or st.mnemonic))
+				end
+				fpResetStmt = st
+				fpResetIdx = i
+			elseif m == "stp" or m == "str" then
+				-- A PUSH of the frame pointer: `stp x29,x30,[sp,#-N]!` (the pair
+				-- prologue) or `str x29,[sp,#-N]!` (the single prologue) — the
+				-- pre-index sp-relative saves of x29. Recorded as provenance for
+				-- the single-register fp-restore pops (the writeback arm below);
+				-- the pair push itself stays pure dropped frame setup, exactly as
+				-- before.
+				local pushMem = nil
+				for _, o in ops do if o.kind == "mem" then pushMem = o break end end
+				if pushMem and pushMem.base and pushMem.base.name == "sp"
+					and pushMem.writeback == "pre" and pushMem.index
+					and pushMem.index.kind == "imm" and immVal(pushMem.index) < 0
+					and ops[1] and ops[1].kind == "reg" and ops[1].name == "x29" then
+					table.insert(fpPushes, { st = st, idx = i, amt = -immVal(pushMem.index) })
+				end
+				for _, o in ops do
+					if o.kind == "mem" and o.base and o.base.name == "sp" and o.writeback == "pre" then
+						frameSize += math.abs(immVal(o.index))
+					end
+				end
 			else
 				for _, o in ops do
 					if o.kind == "mem" and o.base and o.base.name == "sp" and o.writeback == "pre" then
@@ -538,8 +680,8 @@ function arm64_frame.analyzeFrame(body, sigDesc)
 				local a = frameSize - d + e.delta
 				if fpAnchorCoord ~= nil and fpAnchorCoord ~= a then
 					err.at(e.st, "conflicting frame-pointer establishments (x29 would sit at"
-						.. " different depths below entry on different paths, so a `mov sp, x29`"
-						.. " restore has no provable depth): " .. (e.st.raw or e.st.mnemonic))
+						.. " different depths below entry on different paths, so an sp restore from x29"
+						.. " has no provable depth): " .. (e.st.raw or e.st.mnemonic))
 				end
 				fpAnchorCoord = a
 			end
@@ -551,7 +693,7 @@ function arm64_frame.analyzeFrame(body, sigDesc)
 					.. " `add x29, sp, #imm`): " .. (fpResetStmt.raw or fpResetStmt.mnemonic))
 			end
 			err.at(fpResetStmt, "the frame-pointer establishment is unreachable (no CFG path"
-				.. " reaches it), so the `mov sp, x29` restore has no provable depth: "
+				.. " reaches it), so the sp restore from x29 has no provable depth: "
 				.. (fpResetStmt.raw or fpResetStmt.mnemonic))
 		end
 	end
@@ -581,7 +723,7 @@ function arm64_frame.analyzeFrame(body, sigDesc)
 		for _, e in fpEstablish do
 			if survey[e.idx] ~= depths[e.idx] then
 				err.at(e.st, "the frame-pointer establishment's depth is not stable across the"
-					.. " `mov sp, x29` restore (the restore feeds back into the establishment's"
+					.. " sp restore from x29 (the restore feeds back into the establishment's"
 					.. " depth, so no provable anchor exists): " .. (e.st.raw or e.st.mnemonic))
 			end
 		end
@@ -597,12 +739,105 @@ function arm64_frame.analyzeFrame(body, sigDesc)
 		local ra = anchors[fpResetIdx]
 		if ra == FP_ANCHOR_POISON then
 			err.at(fpResetStmt, "conflicting frame-pointer establishments (x29 would sit at"
-				.. " different depths below entry on different paths, so a `mov sp, x29`"
-				.. " restore has no provable depth): " .. (fpResetStmt.raw or fpResetStmt.mnemonic))
+				.. " different depths below entry on different paths, so an sp restore"
+				.. " from x29 has no provable depth): " .. (fpResetStmt.raw or fpResetStmt.mnemonic))
 		elseif ra == FP_ANCHOR_SYNTH then
 			err.at(fpResetStmt, "sp restore from x29 requires the function to establish its"
 				.. " own frame pointer (establish x29 with `mov x29, sp` or"
 				.. " `add x29, sp, #imm`): " .. (fpResetStmt.raw or fpResetStmt.mnemonic))
+		end
+	end
+	-- Single-register fp-restore pop PROVENANCE (`ldr x29,[sp],#imm`): the exact
+	-- mirrored-epilogue shape. For each pop-shaped statement, the body must contain
+	-- an EARLIER push of x29 (fpPushes — the pair prologue `stp x29,x30,[sp,#-N]!`
+	-- or the single `str x29,[sp,#-N]!`; the latter stays rejected as a memory
+	-- access, so in an accepted function only the pair push can carry provenance)
+	-- whose saved slot the pop's depth provably matches: the push lowers sp by amt,
+	-- so the pop must execute at depth depthAtPush + amt — the pop then pops
+	-- exactly the slot the push pushed, and the slot it reads IS the frame's x29
+	-- save slot (both spellings of one condition: the pop's coordinate
+	-- frameSize - depth equals the push slot's coordinate frameSize -
+	-- depthAtPush - amt). The pop must ALSO be a full-frame epilogue pop (its
+	-- immediate equals the depth it executes at — sp returns to entry sp, the
+	-- shape every single fp pop in this idiom family has) — or, INSIDE A
+	-- LOCALCALL CLONE (st.localClone, localcall.luau), the clone-shaped variant:
+	-- the pop's immediate equals its depth MINUS the clone entry's depth (sp
+	-- returns to the callsite's sp — the clone's prologue pushed its window on
+	-- top of the caller's frame, and the pop undoes exactly that window). The
+	-- matching push must live in the SAME frame context (top level with a
+	-- top-level pop, the same clone id with a clone pop) so a clone's pop cannot
+	-- be proven by a foreign statement's push. Anything else (no push, a push
+	-- after the pop, a depth mismatch — e.g. a pop of push+extra after a
+	-- further `sub sp`, or a partial pop) leaves the slot's content unprovable or
+	-- the shape un-epilogue, and the rewrite rejects the pop fail-closed (the
+	-- statement is absent from fpPopProvenance).
+	-- Clone-entry depths (for the clone-shaped pop condition above): clone id
+	-- -> the depth at the clone's entry (the first insn after the clone's entry
+	-- label — the depth the localCall jumped the clone in at, i.e. the
+	-- callsite's depth). Derived from the clone rets' own localRet marks (every
+	-- clone has at least one ret — the fall-off validation rejects otherwise),
+	-- which carry both the entry label name and the clone id.
+	local cloneEntryDepth = nil
+	if #fpPushes > 0 then
+		local bodyIdxOf = {}
+		for i, st in body do bodyIdxOf[st] = i end
+		-- Clone-entry depth lookup needs the body's label index (the rets carry
+		-- the clone entry LABEL name): index label -> first insn after it.
+		local entryInsnOf = {}
+		for i, st in body do
+			if st.kind == "label" and entryInsnOf[st.name] == nil then
+				local j = i + 1
+				while j <= #body and body[j].kind ~= "insn" do j += 1 end
+				if j <= #body then entryInsnOf[st.name] = j end
+			end
+		end
+		for i, st in body do
+			if st.kind == "insn" and st.localRet and st.localRet.clone ~= nil then
+				local j = entryInsnOf[st.localRet.entry]
+				if j and depths[j] ~= nil then
+					if cloneEntryDepth == nil then cloneEntryDepth = {} end
+					cloneEntryDepth[st.localRet.clone] = depths[j]
+				end
+			end
+		end
+		for i, st in body do
+			if st.kind == "insn" then
+				local m = string.lower(st.mnemonic)
+				local ops = st.operands
+				local mem = nil
+				for _, o in ops do if o.kind == "mem" then mem = o break end end
+				if m == "ldr" and mem and mem.base and mem.base.name == "sp"
+					and mem.writeback == "post" and mem.index and mem.index.kind == "imm"
+					and immVal(mem.index) > 0
+					and ops[1] and ops[1].kind == "reg" and ops[1].name == "x29" then
+					local d = depths[i]
+					if d ~= nil and d == immVal(mem.index) then
+						for _, p in fpPushes do
+							if bodyIdxOf[p.st] < i and p.st.localClone == st.localClone
+								and depths[p.idx] ~= nil
+								and depths[p.idx] + p.amt == d then
+								fpPopProvenance[st] = true
+								break
+							end
+						end
+					elseif d ~= nil and st.localClone ~= nil and cloneEntryDepth ~= nil
+						and cloneEntryDepth[st.localClone] ~= nil then
+						-- The clone-shaped full-window pop: sp returns to the clone
+						-- entry's depth (the callsite's sp).
+						local ed = cloneEntryDepth[st.localClone]
+						if d - immVal(mem.index) == ed then
+							for _, p in fpPushes do
+								if bodyIdxOf[p.st] < i and p.st.localClone == st.localClone
+									and depths[p.idx] ~= nil
+									and depths[p.idx] + p.amt == d then
+									fpPopProvenance[st] = true
+									break
+								end
+							end
+						end
+					end
+				end
+			end
 		end
 	end
 	for i, st in body do
@@ -794,6 +1029,20 @@ local function fpAnchorKeyAt(st, legacyBase, raw)
 			.. " its own frame pointer (`mov x29, sp` or `add x29, sp, #imm`), so the"
 			.. " frame slot this access names cannot be keyed: " .. raw)
 	end
+	if a == FP_ANCHOR_POPPED then
+		-- A proven fp-restore pop (`ldr x29,[sp],#imm`) executed on every path
+		-- reaching this instruction: the hardware x29 holds the CALLER's frame
+		-- pointer now, while the modeled anchor still names the body's own
+		-- byte. An x29-relative access here would be CHECKED against the body's
+		-- slot web but would access the CALLER's frame — a silent cross-frame
+		-- read/write. Fail closed (re-establish x29 with `mov x29, sp` if the
+		-- body needs a frame base after the pop).
+		err.at(st, "x29-relative frame-slot accesses after the frame-pointer restore"
+			.. " pop (`ldr x29,[sp],#imm`) are not supported: the pop restored the"
+			.. " CALLER's frame pointer into the hardware x29, so the frame slot"
+			.. " this access names is in the caller's frame, not this frame's slot"
+			.. " web (re-establish x29 with `mov x29, sp` first): " .. raw)
+	end
 	return a
 end
 
@@ -892,6 +1141,11 @@ function arm64_frame.rewrite(st, ctx)
 	-- which never touches sp).
 	if (m == "sub" or m == "add") and ops[1] and isSp(ops[1]) then
 		if ops[2] and isSp(ops[2]) and ops[3] and ops[3].kind == "imm" then return end
+		-- `add sp, x29, #imm` (epilogue sp restore from the frame pointer):
+		-- dropped like `mov sp, x29` — the depth pass keys the post-restore
+		-- statements at frameSize - fpAnchorCoord - imm (see spAdjustmentOf's
+		-- reset arms). A register offset falls through to the rejection.
+		if ops[2] and ops[2].name == "x29" and ops[3] and ops[3].kind == "imm" then return end
 		err.at(st, "dynamic sp adjustment is not supported (allocate with the `.alloca` directive, which never touches sp): " .. raw)
 	end
 	if (m == "mov" or m == "add") and ops[1] and ops[1].name == "x29" then return end
@@ -916,6 +1170,28 @@ function arm64_frame.rewrite(st, ctx)
 				and mem.index and mem.index.kind == "imm"
 				and ((m == "stp") == (immVal(mem.index) < 0)) then
 				return  -- stp rA, rB, [sp, #-N]! / ldp rA, rB, [sp], #N  (rA,rB in x19..x30)
+			end
+			-- The single-register frame-pointer restore pop (`ldr x29,[sp],#imm`):
+			-- the epilogue idiom's single form, the mirrored counterpart of the
+			-- pair pop above. Like the pair pop it is pure frame teardown: the
+			-- saved-fp slot read is boilerplate — the matching push wrote the
+			-- CALLER's fp, which is not part of this frame's coordinate space (the
+			-- body's modeled x29 stays its own anchor) — and the writeback's sp
+			-- adjustment is tracked by spAdjustmentOf (post-index: sp rises by imm).
+			-- PROVENANCE is enforced by analyzeFrame's fpPopProvenance pass: the
+			-- body must contain an earlier push of x29 whose saved slot this pop's
+			-- depth provably matches (the exact mirrored-epilogue shape); a pop
+			-- without one would restore an unprovable slot — reject fail-closed.
+			if mem.base.name == "sp" and m == "ldr" and mem.writeback == "post"
+				and ops[1] and ops[1].kind == "reg" and ops[1].name == "x29"
+				and mem.index and mem.index.kind == "imm" and immVal(mem.index) > 0 then
+				if not fpPopProvenance[st] then
+					err.at(st, "'ldr x29,[sp],#imm' has no provable matching push of x29"
+						.. " (the single-register frame-pointer restore pop is only"
+						.. " modeled in its mirrored-epilogue shape, after the"
+						.. " prologue's `stp x29,x30,[sp,#-N]!`): " .. raw)
+				end
+				return  -- ldr x29, [sp], #N  (the mirrored single fp-restore pop)
 			end
 			-- NEON callee-saved save/restore writeback forms (`str d8, [sp, #-32]!`
 			-- / `ldr d8, [sp], #32`, `stp d8, d9, [sp, #-16]!` / `ldp d8, d9,
@@ -954,7 +1230,8 @@ function arm64_frame.rewrite(st, ctx)
 				return
 			end
 			err.at(st, "frame-relative memory access with base writeback is not supported "
-				.. "(only callee-saved stp/ldp prologue/epilogue forms can be modeled): " .. raw)
+				.. "(only callee-saved stp/ldp prologue/epilogue forms and the mirrored"
+				.. " `ldr x29,[sp],#imm` frame-pointer restore pop can be modeled): " .. raw)
 		end
 
 		-- Only plain base+immediate slots are virtualizable (no index register).

@@ -116,6 +116,9 @@ local COND_BRANCH_ALIASES = {
 	beq=true,bne=true,bcs=true,bhs=true,bcc=true,blo=true,bmi=true,bpl=true,
 	bvs=true,bvc=true,bhi=true,bls=true,bge=true,blt=true,bgt=true,ble=true,bal=true,
 }
+-- Exported for localcall.luau's arch-aware clone-range walk (which runs on raw
+-- source statements before classify and needs the conditional-branch set).
+arm64.COND_BRANCH_ALIASES = COND_BRANCH_ALIASES
 
 local function isGpr(op) return op and op.kind == "reg" and op.rc == "gpr" end
 
@@ -189,6 +192,17 @@ end
 local UNSUPPORTED_SYSCALL = { svc=true, hvc=true, smc=true }
 local UNSUPPORTED_PRIV = { hlt=true }
 
+-- Memory HINT instructions: prfm (and its unscaled-offset sibling prfum) are
+-- prefetch HINTs that architecturally NEVER fault and have no data effect — no
+-- register defs, no register uses worth tracking (the operand registers are
+-- address hints: a stale or garbage address is architecturally harmless because
+-- the hint itself cannot fault and cannot read or write data), no flags, and
+-- control flows through. The shared transform passes them through VERBATIM with
+-- NO memory modeling (isHint below gates the hint arm; the arm64 counterpart of
+-- x86's prefetch* passthrough). The prfop operand (`PLDL1KEEP`, case-insensitive
+-- `<type><target><policy>`) is not an address at all and parses as a plain sym.
+local HINTS = { prfm = true, prfum = true }
+
 -- Collect reg uses from a memory operand (base + index), and its writeback def.
 -- Writeback bases are recorded in `rmw` (they must occupy one register for use+def).
 local function memRegs(op, uses, defs, rmw)
@@ -205,6 +219,22 @@ end
 --     control = "none"|"branch"|"condbranch"|"call"|"return"|"indirect"|"indcall",
 --     targets = {label...}, fallsThrough = bool, isMove = {dstIdx,srcIdx} | nil }
 function arm64.classify(insn)
+	-- Local subroutine marks (localcall.luau): a marked call is an
+	-- unconditional jump to the per-caller clone's entry (no fall-through — the
+	-- continuation is reached only through the clone's ret dispatch); a marked
+	-- ret is a multi-way branch to the clone's continuations (the dispatch's
+	-- flag clobber is modeled by the shared flag-liveness fixpoint, which reads
+	-- the marks directly). Mirrors x86_64_isa.classify. The mark arms run
+	-- before any mnemonic dispatch so no other arm ever sees a marked
+	-- statement.
+	if insn.localCall then
+		return { defs = {}, uses = {}, rmw = {}, control = "branch",
+			targets = { insn.localCall.entry }, fallsThrough = false }
+	end
+	if insn.localRet then
+		return { defs = {}, uses = {}, rmw = {}, control = "branch",
+			targets = insn.localRet.conts, fallsThrough = false }
+	end
 	local m = string.lower(insn.mnemonic)
 	checkSve(insn)
 	if isPauth(m) then
@@ -225,6 +255,14 @@ function arm64.classify(insn)
 	local rmw = {}  -- regnums that need use+def in the same register (writeback / merge ops)
 	local control, targets, fallsThrough = "none", nil, true
 	local isMove = nil
+
+	-- Memory HINT (prfm/prfum): side-effect-free (see HINTS above). Everything is
+	-- empty and control falls through; the shared transform's hint arm emits it
+	-- verbatim with no memory modeling.
+	if HINTS[m] then
+		return { defs = defs, uses = uses, rmw = rmw, control = control, targets = targets,
+			fallsThrough = fallsThrough, isMove = isMove }
+	end
 
 	-- `.alloca size, alignment, result` (the `.alloca` directive): operands are in
 	-- WRITTEN order. size/alignment: an immediate, a 32/64-bit GPR (including
@@ -503,6 +541,23 @@ function arm64.classify(insn)
 		if m == "mov" and isGpr(ops[1]) and isGpr(ops[2]) and #ops == 2 and not ops[2].shift then
 			isMove = { dstIdx = 1, srcIdx = 2 }
 		end
+		-- The conditional select READS its destination's old value when the
+		-- destination coincides with a source (`csel x8, x8, x9, eq` — the
+		-- poly1305_init function-pointer choice): the destination's def must
+		-- share a web with that source's use (the rmw union), or the
+		-- pointer-flow cmov arm sees a fresh web whose capability it cannot
+		-- widen against the selected source's (a mismatched (ptr, aux) pair
+		-- escapes into a `#! store ptr`). A csel whose destination names no
+		-- source is a plain select (its old value is not read; no union).
+		if m == "csel" and isGpr(ops[1]) then
+			for i = 2, #ops do
+				local o = ops[i]
+				if isGpr(o) and o.num == ops[1].num then
+					table.insert(rmw, ops[1].num)
+					break
+				end
+			end
+		end
 	else
 		-- Unknown mnemonic: conservatively treat first reg as def, rest as uses.
 		local first = true
@@ -526,6 +581,14 @@ end
 function arm64.isMemInsn(mnemonic)
 	local m = string.lower(mnemonic)
 	return (LOADS[m] or STORES[m] or LOAD_PAIR[m] or STORE_PAIR[m] or LSE_KIND[m]) and true or false
+end
+
+-- True if the statement is a memory-neutral HINT (prfm/prfum — see HINTS above):
+-- the shared transform's hint arm passes it through verbatim with NO memory
+-- modeling, exactly like x86's prefetch* passthrough. Defined on the arm64 ISA
+-- table only, so x86_64 (whose cgm has no isHint) is untouched.
+function arm64.isHint(stmt)
+	return HINTS[string.lower(stmt.mnemonic)] and true or false
 end
 
 arm64.isGpr = isGpr

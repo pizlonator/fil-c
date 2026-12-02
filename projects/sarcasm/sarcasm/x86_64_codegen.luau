@@ -66,6 +66,29 @@ M.yoloStackArgs = true
 -- ptr` materializes an EXTERN global's flight pointer through its getter.
 M.globalSupport = true
 
+-- This backend implements `#! funcref` (function flight-pointer
+-- materialization). Gated separately from globalSupport so a backend can take
+-- the extern-getter machinery (`global ptr`) without the function-object
+-- machinery: validateBody rejects `funcref` with the "not yet supported on
+-- this target" diagnostic wherever this flag is absent (no current backend:
+-- arm64 takes funcref too, since the round-F port).
+M.funcrefSupport = true
+
+-- validateBody's `#! global ptr` shape check (the transform calls this hook so
+-- each backend states its own accepted shape): on x86_64 the annotation rides a
+-- rip-relative lea or any rip-relative memory access to an EXTERN global — an
+-- operand of the form sym(%rip) (no @reloc decoration, no index — x86 has no
+-- rip+index addressing mode).
+function M.validateGlobalPtr(st)
+	local mem = M.memOperand(st)
+	if not (mem and mem.base and mem.base.rc == "rip" and mem.dispSym
+		and not mem.dispReloc and not mem.index) then
+		err.at(st, "`global ptr` requires a rip-relative global reference"
+			.. " (a lea or memory operand of the form sym(%rip)): "
+			.. (st.raw or st.mnemonic or "?"))
+	end
+end
+
 -- This backend implements CROSS-FUNCTION JUMPS (tailcall.luau): tail branches to
 -- signature-annotated function entries (B1, rewritten to an annotated call plus
 -- an epilogue jump by the driver's cross-function-jump pass) and mid-body
@@ -656,6 +679,12 @@ function M.make(ctx)
 	function cg.leaRipSym(dst, sym, off)
 		emit(build.insn("lea", { rt(dst), build.memx({ kind = "reg", rc = "rip" },
 			{ dispSym = sym, dispVal = (off and off ~= 0) and off or nil }) }, { defs = { dst } }))
+	end
+	-- The transform's localcall continuation-address materialization hook
+	-- (transform.luau): a same-file label's address into a virtual temp. On
+	-- x86_64 that is the rip-relative lea.
+	function cg.leaSymAddr(dst, sym)
+		cg.leaRipSym(dst, sym)
 	end
 	function cg.loadRipSym(dst, sym, off)
 		emit(build.insn("mov", { rt(dst), build.memx({ kind = "reg", rc = "rip" },

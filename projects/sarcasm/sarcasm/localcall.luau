@@ -26,9 +26,11 @@
 --     — is a valid call target; the clone is then the region statements
 --     REACHABLE from the mid-label, in source order — which may include
 --     backward-branch loop heads BEFORE the label, like aesni's
---     .Lenc_loop8 reached from a `call .Lenc_loop8_enter`) and, x86_64 only,
---     labels INSIDE a signatured function's body (aesni set_encrypt_key's
---     `call .Lkey_expansion_128` self-calls): such a mid-body label's region
+--     .Lenc_loop8 reached from a `call .Lenc_loop8_enter`) and, on BOTH
+--     architectures, labels INSIDE a signatured function's body (aesni
+--     set_encrypt_key's `call .Lkey_expansion_128` self-calls; aesv8-armx's
+--     `bl .Lenc_key` — an ENTRY-ADJACENT label, so the alias-entry machinery
+--     below claims the owner's whole body): such a mid-body label's region
 --     is a pristine copy of the owner's whole body entered at that label, so
 --     the clone is exactly the code a hardware `call` would run — see the
 --     mid-body soundness validation below for the frame-access rule that
@@ -45,14 +47,18 @@
 --     the tail's +8 context would be the owner's, and the owner's frame does
 --     not exist in a foreign caller's activation.
 --     Discovery marks the claimed statements consumed so the driver's
---     top-level scan skips them. On arm64 discovery is a clean "not yet
---     supported" error.
+--     top-level scan skips them.
 --   * augment: append one renamed clone per (transitively) called subroutine
 --     to each calling function's body, marking callsites (st.localCall) and
 --     rets (st.localRet), inserting continuation labels, and applying the +8
 --     displacement rule (below).
 --
--- The +8 rule: hardware `call` pushes an 8-byte return address, so a
+-- The +8 rule (x86_64 only — arm64's `bl` pushes no return-address word, so
+-- an arm64 clone's sp-relative accesses key depth-normally into the caller's
+-- coordinate space and the clone's own prologue stp/sub is mid-body sp
+-- movement the frame pass's depth fixpoint models, with the local-ret state
+-- override resuming each continuation at the callsite's depth/anchor):
+-- hardware `call` pushes an 8-byte return address, so a
 -- subroutine written against the real ABI sees the caller's `0(%rsp)` as its
 -- own `8(%rsp)` (eight OpenSSL subs access the caller's frame with exactly
 -- this return-address-compensated convention: rsaz __rsaz_512_mul/mulx/
@@ -67,15 +73,18 @@
 -- are not biased (the call does not move rbp), and anchored-region accesses
 -- keep their raw coordinates (the sub's own frame is its own).
 --
--- The per-arch hooks live in: x86_64_isa.classify (marks classify as
--- branches, so every CFG consumer sees the true flow), x86_64_frame
--- (successors through the marks; the localRet depth-0 exemption), the
--- transform (retaddr temps, callsite lea+jmp emission, ret dispatch emission,
--- flags treated as call-clobbered across local calls). Nothing in regalloc /
--- emit / render changes.
+-- The per-arch hooks live in: x86_64_isa.classify / arm64_isa.classify (marks
+-- classify as branches, so every CFG consumer sees the true flow),
+-- x86_64_frame / arm64_frame (successors through the marks; the x86 localRet
+-- depth-0 exemption; the arm64 local-ret depth/anchor override in
+-- computeDepths and the clone-aware fp-pop provenance), the transform (retaddr
+-- temps, callsite lea+jmp / adrp+add+b emission, ret dispatch emission, flags
+-- treated as call-clobbered across local calls). Nothing in regalloc / emit /
+-- render changes.
 
 local x86_64_parse = require("./x86_64_parse")
 local x86_64_isa = require("./x86_64_isa")
+local arm64_isa = require("./arm64_isa")
 local tailcall = require("./tailcall")
 local err = require("./err")
 
@@ -89,6 +98,63 @@ local SECTION_DIRECTIVES = {
 	[".pushsection"] = true, [".popsection"] = true,
 }
 
+-- Unconditionally trapping mnemonics (ud2 — including the `.byte 0x0f,0x0b`
+-- spelling, which decodes to ud2 — int3/int $3/hlt on x86_64; brk/udf/hlt on
+-- arm64): a control-flow path through a trap has NO successors, exactly like
+-- ret. Mirrors x86_64_isa.classify's fallsThrough=false (and arm64's brk/udf
+-- trap semantics); the clone-range walk below is mnemonic-based (it runs on
+-- raw source statements, before classify), so it needs its own copy of the
+-- trap set.
+local TRAP_MNEM = { ud2 = true, int3 = true, int = true, hlt = true,
+	brk = true, udf = true }
+
+local function isTrapMnem(m)
+	return TRAP_MNEM[string.lower(m or "")] == true
+end
+
+-- The arch-aware branch shapes the clone-range walk (below) needs. Runs on RAW
+-- source statements (before classify — classify rejects unsupported forms, and
+-- the walk must see the flow of code that will compile). arm64: `b` is the
+-- unconditional branch (no fall-through), `b.<cond>` (and the bEQ-style
+-- aliases), `cbz/cbnz` (target = operand 2) and `tbz/tbnz` (target = operand
+-- 3) are conditional (fall through); `br` (register target) is terminal like a
+-- trap — the branch cannot be proven, so the reachable range ends there
+-- (classify/validateBody reject it if the code compiles, and the range
+-- over-approximation must not swallow it as an unmodelable jump INTO the
+-- clone). x86_64: jmp/jcc/loop via baseMnemonic. Returns
+-- { targets = {label...}, fallsThrough = bool } or nil when the statement is
+-- not a branch (an insn that falls through, a label/directive — callers treat
+-- non-branches as fall-through insns and rets/traps as terminals).
+local function branchShapeOf(st, arch)
+	if st.kind ~= "insn" then return nil end
+	local m = string.lower(st.mnemonic or "")
+	local ops = st.operands or {}
+	local targets = {}
+	if arch == "arm64" then
+		if m == "b" then
+			for _, o in ops do if o.kind == "sym" then table.insert(targets, o.text) end end
+			return { targets = targets, fallsThrough = false }
+		end
+		if m == "br" then return { targets = targets, fallsThrough = false } end
+		if m == "cbz" or m == "cbnz" or m == "tbz" or m == "tbnz"
+			or string.sub(m, 1, 2) == "b." or arm64_isa.COND_BRANCH_ALIASES[m] then
+			-- cbz/cbnz: operand 2; tbz/tbnz: operand 3; b.<cond>/aliases: operand 1.
+			local ti = (m == "tbz" or m == "tbnz") and 3 or ((m == "cbz" or m == "cbnz") and 2 or 1)
+			local op = ops[ti]
+			if op and op.kind == "sym" then table.insert(targets, op.text) end
+			return { targets = targets, fallsThrough = true }
+		end
+		return nil
+	end
+	local b = x86_64_isa.baseMnemonic(m)
+	if b == "jmp" or b == "jcc" or string.match(m, "^loop") then
+		local op = ops[1]
+		if op and op.kind == "sym" then table.insert(targets, op.text) end
+		return { targets = targets, fallsThrough = b ~= "jmp" }
+	end
+	return nil
+end
+
 local function isCallMnem(m, arch)
 	m = string.lower(m or "")
 	if arch == "arm64" then return m == "bl" end
@@ -99,18 +165,6 @@ local function isRetMnem(m, arch)
 	m = string.lower(m or "")
 	if arch == "arm64" then return m == "ret" end
 	return x86_64_isa.baseMnemonic(m) == "ret"
-end
-
--- Unconditionally trapping mnemonics (ud2 — including the `.byte 0x0f,0x0b`
--- spelling, which decodes to ud2 — int3/int $3/hlt): a control-flow path through
--- a trap has NO successors, exactly like ret. Mirrors x86_64_isa.classify's
--- fallsThrough=false and x86_64_frame's successors(); the clone-range walk below
--- is mnemonic-based (it runs on raw source statements, before classify), so it
--- needs its own copy of the trap set.
-local TRAP_MNEM = { ud2 = true, int3 = true, int = true, hlt = true }
-
-local function isTrapMnem(m)
-	return TRAP_MNEM[string.lower(m or "")] == true
 end
 
 -- Is `st` a potentially-local call (a direct call with a bare-symbol target,
@@ -224,37 +278,39 @@ function localcall.discover(stmts, consumed, globals, arch, opts)
 		end
 	end
 
-	-- Sig'd-function alias entries (x86_64): an unannotated (or `#! local`)
-	-- call to an entry-adjacent ALIAS of a signatured function — mont5's
-	-- `call __bn_sqr8x_internal` naming the second label at bn_sqr8x_internal's
-	-- entry — claims the function's WHOLE body as the clone region (the alias
-	-- is entry-adjacent, so the call enters the function exactly at its entry;
-	-- the clone — frame setup included, rets dispatching to continuations — is
-	-- then exactly the hardware call+ret under the no-push model). This is the
-	-- only sound reading: such a body may address the caller's frame with the
-	-- +8 return-address-compensated convention (bn_sqr8x_internal writes its
-	-- tp[] into the caller's frame at 48+8(%rsp)), which no standalone sig'd
-	-- callee may do — annotating the call and compiling it as an ordinary
-	-- Fil-C-CC call would give the body its own frame and silently
-	-- miscompile those accesses. An unannotated call to the function's OWN
-	-- entry label keeps the annotate-the-callsite rejection (a direct sig'd
-	-- call is the normal annotated form), and a call to a .GLOBL alias keeps
-	-- it too (an exported symbol marshals through the CC). arm64 is unchanged:
-	-- no claims are added there.
+	-- Sig'd-function alias entries (both architectures): an unannotated (or
+	-- `#! local`) call to an entry-adjacent ALIAS of a signatured function —
+	-- mont5's `call __bn_sqr8x_internal` naming the second label at
+	-- bn_sqr8x_internal's entry, aesv8's `bl .Lenc_key` naming the second label
+	-- at aes_v8_set_encrypt_key's entry — claims the function's WHOLE body as
+	-- the clone region (the alias is entry-adjacent, so the call enters the
+	-- function exactly at its entry; the clone — frame setup included, rets
+	-- dispatching to continuations — is then exactly the hardware call+ret
+	-- under the no-push model). This is the only sound reading: such a body may
+	-- address the caller's frame with the return-address-compensated
+	-- convention (x86_64: the +8 rule — bn_sqr8x_internal writes its tp[] into
+	-- the caller's frame at 48+8(%rsp); arm64 needs no compensation, `bl`
+	-- pushes no return-address word — the clone's sp-relative accesses key
+	-- depth-normally, and its own prologue's stp/sub is mid-body sp movement
+	-- the depth fixpoint models), which no standalone sig'd callee may do —
+	-- annotating the call and compiling it as an ordinary Fil-C-CC call would
+	-- give the body its own frame and silently miscompile those accesses. An
+	-- unannotated call to the function's OWN entry label keeps the
+	-- annotate-the-callsite rejection (a direct sig'd call is the normal
+	-- annotated form), and a call to a .GLOBL alias keeps it too (an exported
+	-- symbol marshals through the CC).
 	local fnByName = {}
 	local aliasFn = {}   -- claimable alias name -> owning function's entry name
-	if arch == "x86_64" then
-		for _, fn in (opts.functions or {}) do fnByName[fn.name] = fn end
-		for a, o in (opts.aliases or {}) do
-			if fnByName[o] then aliasFn[a] = o end
-		end
+	for _, fn in (opts.functions or {}) do fnByName[fn.name] = fn end
+	for a, o in (opts.aliases or {}) do
+		if fnByName[o] then aliasFn[a] = o end
 	end
 	-- The clone region for a sig'd function's body: a PRISTINE deep copy (the
 	-- transform rewrites some memory operands in place, so the owner's
-	-- already-compiled body is not a valid clone source), .byte-decoded (the
-	-- driver's later whole-body decode of the owner is independent). idx is
-	-- empty: the statements stay consumed by the owning function (the
-	-- standalone compile proceeds normally alongside the clones).
+	-- already-compiled body is not a valid clone source), .byte-decoded on
+	-- x86_64 (the driver's later whole-body decode of the owner is
+	-- independent). idx is empty: the statements stay consumed by the owning
+	-- function (the standalone compile proceeds normally alongside the clones).
 	local fnRegions = {}
 	local function fnRegion(owner)
 		local r = fnRegions[owner]
@@ -262,7 +318,7 @@ function localcall.discover(stmts, consumed, globals, arch, opts)
 		local fn = fnByName[owner]
 		local fstmts = {}
 		for pos, st in fn.body do fstmts[pos] = tailcall.deepCopyStmt(st) end
-		fstmts = x86_64_parse.decodeByteInsns(fstmts)
+		if arch == "x86_64" then fstmts = x86_64_parse.decodeByteInsns(fstmts) end
 		r = { stmts = fstmts, idx = {}, labels = {}, entry = owner, fnSub = true }
 		for pos, st in fstmts do
 			if st.kind == "label" and not r.labels[st.name] then r.labels[st.name] = pos end
@@ -271,8 +327,8 @@ function localcall.discover(stmts, consumed, globals, arch, opts)
 		return r
 	end
 
-	-- Mid-body labels of signatured functions (x86_64): a call to a label
-	-- INSIDE a sig'd function's body — not the entry itself, not an
+	-- Mid-body labels of signatured functions (both architectures): a call to a
+	-- label INSIDE a sig'd function's body — not the entry itself, not an
 	-- entry-adjacent alias (those resolve through aliasFn above), not .globl —
 	-- resolves to a local subroutine whose region is the owner's WHOLE-body
 	-- pristine copy entered at that label (the fnRegion machinery: the clone
@@ -284,15 +340,13 @@ function localcall.discover(stmts, consumed, globals, arch, opts)
 	-- signatured function, and each caller (the function's own body, and any
 	-- entry-adjacent-alias whole-body clone) gets its own renamed copy.
 	local midOwner = {}
-	if arch == "x86_64" then
-		local aliasNames = opts.aliases or {}
-		for _, fn in (opts.functions or {}) do
-			for _, st in fn.body do
-				if st.kind == "label" and st.name ~= fn.name
-					and not globals[st.name] and not aliasNames[st.name]
-					and not midOwner[st.name] then
-					midOwner[st.name] = fn.name
-				end
+	local aliasNames = opts.aliases or {}
+	for _, fn in (opts.functions or {}) do
+		for _, st in fn.body do
+			if st.kind == "label" and st.name ~= fn.name
+				and not globals[st.name] and not aliasNames[st.name]
+				and not midOwner[st.name] then
+				midOwner[st.name] = fn.name
 			end
 		end
 	end
@@ -355,31 +409,18 @@ function localcall.discover(stmts, consumed, globals, arch, opts)
 
 	if not order[1] then return nil end   -- no local subroutines
 
-	-- arm64: the same model works there later (bl -> b, continuation
-	-- materialized with adrp/add into a web, compare-chain dispatch); for now
-	-- it is a clean compile-time rejection.
-	if arch == "arm64" then
-		-- Locate a callsite statement that claimed the first subroutine so the
-		-- rejection names where the unsupported local call happens.
-		local firstCsStmt
-		for _, cs in fnCallsites do
-			if cs.target == order[1] then firstCsStmt = cs.stmt break end
-		end
-		err.at(firstCsStmt, "local functions are not yet supported on arm64"
-			.. " (local subroutine '" .. order[1] .. "' is called with a custom"
-			.. " register convention)")
-	end
-
-	-- Reachable clone ranges (x86_64). The called subroutine is the set of
-	-- region statements REACHABLE from the entry label, following fall-through
-	-- and in-region branch targets — which may name labels BEFORE the entry
-	-- (aesni's `call .Lenc_loop8_enter`: the called range contains a backward
-	-- branch to the .Lenc_loop8 loop head, which precedes the entry label, so
-	-- the naive [entry .. region end] span cannot contain the loop). The clone
-	-- is the reachable set in source order — the whole loop structure, exactly
-	-- like tailcall.luau's reachability-based region extraction for B2 shared
-	-- tails. A region-head entry (the common case) reaches [entry .. end] minus
-	-- any dead code, so existing subroutines clone exactly as before.
+	-- Reachable clone ranges. The called subroutine is the set of region
+	-- statements REACHABLE from the entry label, following fall-through and
+	-- in-region branch targets — which may name labels BEFORE the entry (aesni's
+	-- `call .Lenc_loop8_enter`: the called range contains a backward branch to
+	-- the .Lenc_loop8 loop head, which precedes the entry label, so the naive
+	-- [entry .. region end] span cannot contain the loop). The clone is the
+	-- reachable set in source order — the whole loop structure, exactly like
+	-- tailcall.luau's reachability-based region extraction for B2 shared tails.
+	-- A region-head entry (the common case) reaches [entry .. end] minus any
+	-- dead code, so existing subroutines clone exactly as before. The walk is
+	-- arch-aware via branchShapeOf (arm64 `b`/`b.cond`/`cbz`/`tbz` vs the x86
+	-- jmp/jcc/loop families; rets and traps terminate paths on both).
 	for _, name in order do
 		local sub = subs[name]
 		local r = sub.region
@@ -400,20 +441,20 @@ function localcall.discover(stmts, consumed, globals, arch, opts)
 					local st = r.stmts[pos]
 					local ft = true
 					if st.kind == "insn" then
-						local m = string.lower(st.mnemonic)
-						local b = x86_64_isa.baseMnemonic(m)
 						if isRetMnem(st.mnemonic, arch) then
 							ft = false
-						elseif b == "jmp" or b == "jcc" or string.match(m, "^loop") then
-							local op = st.operands and st.operands[1]
-							if op and op.kind == "sym" then
-								for _, p in (labelPos[op.text] or {}) do table.insert(work, p) end
+						else
+							local b = branchShapeOf(st, arch)
+							if b then
+								for _, t in b.targets do
+									for _, p in (labelPos[t] or {}) do table.insert(work, p) end
+								end
+								ft = b.fallsThrough
+							elseif isTrapMnem(st.mnemonic) then
+								-- a trap terminates the path (no successors, no
+								-- fall-through), exactly like ret
+								ft = false
 							end
-							ft = b ~= "jmp"
-						elseif isTrapMnem(st.mnemonic) then
-							-- a trap terminates the path (no successors, no
-							-- fall-through), exactly like ret
-							ft = false
 						end
 					end
 					if ft then table.insert(work, pos + 1) end
@@ -523,35 +564,46 @@ function localcall.discover(stmts, consumed, globals, arch, opts)
 		end
 	end
 
-	-- Mid-body clone soundness (x86_64). A mid-body clone executes on the
-	-- CALLER's stack at the caller's rsp: the frame pass re-keys the clone's
-	-- rsp-relative displacements 8 lower (the +8 rule — the hardware
-	-- return-address compensation) and leaves rbp-relative displacements
-	-- absolute. Those displacements were written against the OWNER function's
-	-- frame, so they only mean what the hardware would do when the clone runs
-	-- in the owner's own activation:
+	-- Mid-body clone soundness (both architectures). A mid-body clone executes
+	-- on the CALLER's stack at the caller's sp: the frame pass re-keys the
+	-- clone's sp-relative displacements into the caller's coordinate space at
+	-- the clone's execution depth (x86_64 further biases them 8 lower — the +8
+	-- rule, the hardware return-address compensation; arm64 keys depth-normally
+	-- — `bl` pushes no return-address word — and models the clone's own
+	-- prologue's stp/sub as mid-body sp movement). Those displacements were
+	-- written against the OWNER function's frame, so they only mean what the
+	-- hardware would do when the clone runs in the owner's own activation:
 	--   * a DIRECT call from the owner's body (the aesni
 	--     aesni_set_encrypt_key -> .Lkey_expansion_* self-call shape) is
-	--     exactly the hardware convention — a real `call` pushes the return
-	--     address, so the sub's `8(%rsp)` is the caller's (here: the owner's
-	--     own) `0(%rsp)` at the callsite depth, and rbp does not move;
+	--     exactly the hardware convention — on x86_64 a real `call` pushes the
+	--     return address, so the sub's `8(%rsp)` is the caller's (here: the
+	--     owner's own) `0(%rsp)` at the callsite depth, and rbp does not move;
+	--     on arm64 the callee's frame sits below the caller's sp exactly as
+	--     the depth model keys it;
 	--   * any other landing would silently re-key those accesses to a foreign
 	--     frame: a call from a DIFFERENT function's body (the clone would
 	--     address the foreign caller's frame), or a nested call from inside
-	--     another subroutine's clone range (the model compensates one
+	--     another subroutine's clone range (x86_64: the model compensates one
 	--     return-address push per clone, not per nesting level, so even a
 	--     chain that ends in the owner's activation keys one push off).
-	-- A mid-body clone whose reachable range touches the stack frame at all
-	-- (an rsp/rbp register or memory operand, or push/pop/enter/leave) is
-	-- therefore accepted only when EVERY call edge into it is a direct call
-	-- from the owner's body; a frame-free clone (registers and memory through
-	-- other pointers only — the key-expansion shape) clones into any caller.
+	-- A mid-body clone whose reachable range touches the stack frame at all —
+	-- x86_64: an rsp/rbp register or memory operand, or push/pop/enter/leave;
+	-- arm64: an sp/x29 register or memory operand (a [sp] writeback prologue
+	-- form included) — is therefore accepted only when EVERY call edge into it
+	-- is a direct call from the owner's body; a frame-free clone (registers and
+	-- memory through other pointers only — the key-expansion shape) clones into
+	-- any caller.
 	local function frameTouching(sub)
 		local r = sub.region
 		local function touchesFrame(o)
 			if type(o) ~= "table" then return false end
-			if o.kind == "reg" and (o.rc == "sp" or o.name == "rbp"
-				or o.name == "ebp" or o.name == "bp") then return true end
+			if o.kind == "reg" then
+				if arch == "arm64" then
+					return o.name == "sp" or o.name == "wsp" or o.name == "x29"
+				end
+				return o.rc == "sp" or o.name == "rbp" or o.name == "ebp"
+					or o.name == "bp"
+			end
 			if o.kind == "mem" then
 				return touchesFrame(o.base) or touchesFrame(o.index)
 			end
@@ -560,12 +612,21 @@ function localcall.discover(stmts, consumed, globals, arch, opts)
 		for _, pos in sub.clonePos do
 			local st = r.stmts[pos]
 			if st.kind == "insn" then
-				local b = x86_64_isa.baseMnemonic(string.lower(st.mnemonic))
-				if b == "push" or b == "pop" or b == "enter" or b == "leave" then
-					return true
-				end
-				for _, op in (st.operands or {}) do
-					if touchesFrame(op) then return true end
+				if arch == "arm64" then
+					-- arm64 has no push/pop family: every frame touch is an
+					-- sp/x29 operand (the dropped prologue/epilogue writeback
+					-- forms carry an sp base).
+					for _, op in (st.operands or {}) do
+						if touchesFrame(op) then return true end
+					end
+				else
+					local b = x86_64_isa.baseMnemonic(string.lower(st.mnemonic))
+					if b == "push" or b == "pop" or b == "enter" or b == "leave" then
+						return true
+					end
+					for _, op in (st.operands or {}) do
+						if touchesFrame(op) then return true end
+					end
 				end
 			end
 		end
@@ -650,9 +711,9 @@ function localcall.discover(stmts, consumed, globals, arch, opts)
 		end
 	end
 
-	-- Per-sub validation (x86_64): every branch in the clone range must stay
-	-- inside it (a branch out is a cross-function jump — a separate later
-	-- feature), and no control-flow path may fall off the range's end (the
+	-- Per-sub validation (both architectures): every branch in the clone range
+	-- must stay inside it (a branch out is a cross-function jump — a separate
+	-- later feature), and no control-flow path may fall off the range's end (the
 	-- clone would fall into the next appended clone with a garbage retaddr).
 	-- The clone range is the reachable set computed above: an in-region branch
 	-- target — even one BEFORE the entry label (a loop head) — is inside the
@@ -664,24 +725,23 @@ function localcall.discover(stmts, consumed, globals, arch, opts)
 		for _, pos in sub.clonePos do
 			local st = r.stmts[pos]
 			if st.kind == "insn" then
-				local m = string.lower(st.mnemonic)
-				local b = x86_64_isa.baseMnemonic(m)
-				local isBr = b == "jmp" or b == "jcc" or string.match(m, "^loop") ~= nil
-				if isBr then
-					local op = st.operands and st.operands[1]
-					if op and op.kind == "sym" and not labelPos[op.text] then
-						-- A recorded tail-join edge (above) is supported: the
-						-- target tail is cloned into each caller by augment.
-						local isTailjoin = false
-						for _, tj in (tailjoins[name] or {}) do
-							if tj.stmt == st then isTailjoin = true break end
-						end
-						if not isTailjoin then
-							err.at(st, "branch to '" .. op.text .. "' in local subroutine '"
-								.. name .. "' leaves the subroutine (cross-function jumps to"
-								.. " function entries are not supported from subroutines; mid-body"
-								.. " tail joins into another local subroutine are): "
-								.. (st.raw or st.mnemonic))
+				local b = branchShapeOf(st, arch)
+				if b then
+					for _, t in b.targets do
+						if not labelPos[t] then
+							-- A recorded tail-join edge (above) is supported: the
+							-- target tail is cloned into each caller by augment.
+							local isTailjoin = false
+							for _, tj in (tailjoins[name] or {}) do
+								if tj.stmt == st then isTailjoin = true break end
+							end
+							if not isTailjoin then
+								err.at(st, "branch to '" .. t .. "' in local subroutine '"
+									.. name .. "' leaves the subroutine (cross-function jumps to"
+									.. " function entries are not supported from subroutines; mid-body"
+									.. " tail joins into another local subroutine are): "
+									.. (st.raw or st.mnemonic))
+							end
 						end
 					end
 				end

@@ -1,0 +1,7 @@
+return:
+  compileFailure
+only-on-platform:
+  aarch64
+output-includes:
+  - "no provable matching push of x29"
+  - "pop-nomatch.s:10:"

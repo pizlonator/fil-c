@@ -589,37 +589,38 @@ local function validateBody(body, cgm, funcName, dataGlobals)
 							.. " a call to a local subroutine: " .. raw)
 					end
 				elseif ann == "global ptr" and cgm.globalSupport then
-					-- `#! global ptr` (x86_64): on a rip-relative lea or any rip-relative
-					-- memory access to an EXTERN global, materialize the flight pointer
-					-- by calling the global's getter. Shape: a lea or memory operand of
-					-- the form sym(%rip) (no @reloc decoration, no index — x86 has
-					-- no rip+index addressing mode).
-					local mem = cgm.memOperand(st)
-					if not (mem and mem.base and mem.base.rc == "rip" and mem.dispSym
-						and not mem.dispReloc and not mem.index) then
-						err.at(st, "`global ptr` requires a rip-relative global reference"
-							.. " (a lea or memory operand of the form sym(%rip)): " .. raw)
-					end
+					-- `#! global ptr` (x86_64 and arm64): materialize an EXTERN
+					-- global's flight pointer by calling the global's getter.
+					-- Shape is per-arch (cgm.validateGlobalPtr — defined by every
+					-- globalSupport backend): x86_64 takes a rip-relative lea or
+					-- memory operand of the form sym(%rip); arm64 takes an
+					-- `adrp xD, sym` page-symbol reference (the following
+					-- [xD, #:lo12:sym] access rides the getter's pointer).
+					cgm.validateGlobalPtr(st)
 				elseif ann == "funcref" then
-					-- `#! funcref` (x86_64): on a rip-relative lea to a FUNCTION
-					-- symbol, materialize the function's flight pointer (its
-					-- function-object capability) into the destination register,
-					-- so a later `#! store ptr` stores a code pointer C can call
-					-- indirectly. Shape: a lea of the form sym(%rip) to a bare
-					-- symbol (no @reloc decoration, no index, no displacement).
+					-- `#! funcref` (x86_64 and arm64): materialize a FUNCTION's
+					-- flight pointer (its function-object capability) into the
+					-- destination register, so a later `#! store ptr` stores a
+					-- code pointer C can call indirectly. x86_64 shape: a lea of
+					-- the form sym(%rip) to a bare symbol. arm64 shape: the adrp
+					-- of an `adrp xD, sym` / `add xD, xD, #:lo12:<alias>` pair.
 					-- Target RESOLUTION (same-file function vs extern vs data)
 					-- happens in the transform's annotation classification, which
 					-- has the driver's function/data maps.
-					if not cgm.globalSupport then
+					if not cgm.funcrefSupport then
 						err.at(st, "`funcref` is not yet supported on this target: " .. raw)
 					end
-					local bm = cgm.baseMnemonic(string.lower(st.mnemonic))
-					local mem = cgm.memOperand(st)
-					if bm ~= "lea" or not (mem and mem.base and mem.base.rc == "rip"
-						and mem.dispSym and not mem.dispReloc and not mem.index
-						and (mem.dispVal or 0) == 0) then
-						err.at(st, "`funcref` requires a rip-relative lea to a bare"
-							.. " function symbol (leaq sym(%rip), %reg): " .. raw)
+					if cgm.validateFuncref then
+						cgm.validateFuncref(st)
+					else
+						local bm = cgm.baseMnemonic(string.lower(st.mnemonic))
+						local mem = cgm.memOperand(st)
+						if bm ~= "lea" or not (mem and mem.base and mem.base.rc == "rip"
+							and mem.dispSym and not mem.dispReloc and not mem.index
+							and (mem.dispVal or 0) == 0) then
+							err.at(st, "`funcref` requires a rip-relative lea to a bare"
+								.. " function symbol (leaq sym(%rip), %reg): " .. raw)
+						end
 					end
 				elseif (c.control == "branch" or c.control == "condbranch")
 					and string.find(ann, "%(") then
@@ -759,16 +760,17 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 	local framePolicy = backend.frame  -- per-arch frame policy (analyzeFrame + rewrite)
 	local cc = cgm.cc
 
-	-- Same-file data objects collected by the driver (x86_64 global variables):
-	-- label -> { doSym, baseSym, readonly, exported, hidden, gpSym, gsSym,
-	-- payloadOff }. nil when the target has no globals support (arm64).
+	-- Same-file data objects collected by the driver (both architectures have
+	-- globals support now — x86_64 also collects writable data and commons,
+	-- arm64 readonly data only): label -> { doSym, baseSym, readonly,
+	-- exported, hidden, gpSym, gsSym, payloadOff }.
 	local dataGlobals = extra and extra.globals or nil
 
-	-- Same-file FUNCTION name resolution (x86_64, `#! funcref`): function and
-	-- alias-entry name -> owning function name (an alias shares the owner's
-	-- function object). subNames: local-subroutine names (no function object —
-	-- named for clean rejections). nil when the driver has no such resolution
-	-- (arm64, where `#! funcref` is rejected anyway).
+	-- Same-file FUNCTION name resolution (both architectures, `#! funcref`):
+	-- function and alias-entry name -> owning function name (an alias shares
+	-- the owner's function object); the driver always provides the map.
+	-- subNames: local-subroutine names (no function object — named for clean
+	-- rejections), nil when the file has no local subroutines.
 	local fnNames = extra and extra.fnNames or nil
 	local subNames = extra and extra.subNames or nil
 
@@ -790,6 +792,49 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 	-- very end of an unvalidated body would index past the last statement), and its
 	-- rewrites strip annotations, so validation must see the original statements.
 	if cgm.strictBodyValidation then
+		-- arm64 ldr-completed adrp pair rewrite (BEFORE validation, so the
+		-- forged-address admission sees the modeled pair shape):
+		-- `adrp xA, sym` / `ldr xD, [xA, #:lo12:sym]` loads a constant through
+		-- the page-completed address; the modeled spelling inserts the pair's
+		-- completion add (`add xA, xA, #:lo12:sym`) and strips the ldr's
+		-- symbolic index, so the same-file-data adrp/add:lo12: pair machinery
+		-- seeds the capability and the ldr lowers as an ordinary checked
+		-- access through it. The two spellings compute the identical address
+		-- (page(sym) + lo12(sym) == sym's exact address for a page-aligned
+		-- symbol reference with a matching :lo12: completion).
+		if cgm.matchAdrpGlobalPair and dataGlobals then
+			local out2 = {}
+			for i = 1, #body do
+				local st = body[i]
+				local nxt = body[i + 1]
+				out2[#out2 + 1] = st
+				if st.kind == "insn" and nxt and nxt.kind == "insn"
+					and string.lower(st.mnemonic or "") == "adrp" then
+					local aOps = st.operands or {}
+					local dst, symOp = aOps[1], aOps[2]
+					local m = string.lower(nxt.mnemonic or "")
+					local mem = cgm.memOperand(nxt)
+					if dst and dst.kind == "reg" and symOp and symOp.kind == "sym"
+						and not symOp.reloc and m == "ldr" and mem
+						and mem.base and mem.base.kind == "reg"
+						and mem.base.name == dst.name and mem.index
+						and mem.index.kind == "sym" and mem.index.reloc == "lo12"
+						and string.match(mem.index.text or "", "^([%w_.$]+)") == string.match(symOp.text or "", "^([%w_.$]+)")
+						and dataGlobals[string.match(symOp.text or "", "^([%w_.$]+)")] and not mem.writeback then
+						-- insert the completion add and strip the ldr's index
+						table.insert(out2, {
+							kind = "insn", mnemonic = "add",
+							operands = { dst, dst, mem.index },
+							raw = "// synthesized: completion of the adrp constant-load pair",
+							line = st.line, file = st.file,
+						})
+						mem.index = nil
+						nxt.raw = (nxt.raw or "") .. " // (symbolic index stripped: completed by the synthesized add above)"
+					end
+				end
+			end
+			body = out2
+		end
 		validateBody(body, cgm, name, dataGlobals)
 	end
 	prof.mark("  [" .. name .. "] validateBody")
@@ -1441,10 +1486,13 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 	-- adrp/add:lo12: pair.
 	local globalLeaNodes, globalMemNodes, globalGetterNodes = {}, {}, {}
 	local globalAdrpNodes = {}
-	-- `#! funcref` nodes (x86_64): a rip-relative lea to a FUNCTION symbol.
-	-- Value: { fo = <owner name> } for a same-file function (materialize the
-	-- function object directly) or { getter = <sym> } for an extern function
-	-- (materialize through the cross-module getter, like `#! global ptr`).
+	-- `#! funcref` nodes (both architectures): a rip-relative lea (x86_64) or
+	-- the annotated adrp of an adrp/add:lo12: pair (arm64) to a FUNCTION
+	-- symbol. Value: { fo = <owner name> } for a same-file function (arm64
+	-- adds adrpOp — the annotated adrp, for the #:lo12: pair completion) or
+	-- { getter = <sym> } for an extern function (materialize through the
+	-- cross-module getter, like `#! global ptr`; x86_64 only — the arm64 adrp
+	-- shape resolves same-file functions).
 	local funcrefNodes = {}
 
 	local loadPtrDefs, storePtrNodes, callNodes, allocaResultDefs = {}, {}, {}, {}
@@ -1483,12 +1531,83 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 			-- unannotated rip-relative lea to anything but a body-local code label
 			-- is a clean rejection (it would silently materialize a raw address).
 			if dataGlobals then
+				-- arm64 `#! global ptr` (the extern-getter adrp; shape-validated
+				-- by validateBody's cgm.validateGlobalPtr, forged-address-
+				-- admitted by cgm.checkForgedAddress): resolve the target like
+				-- the x86_64 rip-relative classification below. A same-file data
+				-- object is the adrp/add:lo12: pair machinery's business (an
+				-- annotation there is a conflict — the getter would bypass the
+				-- pair's data object), a body-local code label is not a global
+				-- at all, and anything else (an .extern symbol — including a
+				-- same-file FUNCTION, whose pizlonated_<sym> getter exists with
+				-- the same contract) is a getter node. Gated on cgm.adrpGetterSym
+				-- (arm64-only hook), so no x86_64 path is touched.
+				if cgm.adrpGetterSym and ann == "global ptr" then
+					local symOp = cgm.adrpGetterSym(node.stmt)
+					if not symOp then
+						err.at(node.stmt, "internal error: `global ptr` annotation on"
+							.. " a non-adrp statement: " .. raw)
+					end
+					local base = string.match(symOp.text or "", "^([^+]+)")
+					if dataGlobals[base] then
+						err.at(node.stmt, "`global ptr` target '" .. symOp.text .. "' is a"
+							.. " same-file data object (it materializes through the"
+							.. " adrp/add:lo12: pair machinery; the getter annotation is"
+							.. " only for extern globals): " .. raw)
+					elseif bodyLocalLabels[symOp.text] then
+						err.at(node.stmt, "`global ptr` target '" .. symOp.text
+							.. "' is a local code label, not a global: " .. raw)
+					elseif fnNames and fnNames[symOp.text] then
+						-- A same-file FUNCTION would lower through the getter
+						-- (pizlonated_<sym> exists for every function) and hand
+						-- the body the function OBJECT pointer; the following
+						-- [xD, #:lo12:sym] access would then read the function
+						-- object as data - a clean filc safety trap at runtime
+						-- ("cannot read pointer to special object"), but the
+						-- spelling is meaningless up front: a function address
+						-- materializes through `#! funcref` + the flight-pointer
+						-- pair. Fail closed at compile time, like the same-file
+						-- data-object case above.
+						err.at(node.stmt, "`global ptr` target '" .. symOp.text .. "' is a"
+							.. " same-file function, not a global (a function address"
+							.. " materializes through `#! funcref` and its"
+							.. " adrp/add:lo12: flight-pointer pair; the getter"
+							.. " annotation would read the function object as data): "
+							.. raw)
+					end
+					globalGetterNodes[node] = symOp.text
+				end
 				-- arm64 same-file data: record this node when its statement is the
 				-- ADD of a matched adrp/add:lo12: pair (the pair's adrp node needs
 				-- no special handling — it flows through the plain arm and renders
 				-- verbatim).
 				local gdesc = adrpPairDesc[node.stmt]
 				if gdesc then globalAdrpNodes[node] = gdesc end
+				if ann == "funcref" and cgm.adrpGetterSym and cgm.adrpGetterSym(node.stmt) then
+					-- `#! funcref` on the arm64 pair shape (the adrp of an
+					-- `adrp xD, sym` / `add xD, xD, #:lo12:<alias>` pair): the
+					-- target must be a FUNCTION. Resolution mirrors the x86 lea
+					-- path below (same-file function / extern / clean rejections).
+					local sym = cgm.adrpGetterSym(node.stmt).text
+					if fnNames and fnNames[sym] then
+						funcrefNodes[node] = { fo = fnNames[sym], adrpOp = cgm.adrpGetterSym(node.stmt) }
+					elseif dataGlobals and dataGlobals[sym] then
+						err.at(node.stmt, "`funcref` target '" .. sym .. "' is a data"
+							.. " object, not a function: " .. raw)
+					elseif bodyLocalLabels[sym] then
+						err.at(node.stmt, "`funcref` target '" .. sym .. "' is a local"
+							.. " code label, not a function: " .. raw)
+					elseif subNames and subNames[sym] then
+						err.at(node.stmt, "`funcref` target '" .. sym .. "' is a local"
+							.. " subroutine (it has no function object to point at): "
+							.. raw)
+					else
+						err.at(node.stmt, "`funcref` target '" .. sym .. "' is not a"
+							.. " same-file function (an extern funcref rides the"
+							.. " cross-module getter through a lea on x86_64; the"
+							.. " arm64 adrp shape resolves same-file functions): " .. raw)
+					end
+				end
 				local mem = cgm.memOperand(node.stmt)
 				if mem and mem.base and mem.base.rc == "rip" and mem.dispSym
 					and not mem.dispReloc and not mem.index then
@@ -1636,9 +1755,11 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 					else err.at(node.stmt, "internal error: bad ptr-atomic shape " .. tostring(shape)) end
 				end
 			elseif ann == "global ptr" and cgm.globalSupport then
-				-- shape-validated by validateBody; recorded above (globalGetterNodes)
-				-- or same-file (globalLeaNodes/globalMemNodes) — nothing further.
-			elseif ann == "funcref" and cgm.globalSupport then
+				-- shape-validated by validateBody; recorded above
+				-- (globalGetterNodes — the x86_64 rip-relative lea/access, the
+				-- arm64 extern-getter adrp) or same-file
+				-- (globalLeaNodes/globalMemNodes/globalAdrpNodes) — nothing further.
+			elseif ann == "funcref" and cgm.funcrefSupport then
 				-- shape-validated by validateBody; resolved above (funcrefNodes).
 			elseif node.c.control == "call" and ann then
 				callNodes[node] = ann
@@ -1673,6 +1794,135 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 						.. " instruction: " .. raw)
 				end
 				err.at(node.stmt, "unrecognized annotation: " .. ann .. " (on: " .. raw .. ")")
+			end
+		end
+	end
+
+	-- arm64 `#! global ptr` access stripping. The getter adrp defines its
+	-- destination web as the EXTERN global's payload address (what the getter
+	-- returns), while the original adrp produced the symbol's PAGE address — so
+	-- the following `[xD, #:lo12:sym]` access is NOT a page-relative offset
+	-- anymore: page(sym) + lo12(sym) is exactly the payload address the getter
+	-- returns, so the matching :lo12: index strips to a plain [xD] access, which
+	-- lowers as an ordinary checked access through the getter web (computeAddr
+	-- finds capLo = the web's lower, seeded by ptrflow below). An access whose
+	-- symbolic index names anything else, or a numeric/register-index/writeback
+	-- form, would access a DIFFERENT address than the original program (the
+	-- getter provides the object's exact address, not its page) and is a clean
+	-- rejection. The strip is keyed on WEB IDENTITY: node.opTemp[mem.base] is
+	-- the reaching-def web of the base register at this access (the lift's
+	-- reaching-definion components), so only accesses whose base actually
+	-- carries the getter's value are rewritten — a redefinition or a copy to
+	-- another register starts a new web and keeps the (already rejecting)
+	-- symbolic-index path. Webs with CONFLICTING getter definitions (two
+	-- annotated adrps to different symbols joined into one web) are marked
+	-- ambiguous and reject rather than silently picking one — the map write is
+	-- deterministic (first-wins with an explicit conflict marker, never
+	-- pairs()-order-dependent).
+	local getterWebSym = {}
+	if cgm.adrpGetterSym then
+		for n, sym in pairs(globalGetterNodes) do
+			local dt = n.defTemps and n.defTemps[1]
+			if dt then
+				if getterWebSym[dt] ~= nil and getterWebSym[dt] ~= sym then
+					getterWebSym[dt] = false   -- ambiguous: two symbols, one web
+				elseif getterWebSym[dt] == nil then
+					getterWebSym[dt] = sym
+				end
+			end
+		end
+		for _, node in lf.nodes do
+			if node.kind == "insn" and node.opTemp then
+				local mem = cgm.memOperand(node.stmt)
+				if mem and mem.base and node.opTemp[mem.base] ~= nil then
+					local sym = getterWebSym[node.opTemp[mem.base]]
+					if sym == false then
+						err.at(node.stmt, "memory access through a `global ptr` web"
+							.. " with conflicting getter definitions cannot be"
+							.. " materialized: " .. (node.stmt.raw or "?"))
+					elseif sym and mem.writeback then
+						err.at(node.stmt, "memory access through a `global ptr` web"
+							.. " must be a plain [base] access (writeback would advance"
+							.. " the getter-provided pointer, which the original"
+							.. " program's page-address arithmetic never did): "
+							.. (node.stmt.raw or "?"))
+					elseif sym and mem.index and mem.index.kind == "sym" then
+						-- A symbolic offset after a getter adrp is only equivalent
+						-- to the original program when it is the matching bare
+						-- #:lo12:<sym> (page(sym) + lo12(sym) == the payload
+						-- address the getter returns). Anything else names a
+						-- different page-relative address.
+						if mem.index.reloc == "lo12" and mem.index.text == sym
+							and not mem.shift then
+							mem.index = nil
+						else
+							err.at(node.stmt, "memory access through a `global ptr`"
+								.. " web must be a plain [base] access, a register-indexed"
+								.. " access, or the matching [base, #:lo12:" .. sym
+								.. "] form (the getter returns the object's exact payload"
+								.. " address, so any other symbolic index would reach a"
+								.. " different address than the original program): "
+								.. (node.stmt.raw or "?"))
+						end
+					elseif sym and mem.index and mem.index.kind == "imm"
+						and (mem.index.value or tonumber(mem.index.text) or 0) ~= 0 then
+						-- A nonzero numeric index is page-relative in the original
+						-- program (adrp produced the PAGE address) but would apply
+						-- against the payload address the getter returns: reject.
+						err.at(node.stmt, "memory access through a `global ptr` web"
+							.. " must not carry a nonzero numeric offset (the original"
+							.. " program's offset was page-relative; the getter returns"
+							.. " the object's exact payload address): "
+							.. (node.stmt.raw or "?"))
+					end
+				end
+			end
+		end
+	end
+
+	-- arm64 `#! funcref` pair completion. The annotated adrp's symbol operand
+	-- was rewritten to the flight-pointer symbol (pizlonatedFO_<owner>+16) —
+	-- the page address it produces CHANGED, so the pair's `add xD, xD,
+	-- #:lo12:<alias>` must name the same symbol (the original :lo12: names the
+	-- function's own label, an alias whose page offset belongs to the OLD page
+	-- arithmetic). Rewriting the add's symbol makes the pair evaluate exactly
+	-- the flight-pointer address. Keyed on WEB IDENTITY like the getter strip
+	-- above: only an add whose source register actually carries the funcref
+	-- web's value is rewritten; conflicting funcref definitions in one web
+	-- reject rather than silently picking one.
+	local funcrefWebFo = {}
+	if cgm.adrpGetterSym then
+		for n, fref in pairs(funcrefNodes) do
+			if fref.adrpOp then
+				local dt = n.defTemps and n.defTemps[1]
+				if dt then
+					if funcrefWebFo[dt] ~= nil and funcrefWebFo[dt] ~= fref.fo then
+						funcrefWebFo[dt] = false   -- ambiguous: two functions, one web
+					elseif funcrefWebFo[dt] == nil then
+						funcrefWebFo[dt] = fref.fo
+					end
+				end
+			end
+		end
+		for _, node in lf.nodes do
+			if node.kind == "insn" and node.opTemp then
+				local st = node.stmt
+				if string.lower(st.mnemonic or "") == "add" and st.operands
+					and #st.operands >= 3 then
+					local symOp = st.operands[3]
+					local srcOp = st.operands[2]
+					if symOp and symOp.kind == "sym" and symOp.reloc == "lo12"
+						and srcOp and srcOp.kind == "reg" and node.opTemp[srcOp] ~= nil then
+						local fo = funcrefWebFo[node.opTemp[srcOp]]
+						if fo == false then
+							err.at(st, "`#:lo12:` completion of a `funcref` web with"
+								.. " conflicting funcref definitions cannot be"
+								.. " materialized: " .. (st.raw or "?"))
+						elseif fo then
+							symOp.text = "pizlonatedFO_" .. fo .. "+16"
+						end
+					end
+				end
 			end
 		end
 	end
@@ -1881,11 +2131,14 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 	-- their lower temps. (Same-file DIRECT accesses and extern direct accesses
 	-- are scalar — they materialize a fresh (iv, lo) pair at the access site,
 	-- never a web pointer.) arm64's globalAdrpNodes seed the ADD statement of a
-	-- same-file adrp/add:lo12: pair the same way.
+	-- same-file adrp/add:lo12: pair the same way, and arm64's extern-getter
+	-- adrp nodes (adrpGetterSym — the adrp IS the pointer definition, unlike
+	-- the x86_64 lea/ACCESS shapes) seed the adrp's destination web.
 	for n in pairs(globalLeaNodes) do ptrSeedDefs[n] = true end
 	for n in pairs(globalAdrpNodes) do ptrSeedDefs[n] = true end
 	for n in pairs(globalGetterNodes) do
-		if cgm.baseMnemonic(string.lower(n.stmt.mnemonic)) == "lea" then
+		if cgm.baseMnemonic(string.lower(n.stmt.mnemonic)) == "lea"
+			or (cgm.adrpGetterSym and cgm.adrpGetterSym(n.stmt)) then
 			ptrSeedDefs[n] = true
 		end
 	end
@@ -2000,7 +2253,12 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 	local pf = ptrflow.analyze(lf,
 		{ argPtrTemps = argPtrTemps, loadPtrDefs = ptrSeedDefs, allocaResultDefs = allocaResultDefs,
 			callPtrDefs = callPtrDefs, capSave = capSaveNodes, capRestore = capRestoreNodes },
-		allocTemp, { baseMnemonic = cgm.baseMnemonic, widenSwaps = backend.arch == "x86_64" })
+		allocTemp, { baseMnemonic = cgm.baseMnemonic,
+			-- The dynamic-lower widening (conflicting pointer merges: x86 cmov
+			-- selects, arm64 csel selects — poly1305_init's function-pointer
+			-- choice — and loop-carried swaps) runs on BOTH architectures.
+			-- (The xchg arm never fires on arm64: no such mnemonic exists.)
+			widenSwaps = true })
 	prof.mark("  [" .. name .. "] ptrflow")
 
 	-- `use capability` validation. Pointer flow already honored each
@@ -3610,9 +3868,11 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 	-- Global-variable materializations (x86_64; reached only when the driver
 	-- collected data objects or a `#! global ptr` annotation was validated).
 	--
-	-- emitGlobalGetter: EXTERN global — call pizlonated_<sym>@PLT (rdi=myth,
-	-- rsi=0; result rax=intval, rdx=lower), the exact cross-module contract
-	-- FilPizlonator emits for an address-of-global. An injected nounwind runtime
+	-- emitGlobalGetter: EXTERN global — call pizlonated_<sym> (x86_64:
+	-- pizlonated_<sym>@PLT, rdi=myth, rsi=0 -> rax=intval, rdx=lower; arm64:
+	-- x0=myth, x1=0 -> x0=intval, x1=lower), the exact cross-module contract
+	-- FilPizlonator emits for an address-of-global (the arm64 (x0, x1) return
+	-- pair verified against filcc -S output). An injected nounwind runtime
 	-- call: caller-saved clobbers, fpSave/fpRestore, counterGuard; NO exception
 	-- branch (getters are nounwind) and NO root store (a global's lower is a
 	-- link-time constant into static ELF memory — FUGC never moves it).
@@ -4650,19 +4910,21 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 			elseif node.stmt.localCall then
 				-- A local call is an unconditional jump to the per-caller clone's
 				-- entry, with the continuation address materialized into the
-				-- clone's shared retaddr temp (the no-push clone model: rsp never
-				-- moves, and the temp lives in a web the program cannot address).
-				-- A clone with exactly ONE continuation dispatches with a plain
-				-- jmp and never reads the temp: skip the lea.
+				-- clone's shared retaddr temp (the no-push clone model: rsp/sp
+				-- never moves, and the temp lives in a web the program cannot
+				-- address). A clone with exactly ONE continuation dispatches with
+				-- a plain jump and never reads the temp: skip the materialization.
+				-- x86_64: leaq cont(%rip); arm64: adrp+add :lo12: (cg.leaSymAddr
+				-- is the per-arch hook).
 				local lc = node.stmt.localCall
 				if #clonesInfo[lc.clone].conts > 1 then
-					cg.leaRipSym(retaddrTemps[lc.clone], lc.cont)
+					cg.leaSymAddr(retaddrTemps[lc.clone], lc.cont)
 				end
 				cg.jump(lc.entry)
 			elseif node.stmt.localRet then
 				-- A local ret is a multi-way branch to the clone's continuations:
 				-- compare the retaddr temp against each continuation's address
-				-- (the final one falls to an unconditional jmp — totality is
+				-- (the final one falls to an unconditional jump — totality is
 				-- guaranteed, the clone is only reachable through our callsites).
 				-- The compare clobbers the flags; flags are documented
 				-- call-clobbered across local calls (see flagsLiveFrom).
@@ -4671,7 +4933,7 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 				local conts = clonesInfo[lr.clone].conts
 				for k = 1, #conts - 1 do
 					local scratch = allocTemp({ role = "localret" })
-					cg.leaRipSym(scratch, conts[k])
+					cg.leaSymAddr(scratch, conts[k])
 					cg.cmpBranch(scratch, t, "eq", conts[k])
 				end
 				cg.jump(conts[#conts])
@@ -4767,19 +5029,45 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 						emitStackBufAddrCheck(node, mem, node.stmt.x86StackBufAddr)
 					end)
 				end
-				if fref then
-					-- `#! funcref` lea (x86_64): define (iv, lower) as the
-					-- function's flight pointer. This is a pointer seed (ptrflow
-					-- allocated the destination's lower temp); the lower is a
-					-- link-time constant into static ELF memory — no GC root
+				if cgm.isHint and cgm.isHint(node.stmt) then
+					-- arm64 memory-neutral hint (prfm/prfum): a prefetch HINT that
+					-- architecturally never faults and has no data effect, so it needs
+					-- NO memory modeling at all — emit verbatim (the arm64 counterpart
+					-- of x86_64's prefetch* passthrough; the hook exists on the arm64
+					-- codegen only, so x86_64 is untouched). An access-guard
+					-- annotation on a hint would be silently dropped (there is no
+					-- access to guard) — reject that instead.
+					if node.useCapTemp or node.newCapTemp then
+						err.at(node.stmt, "`use capability` on a memory hint is not"
+							.. " supported (a hint performs no access to guard): "
+							.. (node.stmt.raw or "?"))
+					end
+					if not (cg.emitPinned and cg.emitPinned(node)) then emit(node) end
+				elseif fref then
+					-- `#! funcref` (x86_64 lea / arm64 adrp): define (iv, lower)
+					-- as the function's flight pointer. This is a pointer seed
+					-- (ptrflow allocated the destination's lower temp); the lower
+					-- is a link-time constant into static ELF memory — no GC root
 					-- store (exactly like the global getters).
 					local dstIv = node.defTemps and node.defTemps[1]
 					if not dstIv then
-						err.at(node.stmt, "`funcref` lea has no modeled (GPR) destination"
+						err.at(node.stmt, "`funcref` has no modeled (GPR) destination"
 							.. " register: " .. (node.stmt.raw or "?"))
 					end
 					local dstLo = pf.lowerTemp[dstIv]
-					if fref.fo then
+					if fref.adrpOp then
+						-- arm64 pair shape: retarget the adrp's symbol operand to
+						-- the function object's payload (pizlonatedFO_<owner>+16 —
+						-- the flight-pointer address, exactly the getter's output);
+						-- the operand renders verbatim. The pair's add is rewritten
+						-- to the same symbol by the funcrefWebFo walk below (its
+						-- :lo12: must complete the NEW page address). The
+						-- synthesized payload pair defines the capability lower.
+						local foSym = "pizlonatedFO_" .. fref.fo .. "+16"
+						fref.adrpOp.text = foSym
+						emit(node)
+						cg.leaAdrpLo12(dstLo, foSym)
+					elseif fref.fo then
 						-- Same-file function: the function object is emitted by
 						-- this module, so materialize it directly — retarget the
 						-- lea to pizlonatedFO_<owner>+16(%rip), exactly the
@@ -4846,6 +5134,35 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 					local dstLo = pf.lowerTemp[dstIv]
 					emit(node)
 					cg.leaAdrpLo12(dstLo, gadrp.baseSym)
+				elseif gget and cgm.adrpGetterSym and cgm.adrpGetterSym(node.stmt) then
+					-- Extern `#! global ptr` adrp (arm64): the getter call defines
+					-- the (iv, lo) pointer web — the arm64 counterpart of the
+					-- x86_64 `#! global ptr` lea above. The getter is the
+					-- cross-module contract FilPizlonator emits for an
+					-- address-of-global (x0=myth, x1=0 -> x0=intval, x1=lower,
+					-- verified against filcc -S output), an injected nounwind
+					-- runtime call: caller-saved clobbers, fpSave/fpRestore,
+					-- counterGuard, NO exception branch (getters are nounwind)
+					-- and NO root store (a global's lower is a link-time constant
+					-- into static ELF memory — FUGC never moves it). The adrp
+					-- itself renders NOTHING (the getter's returned payload
+					-- address replaces the page address it would have produced);
+					-- the following [xD, #:lo12:sym] access — its symbolic index
+					-- stripped in the classification walk above — lowers as an
+					-- ordinary checked access through this web.
+					local dstIv = node.defTemps and node.defTemps[1]
+					if not dstIv then
+						err.at(node.stmt, "`global ptr` adrp has no modeled (GPR)"
+							.. " destination register: " .. (node.stmt.raw or "?"))
+					end
+					local dstLo = pf.lowerTemp[dstIv]
+					if not dstLo then
+						err.at(node.stmt, "internal error: `global ptr` adrp web was"
+							.. " not seeded as a pointer: " .. (node.stmt.raw or "?"))
+					end
+					withFlagSave(flagsLiveFrom(nodeIndex[node]), function()
+						emitGlobalGetter(gget, dstIv, dstLo)
+					end)
 				elseif gget and cgm.baseMnemonic(string.lower(node.stmt.mnemonic)) == "lea" then
 					-- Extern `#! global ptr` lea: the getter call defines (iv, lo).
 					local dstIv = node.defTemps and node.defTemps[1]
@@ -5070,17 +5387,26 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 						cg.move(copies[1].dst, copies[1].src, true)
 					end
 				elseif dyn.cmov then
-					-- A cmov's lockstep copy must be CONDITIONAL like the iv merge
-					-- it mirrors: emit a cmov on the lower temps with the node's
-					-- own condition, immediately after the iv cmov — nothing
-					-- between the two writes the flags, so the lower cmov reads
-					-- exactly the condition the iv cmov consumed. (The rmw shape
-					-- — the destination lower is both used and defined — matches
-					-- the hardware cmov's.)
+					-- A cmov's (and an arm64 csel's) lockstep copy must be
+					-- CONDITIONAL like the iv merge it mirrors: emit a cmov on
+					-- the lower temps with the node's own condition, immediately
+					-- after the iv cmov — nothing between the two writes the
+					-- flags, so the lower cmov reads exactly the condition the
+					-- iv cmov consumed. (The rmw shape — the destination lower is
+					-- both used and defined — matches the hardware select's.)
+					-- x86 re-spells the node's own mnemonic (the condition is
+					-- encoded there); arm64's csel carries the condition as an
+					-- operand and reads BOTH origins' lowers (the rmw input's
+					-- pre-widening lower via cp.rmwLo), so the backend hook
+					-- re-spells the operand form.
 					for _, cp in dyn.copies do
-						local mnem = node.stmt and node.stmt.mnemonic or "cmov"
-						emit(build.insn(mnem, { build.rt(cp.dst), build.rt(cp.src) },
-							{ defs = { cp.dst }, uses = { cp.dst, cp.src } }))
+						if cg.emitDynCmov then
+							cg.emitDynCmov(cp.dst, cp.src, node, cp.rmwLo, cp.srcWeb)
+						else
+							local mnem = node.stmt and node.stmt.mnemonic or "cmov"
+							emit(build.insn(mnem, { build.rt(cp.dst), build.rt(cp.src) },
+								{ defs = { cp.dst }, uses = { cp.dst, cp.src } }))
+						end
 					end
 				else
 					for _, cp in dyn.copies do cg.move(cp.dst, cp.src, true) end

@@ -208,11 +208,12 @@ are one annotation away:
   through globals (pointer stores into writable globals register them with
   the GC).
 - `#! global ptr` — on a rip-relative lea or any rip-relative memory access
-  to an EXTERN global (defined in another module): materializes the flight
-  pointer by calling the global's `pizlonated_<sym>` getter, then seeds
-  (lea form) or checks-and-accesses (direct form). Extern globals without
-  the annotation are compile-time rejections, as is any unresolvable
-  rip-relative reference. arm64 gets the readonly LOCAL subset of the same
+  to an EXTERN global (defined in another module) on x86_64, or on an
+  `adrp xD, sym` page-symbol reference to a bare extern symbol on arm64:
+  materializes the flight pointer by calling the global's `pizlonated_<sym>`
+  getter, then seeds (lea/adrp form) or checks-and-accesses (direct form).
+  Extern globals without the annotation are compile-time rejections, as is
+  any unresolvable rip-relative reference. arm64 gets the readonly LOCAL subset of the same
   machinery (see the next section) and keeps the historical rejections
   everywhere else.
 
@@ -245,11 +246,44 @@ rip-relative lea does:
   `.ascii`/`.asciz`. One data object per maximal block, so a sub-label and
   reads past it through the base label behave like on x86_64.
 - Still rejected on arm64: writable sections (`.data`/`.bss`) and
-  `.comm`/`.lcomm`, exported (`.globl`) data labels (the getter machinery is
-  x86_64 machine code and arm64 has no extern-global access),
+  `.comm`/`.lcomm`, exported (`.globl`) data labels (same-file data object
+  emission is x86_64 machine code; the arm64 `global ptr` getter access
+  only reads other modules' globals),
   `adr xN, sym` (even to a collected table), a lone `adrp` without the
-  matching `add :lo12:`, `ldr xN, sym` literal pools, `:got:` relocations,
-  `:lo12:` folded into a memory operand, and extern `#! global ptr`.
+  matching `add :lo12:` (or without `#! global ptr` and an extern target),
+  `ldr xN, sym` literal pools, `:got:` relocations, and any `:lo12:` folded
+  into a memory operand EXCEPT the matching `[xD, #:lo12:sym]` access
+  through a `#! global ptr` adrp (where the getter's exact-payload-address
+  contract makes the checked address match the accessed address); a
+  nonzero numeric offset, a mismatched symbolic index, or writeback on a
+  `#! global ptr` web stays rejected.
+
+### Extern globals on arm64 (`#! global ptr`)
+
+The OpenSSL arm64 dispatchers read `OPENSSL_armcap_P` — an extern global
+defined in crypto/armcap.c — with `adrp x16,OPENSSL_armcap_P` +
+`ldr w16,[x16,#:lo12:OPENSSL_armcap_P]`. Annotated with `#! global ptr`,
+the adrp materializes the getter's flight pointer instead of the page
+address:
+
+    adrp x16,OPENSSL_armcap_P   ;! global ptr
+    ldr  w16,[x16,#:lo12:OPENSSL_armcap_P]
+
+- The getter call (`pizlonated_<sym>`; x0=myth, x1=0 -> x0=intval, x1=lower,
+  the exact contract filcc emits for an address-of-global, verified against
+  `filcc -S` output) is an injected nounwind runtime call: caller-saved
+  clobbers, fpSave/fpRestore vector preservation, counterGuard; no exception
+  branch, no GC root store (a global's lower is a link-time constant into
+  static ELF memory).
+- The adrp's destination web is seeded as a pointer (ptrflow allocates its
+  lower), so every later access through it — the matching `#:lo12:` load
+  (stripped to a plain `[base]` access), register-indexed accesses, and
+  ALU-derived offsets — runs the ordinary capability check.
+- A same-file data object annotated `#! global ptr` rejects (it materializes
+  through the adrp/add:lo12: pair machinery), as does a body-local code
+  label, and an unannotated adrp to an extern global rejects with the
+  x86_64-style guidance message (annotate the instruction with
+  `//! global ptr`).
 
 ### Function references (x86_64)
 
@@ -316,42 +350,54 @@ supported". `.section .init_array` pointer initializers stay rejected.
   register-only), and indirect branches (`jmp *%rdi`, `br xN`) — an
   uncontrolled branch cannot be made memory-safe.
 
-### Local subroutines (x86_64)
+### Local subroutines (x86_64 and arm64)
 
-An unannotated `call` to a file-local subroutine works with NO signature —
-the OpenSSL perlasm shape: a non-`.globl`, non-signature label (with or
+An unannotated `call`/`bl` to a file-local subroutine works with NO signature
+— the OpenSSL perlasm shape: a non-`.globl`, non-signature label (with or
 without `.type name,@function`) whose region contains a `ret`, called from a
 function body (or from another subroutine) with a custom caller/callee
-register convention. sarcasm compiles each call as an unconditional jump to a
-per-caller CLONE of the subroutine and each clone `ret` as a multi-way branch
-back to the continuations, so lift/regalloc color caller+clones as one
-function — argument/result registers, clobbered caller-saved registers, and
-the caller's frame slots all follow the ordinary web rules. Details:
+register convention. On arm64 this covers the corpus's three shapes: top-level
+subroutines (vpaes's `_vpaes_encrypt_preheat`, keccak's `KeccakF1600_int`),
+entry-adjacent alias labels of signatured functions (aesv8-armx's `bl
+.Lenc_key` naming the second label at `aes_v8_set_encrypt_key:` — the owner's
+WHOLE body, frame setup included, is the clone), and mid-body labels inside a
+signatured function (the aesni `.Lkey_expansion_*` shape). sarcasm compiles
+each call as an unconditional jump to a per-caller CLONE of the subroutine and
+each clone `ret` as a multi-way branch back to the continuations, so
+lift/regalloc color caller+clones as one function — argument/result registers,
+clobbered caller-saved registers, and the caller's frame slots all follow the
+ordinary web rules. Details:
 
 - A call target may also be a label in the MIDDLE of a subroutine's body (the
   clone is then [mid-label .. the region's ret(s)]).
 - Nested non-recursive local calls work (each clone gets its own
   continuations); recursion — direct or mutual — is a compile-time error.
-- The stack pointer is never moved (no hardware push), so a subroutine
+- The stack pointer is never moved (no hardware push). On x86_64 a subroutine
   written against the return-address-compensated `N+8(%rsp)` convention (the
   rsaz/mont5/aesni-gcm subs) sees its rsp-relative displacements biased by -8:
   its `8(%rsp)` keys to the caller's slot 0, and `leaq 8(%rsp),%rdi` becomes
   `leaq 0(%rsp),%rdi`, which the region redirect resolves into the caller's
   promoted frame region (the fixed-frame escape promotion: when the caller's
   frame address escapes, its frame becomes a garbage-collected allocation —
-  see DESIGN.md).
+  see DESIGN.md). On arm64 `bl` pushes no return-address word, so clone
+  accesses key depth-normally and the clone's own prologue (`stp
+  x29,x30,[sp,#-N]!` / `sub sp`) is mid-body sp movement the CFG depth
+  fixpoint models; the clone's ret resumes its continuations at the CALLSITE's
+  depth/anchor (the clone's frame machinery is dropped like a top-level
+  frame), and the sub's stores into the caller's frame above its sp (keccak's
+  `stp x28,x30,[sp,#16]`, "32 bytes on top are mine") key to the same slot
+  webs as the caller's own reads at the callsite depth.
 - `#! local` is accepted as an optional explicit marker on such calls
   (validated to resolve the same way; a mismatch is a compile error).
 - A subroutine may set up its own frame with a constant `sub` (torn down
   before its `ret`): the clone accesses the caller's frame and spills like
-  any other code, keyed at the perturbed depth with the same -8 bias.
-- The flags flow into the subroutine (a hardware `call` preserves them) and
-  are clobbered by its return (the ret dispatch compares). A subroutine that
-  falls off its end (a `ud2` is not a fall-off — a trap ends the path, like a
-  `ret`), a
+  any other code, keyed at the perturbed depth with the same -8 bias (x86_64).
+- The flags flow into the subroutine (a hardware `call`/`bl` preserves them)
+  and are clobbered by its return (the ret dispatch compares). A subroutine
+  that falls off its end (a trap is not a fall-off — `ud2` on x86_64, `brk`
+  on arm64 end the path, like a `ret`), a
   branch out of a subroutine that is not a mid-body tail join (below), and a
-  `.globl` no-signature label are compile-time errors; on arm64 a discovered
-  local subroutine is a clean "not yet supported" error.
+  `.globl` no-signature label are compile-time errors on both architectures.
 
 ### Cross-function jumps (x86_64)
 
@@ -824,7 +870,21 @@ complete reject lists.
 Tests live in `filc/tests/` in directories named `sarcasm*`; run
 `filc/run-tests -f sarcasm` from the repo root (`-t <name>` for one). The
 suite asserts results, traps, and compile rejections; extension-dependent
-tests skip cleanly on unsupported hardware.
+tests skip cleanly on unsupported hardware. The sarcasm x86_64 codegen is
+verified unchanged by golden-master sweeps over the whole test corpus (zero
+x86_64 output diffs in every sweep); actual x86_64 *execution* of the
+sarcastic OpenSSL build was not run in the arm64-port session (its container
+is aarch64) — see the x86_64 preservation note and the OpenSSL 4 arm64 port
+section in `DESIGN.md`.
+
+The golden-master sweep is a committed script,
+`projects/sarcasm/sarcasm-golden-sweep.sh`: it builds HEAD's sarcasm into a
+scratch prefix and sweeps every `filc/tests/*/*.s` input through it and the
+installed one, under both `--x86_64` and `--arm64` with `-S`, comparing exit
+code + stdout + stderr + output bytes DIRECTLY per input, and exits nonzero on
+any x86_64 diff. The sweep compares OUTPUTS DIRECTLY against HEAD over the
+full corpus — diff-set identity between variants is NOT a substitute (the
+round-5 PTR_ALU regression shipped through a set-identity check).
 
 ## More documentation
 

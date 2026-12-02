@@ -231,6 +231,16 @@ local function parseSimple(field: string)
 		end
 		return rl
 	end
+	-- reloc-decorated symbol with the `#` immediate introducer (`#:lo12:sym`):
+	-- gas accepts this spelling of the bare `:lo12:sym` form below, and OpenSSL's
+	-- arm64 perlasm emits exactly it (`add xN, xN, #:lo12:sym` in the adrp+add
+	-- constant-table pairs), so it parses to the SAME operand the bare spelling
+	-- produces (the `#` introduces an immediate, but a reloc decoration names a
+	-- symbol — it must not be eaten as one).
+	local hreloc, hsym = string.match(field, "^#:(%w+):(.+)$")
+	if hreloc then
+		return { kind = "sym", text = hsym, reloc = hreloc }
+	end
 	-- immediate: #num, num, 0x..., -num
 	local imm = string.match(field, "^#(.+)$")
 	if imm then

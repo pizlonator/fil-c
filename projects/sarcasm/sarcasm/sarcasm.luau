@@ -425,6 +425,20 @@ local function packSpillSlots(tr, spillBase, numSlots, target, bigMode)
 	end
 
 	local liveOut = regalloc.liveOut(slotInsns)
+	-- Slots whose live range spans a CALL must never share: the slot's value crosses the
+	-- callee, and a second slot packed into the same offset with a def on the far side of
+	-- that call would destroy it (the arm64 sqr8x reduction's tp cursor vs the flags
+	-- spill). Compute call-spanning from the slotInsns' own liveness: a slot live-out at
+	-- any call instruction (the slotInsns carry no call markers, so approximate with the
+	-- fipNodes' calls — walk fipNodes, and for each call record the slots in the
+	-- corresponding slotInsns' liveOut).
+	local callLiveSlots = {}
+	for i, node in tr.fipNodes do
+		if node.kind == "insn" and (node.control or (node.c and node.c.control)) == "call" then
+			local lo = liveOut[i]
+			if lo then for t in lo do callLiveSlots[t] = true end end
+		end
+	end
 	-- interference: a slot's store (its only def point) interferes with every slot live
 	-- across that store. This def-to-live-out construction is the standard, complete
 	-- interference relation (the register allocator uses the same one): any two slots that
@@ -443,7 +457,7 @@ local function packSpillSlots(tr, spillBase, numSlots, target, bigMode)
 			end
 		end
 	end
-	-- greedy graph coloring (colors = compact slot offsets)
+	-- Greedy graph coloring (colors = compact slot offsets)
 	local color = {}
 	local ncolors = 0
 	for s = 0, numSlots - 1 do
@@ -576,17 +590,19 @@ end
 --
 -- ARCH SCOPE. x86_64 collects all of the above (readonly and writable sections
 -- plus .comm/.lcomm): the full global-variable machinery. arm64's scope is
--- READONLY LOCAL data: blocks under .rodata*/.data.rel.ro* only (the arm64
+-- READONLY data: blocks under .rodata*/.data.rel.ro* only (the arm64
 -- crypto-assembly shape — constant tables addressed with adrp + add :lo12:),
--- with EXPORTED labels in a live block rejected cleanly (the GP/GS/getter
--- machinery is x86_64 machine code today, and arm64 has no `globalSupport`, so
--- an exported data getter would be unusable — rejection is honest). arm64
--- writable sections are NOT collected — their content falls through to the
--- top-level scan's identical dead-drop/live-reject behavior — and
--- `.comm`/`.lcomm` stay on the scan's always-reject arm. Data widths and
--- `.align` semantics are arch-parameterized (on arm64 `.align N` is the
--- exponent form, 2^N — verified against aarch64 gas — while on x86_64 ELF it is
--- a byte count).
+-- now INCLUDING exported (.globl) readonly labels: the segmentation below starts
+-- a per-label DO and arm64_glue.dataGlobals emits the DO plus the GP flight-
+-- pointer cache, the GS slow-init function and the `pizlonated_<sym>` getter in
+-- arm64 machine code (the round-F port of x86_64_glue's exported-data shapes;
+-- the C side resolves the object through the getter exactly like any filcc
+-- global). arm64 writable sections are still NOT collected — their content
+-- falls through to the top-level scan's identical dead-drop/live-reject
+-- behavior — and `.comm`/`.lcomm` stay on the scan's always-reject arm. Data
+-- widths and `.align` semantics are arch-parameterized (on arm64 `.align N` is
+-- the exponent form, 2^N — verified against aarch64 gas — while on x86_64 ELF
+-- it is a byte count).
 --
 -- Returns dataGlobals (label -> desc) and dos (emission-ordered DO records), and
 -- marks every collected statement consumed so the top-level scan skips it.
@@ -850,21 +866,11 @@ local function collectData(stmts, consumed, globals, hidden, referenced, arch)
 			-- defensive drop: unlabeled data is unnameable padding.
 			return
 		end
-		-- arm64: exported labels in a live collected block are a clean compile-time
-		-- rejection, fired at the label's own statement. Exported data needs the
-		-- GP/GS/getter machinery (x86_64 machine code today), and arm64 has no
-		-- `globalSupport` (extern `#! global ptr` annotations reject on arm64), so
-		-- a getter would be unusable — rejection is honest. (x86_64 instead
-		-- segments the block: an exported label starts its own per-label DO below.)
-		if arch == "arm64" then
-			for _, l in labels do
-				if globals[l.name] then
-					err.at(l.st, "label '" .. l.name .. "' is exported (.globl), and exported"
-						.. " data objects are not supported on arm64 (extern 'global ptr'"
-						.. " access is not supported on arm64)")
-				end
-			end
-		end
+		-- (Exported labels are supported on BOTH architectures now: the
+		-- segmentation below starts a per-label DO, and each backend's glue
+		-- emits its DO/GP/GS/getter in its own machine code — arm64_glue's
+		-- dataGlobals carries the arm64 shapes. The round-F ecp_nistz256
+		-- exported-table shape is the first user.)
 		-- Segmentation: an EXPORTED label starts its own segment (extent to the next
 		-- label, so C-side bounds are exact), and a label following an exported
 		-- label's segment starts a fresh local segment. Segments only start at
@@ -1187,13 +1193,13 @@ function sarcasm.compile(stmts, fileDirective, debug, target)
 			end
 		end
 	end
-	-- Local subroutines (x86_64): the prescan collects the targets of every
-	-- potentially-local call (unannotated or `#! local`) so splitFunctions can
-	-- leave called no-signature `.type name,@function` labels unconsumed for
-	-- discovery; discovery then claims the subroutine regions (marking their
-	-- statements consumed so the top-level scan skips them) and validates the
-	-- local-call graph (recursion, fall-off, escaping branches). On arm64 a
-	-- discovered local subroutine is a clean "not yet supported" error.
+	-- Local subroutines (both architectures): the prescan collects the targets
+	-- of every potentially-local call (unannotated or `#! local`) so
+	-- splitFunctions can leave called no-signature `.type name,%function` /
+	-- `@function` labels unconsumed for discovery; discovery then claims the
+	-- subroutine regions (marking their statements consumed so the top-level
+	-- scan skips them) and validates the local-call graph (recursion,
+	-- fall-off, escaping branches).
 	local localCalled = localcall.prescanCalls(stmts, target.arch)
 	local functions, consumed, aliases, aliasGlobals = splitFunctions(stmts,
 		{ globals = globals, localCalled = localCalled, arch = target.arch })
@@ -1201,8 +1207,9 @@ function sarcasm.compile(stmts, fileDirective, debug, target)
 	local locals = localcall.discover(stmts, consumed, globals, target.arch,
 		{ functions = functions, aliases = aliases })
 	prof.mark("localcall.discover")
-	-- Same-file FUNCTION name resolution (x86_64, for `#! funcref` and
-	-- `.section .init` calls): every signature-annotated function name AND
+	-- Same-file FUNCTION name resolution (both architectures, for `#! funcref`;
+	-- x86_64 only, for the `.section .init` calls): every signature-annotated
+	-- function name AND
 	-- alias-entry name maps to the OWNING function (an alias entry shares the
 	-- owner's function object — pizlonatedFO_<owner>). A lookup miss means the
 	-- symbol is not defined as a function here (extern, data, or code label).
