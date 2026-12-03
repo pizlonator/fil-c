@@ -156,7 +156,34 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aes-sha256-armv8.pl b/sarcastic-o
 diff --git a/sarcastic-openssl4/crypto/aes/asm/aes-sha512-armv8.pl b/sarcastic-openssl4/crypto/aes/asm/aes-sha512-armv8.pl
 --- a/sarcastic-openssl4/crypto/aes/asm/aes-sha512-armv8.pl
 +++ b/sarcastic-openssl4/crypto/aes/asm/aes-sha512-armv8.pl
-@@ -357,7 +357,7 @@
+@@ -32,9 +32,25 @@
+ #define HMAC_OKEYPAD	32
+
+ .text
+-.arch armv8-a+crypto
+ ___
+
++# SARCASM: the SHA512-extension mnemonics below (sha512h/sha512h2/sha512su0/
++# sha512su1) are hand-encoded as .inst words in the default build, which
++# bypasses the assembler's feature gating; sarcasm passes real mnemonics
++# through to gas, so the extension must be named. Fil-C's assembler (the
++# pizfix-installed binutils 2.47 `as` gates sha512 behind +sha3: there
++# .arch armv8-a+crypto covers only aes/pmull/sha1/sha256, and there is no
++# +sha512 extension name), while this module's AES half (aese/aesmc) still
++# needs +crypto -- so name both. The system gas 2.42 covers sha512 under
++# +crypto and accepts +sha3 as a no-op there, so +crypto+sha3 assembles with
++# either assembler. Only under SARCASM: the default build keeps upstream's
++# .arch spellings verbatim.
++if ($ENV{SARCASM}) {
++  $code.=".arch\tarmv8-a+crypto+sha3\n";
++} else {
++  $code.=".arch armv8-a+crypto\n";
++}
++
+ sub aes_block_9_rounds() {
+ 	my $i = shift;
+ $code.=<<___;
+@@ -357,7 +373,7 @@
 
  .text
  	.align	4
@@ -165,7 +192,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aes-sha512-armv8.pl b/sarcastic-o
  	AARCH64_VALID_CALL_TARGET
  	/* save callee save register */
  	stp		d8, d9, [sp,#-64]!
-@@ -2073,7 +2073,7 @@
+@@ -2073,7 +2089,7 @@
  .type	asm_sha512_hmac_aescbc_dec,%function
 
  .align	4
@@ -174,7 +201,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aes-sha512-armv8.pl b/sarcastic-o
  	AARCH64_VALID_CALL_TARGET
  	/* save callee save register */
  	stp		d8, d9, [sp,#-64]!
-@@ -2947,8 +2947,17 @@
+@@ -2947,8 +2963,17 @@
  	my ($mnemonic,$arg)=@_;
 
  	$arg =~ m/[qv]([0-9]+)[^,]*,\s*[qv]([0-9]+)[^,]*(?:,\s*[qv]([0-9]+))?/o
@@ -14959,7 +14986,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha256-mb-x86_64.pl b/sarcastic-o
 diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl
 --- a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl
 +++ b/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl
-@@ -191,6 +191,16 @@
+@@ -191,6 +191,22 @@
 
  $code.=<<___;
  #include "arm_arch.h"
@@ -14967,16 +14994,22 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
 +# SARCASM: the crypto-extension mnemonics emitted below (sha256h/sha256su0/
 +# sha512h/...) are hand-encoded as .inst words in the default build, which
 +# bypasses the assembler's feature gating; sarcasm passes real mnemonics
-+# through to gas, so the crypto extension must be named. Only under SARCASM:
++# through to gas, so the extensions must be named. Fil-C's assembler (the
++# pizfix-installed binutils 2.47 `as`) gates sha512 behind +sha3: there
++# .arch armv8-a+crypto covers only aes/pmull/sha1/sha256, and there is no
++# +sha512 extension name (the BITS=256 output never uses sha512*, but naming
++# +sha3 is harmless there and keeps the single .arch emission shared). The
++# system gas 2.42 covers sha512 under +crypto and accepts +sha3 as a no-op
++# there, so +crypto+sha3 assembles with either assembler. Only under SARCASM:
 +# the default build keeps upstream's .inst spellings verbatim.
 +if ($ENV{SARCASM}) {
-+  $code.=".arch\tarmv8-a+crypto\n";
++  $code.=".arch\tarmv8-a+crypto+sha3\n";
 +}
 +$code.=<<___;
  #ifndef	__KERNEL__
  .extern	OPENSSL_armcap_P
  .hidden	OPENSSL_armcap_P
-@@ -201,12 +211,72 @@
+@@ -201,12 +217,72 @@
  .globl	$func
  .type	$func,%function
  .align	6
@@ -15050,7 +15083,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
  $code.=<<___	if ($SZ==4);
  	tst	w16,#ARMV8_SHA256
  	b.ne	.Lv8_entry
-@@ -217,6 +287,7 @@
+@@ -217,6 +293,7 @@
  	tst	w16,#ARMV8_SHA512
  	b.ne	.Lv8_entry
  ___
@@ -15058,7 +15091,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
  $code.=<<___;
  #endif
  	AARCH64_SIGN_LINK_REGISTER
-@@ -374,7 +445,8 @@
+@@ -374,7 +451,8 @@
  #ifndef	__KERNEL__
  .type	sha256_block_armv8,%function
  .align	6
@@ -15068,7 +15101,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
  .Lv8_entry:
  	// Armv8.3-A PAuth: even though x30 is pushed to stack it is not popped later.
  	stp		x29,x30,[sp,#-16]!
-@@ -639,9 +711,31 @@
+@@ -639,9 +717,31 @@
  #endif
  .type	sha256_block_neon,%function
  .align	4
@@ -15101,7 +15134,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
  	// Armv8.3-A PAuth: even though x30 is pushed to stack it is not popped later
  	stp	x29, x30, [sp, #-16]!
  	mov	x29, sp
-@@ -738,6 +832,7 @@
+@@ -738,6 +838,7 @@
  .size	sha256_block_neon,.-sha256_block_neon
  ___
  }
@@ -15109,7 +15142,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
 
  if ($SZ==8) {
  my $Ktbl="x3";
-@@ -752,7 +847,8 @@
+@@ -752,7 +853,8 @@
  #ifndef	__KERNEL__
  .type	sha512_block_armv8,%function
  .align	6
@@ -15119,7 +15152,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
  .Lv8_entry:
  	// Armv8.3-A PAuth: even though x30 is pushed to stack it is not popped later
  	stp		x29,x30,[sp,#-16]!
-@@ -851,8 +947,21 @@
+@@ -851,8 +953,21 @@
  	my ($mnemonic,$arg)=@_;
 
  	$arg =~ m/[qv]([0-9]+)[^,]*,\s*[qv]([0-9]+)[^,]*(?:,\s*[qv]([0-9]+))?/o
@@ -15143,7 +15176,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
  			$opcode{$mnemonic}|$1|($2<<5)|($3<<16),
  			$mnemonic,$arg;
      }
-@@ -866,8 +975,21 @@
+@@ -866,8 +981,21 @@
  	my ($mnemonic,$arg)=@_;
 
  	$arg =~ m/[qv]([0-9]+)[^,]*,\s*[qv]([0-9]+)[^,]*(?:,\s*[qv]([0-9]+))?/o
