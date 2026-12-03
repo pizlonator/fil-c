@@ -7,14 +7,24 @@ ulimit -c unlimited
 
 # The firmware.
 #
-# /lib/firmware is what the kernel's request_firmware() serves from (the
-# iwlwifi driver walks fw_name_pre-api.ucode FLAT in /lib/firmware -- see
+# /lib/firmware is what the kernel's request_firmware() serves from.  The
+# drivers disagree about the layout: the iwlwifi driver walks
+# fw_name_pre-api.ucode FLAT in /lib/firmware -- see
 # pizlonated-linux/drivers/net/wireless/intel/iwlwifi/iwl-drv.c:246-263, no
 # subdirectory, walking DOWN from ucode_api_max to ucode_api_min per
-# family).  Two sources:
+# family -- while the i915 GPU driver requests its files by SUBDIRECTORY:
+# its MODULE_FIRMWARE() declarations are "i915/<name>" (the i915.firmware=
+# entries in modules.builtin.modinfo) and request_firmware() serves them
+# relative to /lib/firmware, so the GPU firmware must land in
+# /lib/firmware/i915/.  An FLAT /lib/firmware install leaves the GPU
+# WEDGED: the dmesg failure mode is DMC load failed, GuC init failed,
+# "Failed to initialize GPU, declaring it wedged!" (that is the Meteor Lake
+# Dell Latitude 7350).  Two sources:
 #
-# 1. linux-firmware-20241017 (the LFS-12.2-era snapshot): the ucode files
-#    are FLAT in the tarball root.  We do NOT install all 379MB of it --
+# 1. linux-firmware-20241017 (the LFS-12.2-era snapshot): the iwlwifi ucode
+#    files are FLAT in the tarball root; the i915 files are under i915/ in
+#    the tarball and install to /lib/firmware/i915/, preserving the
+#    subdirectory the driver requests.  We do NOT install all 379MB of it --
 #    this script is MANIFEST-DRIVEN: it reads the kernel's own
 #    /lib/modules/6.10.5/modules.builtin.modinfo (installed by the kernel
 #    build; 57 iwlwifi-*.ucode names = the MODULE_FIRMWARE() declarations of
@@ -42,7 +52,7 @@ ulimit -c unlimited
 # build_postlc3_sub1_packaging.sh from projects/wireless-regdb.projeny,
 # whose blake3 pins the exact snapshot bytes).  The extracted trees are
 # deleted after the install so the stage snapshot stays small (the tarballs
-# stay in /sources; the installed subset is ~195MB).
+# stay in /sources; the installed subset is ~177MB: iwlwifi + i915 + regdb).
 
 cd /sources
 rm -rf linux-firmware-20241017 pizlonated-wireless-regdb
@@ -105,6 +115,39 @@ done < /sources/iwlwifi-prefixes.txt
 cp -v -a pizlonated-wireless-regdb/regulatory.db /lib/firmware/
 cp -v -a pizlonated-wireless-regdb/regulatory.db.p7s /lib/firmware/
 
+# 4. the i915 GPU firmware.  Same manifest-driven philosophy as the iwlwifi
+#    set, but the declarations carry the subdirectory the driver requests:
+#    modules.builtin.modinfo has i915.firmware=i915/<name> entries (43 of
+#    them in 6.10.5 -- the dmc/guc/huc/gsc .bin files from skl through mtl
+#    plus xe2lpd; on the Meteor Lake Latitude 7350 the dmesg wants
+#    mtl_dmc.bin, mtl_guc_70.bin, mtl_huc_gsc.bin and mtl_gsc_1.bin), so
+#    each declared path is installed verbatim under /lib/firmware, i.e.
+#    into /lib/firmware/i915/.
+tr '\0' '\n' < /lib/modules/6.10.5/modules.builtin.modinfo \
+    | grep -o '^i915\.firmware=[^ ]*' \
+    | sed 's/^i915\.firmware=//' \
+    | sort -u > /sources/i915-firmware.txt
+
+echo "=== the declared i915 firmware paths ==="
+wc -l /sources/i915-firmware.txt
+cat /sources/i915-firmware.txt
+
+I915=0
+I915_UNCOVERED=""
+mkdir -v -p /lib/firmware/i915
+while read -r path
+do
+    if cp -a linux-firmware-20241017/$path /lib/firmware/i915/ 2>/dev/null
+    then
+        I915=$((I915+1))
+    else
+        # A declared i915 path with no published file would be unexpected
+        # (the 20241017 tarball carries all 43); report it, don't fail the
+        # stage -- the GPU degrades gracefully without its optional files.
+        I915_UNCOVERED="$I915_UNCOVERED $path"
+    fi
+done < /sources/i915-firmware.txt
+
 # --- gates --------------------------------------------------------------------
 
 echo "=== gate: counts ==="
@@ -144,21 +187,40 @@ test -e /lib/firmware/iwlwifi-so-a0-gf-a0-89.ucode
 test -e /lib/firmware/iwlwifi-gl-c0-fm-c0-90.ucode
 test -e /lib/firmware/iwlwifi-QuZ-a0-hr-b0-77.ucode
 
+echo "=== gate: the i915 GPU firmware (Meteor Lake needs mtl_*) ==="
+echo "declared i915 firmware paths:    `wc -l < /sources/i915-firmware.txt`"
+echo "i915 paths with files installed: $I915"
+if test "x$I915_UNCOVERED" != x
+then
+    echo "declared i915 paths with NO published firmware (expected zero):$I915_UNCOVERED"
+fi
+echo "i915 files: `ls /lib/firmware/i915 | wc -l`"
+# linux-firmware-20241017 carries every declared i915 file (~10.7MB); the
+# count gate has slack so a kernel config change that adds a driver widens
+# the install instead of failing the stage (same slack policy as iwlwifi).
+test `ls /lib/firmware/i915 | wc -l` -ge 40
+test -e /lib/firmware/i915/mtl_dmc.bin
+test -e /lib/firmware/i915/mtl_guc_70.bin
+test -e /lib/firmware/i915/mtl_huc_gsc.bin
+test -e /lib/firmware/i915/mtl_gsc_1.bin
+
 echo "=== gate: total size ==="
 du -sm /lib/firmware
-# ~166MB: 121 ucode + 5 pnvm; the ~195MB estimate covered the full
-# 150-file iwlwifi set, 22+2 files of which belong to families the kernel
-# manifest does not declare (see the counts gate above).
+# ~177MB: 121 ucode + 5 pnvm + 43 i915 files; the ~195MB estimate covered
+# the full 150-file iwlwifi set, 22+2 files of which belong to families the
+# kernel manifest does not declare (see the counts gate above).
 test `du -sm /lib/firmware | cut -f1` -ge 150
 
 echo "=== gate: every file is world-readable (request_firmware runs as the loading task) ==="
 find /lib/firmware -name 'iwlwifi-*' ! -perm -004 | head
 test `find /lib/firmware -name 'iwlwifi-*' ! -perm -004 | wc -l` -eq 0
+find /lib/firmware/i915 -type f ! -perm -004 | head
+test `find /lib/firmware/i915 -type f ! -perm -004 | wc -l` -eq 0
 
 # --- cleanup (keep the snapshot small) ----------------------------------------
 
 cd /sources
-rm -rf linux-firmware-20241017 pizlonated-wireless-regdb /sources/iwlwifi-prefixes.txt
+rm -rf linux-firmware-20241017 pizlonated-wireless-regdb /sources/iwlwifi-prefixes.txt /sources/i915-firmware.txt
 hash -r
 
 echo "postlc3 firmware: ALL GATES GREEN"
