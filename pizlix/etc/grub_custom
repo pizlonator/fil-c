@@ -6,6 +6,7 @@ exec tail -n +3 $0
 
 menuentry "Pizlix" {
    set root=(hd0,4)
-   linux /boot/vmlinuz-6.10.5-lfs-12.2 root=/dev/sda4 ro console=ttyS0,115200 console=tty0 net.ifnames=0
+   # interface naming is udev's job now (predictable names); net.ifnames=0 removed
+   linux /boot/vmlinuz-6.10.5-lfs-12.2 root=/dev/sda4 ro console=ttyS0,115200 console=tty0
 }
 
