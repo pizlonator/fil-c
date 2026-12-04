@@ -131,9 +131,13 @@ void DropTarget::accept(GdkDrop* drop, std::optional<WebCore::IntPoint> position
         }, this);
     }
 
+    /* Fil-C: g_strv_contains requires a NULL terminator; the exact-bounds
+     * runtime catches reads past the array.  (Upstream fixed this on main by
+     * moving to std::array + std::ranges::find; keep the minimal fix here.) */
     static const char* const portalMIMETypes[] = {
         "application/vnd.portal.filetransfer",
         "application/vnd.portal.files", // Deprecated, but added for compatibility
+        nullptr
     };
 
     static const char* const supportedMimeTypes[] = {
