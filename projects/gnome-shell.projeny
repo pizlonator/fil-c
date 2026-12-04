@@ -479,6 +479,56 @@ diff --git a/gnome-shell/src/meson.build b/gnome-shell/src/meson.build
  subdir('hotplug-sniffer')
  subdir('st')
  subdir('tray')
+diff --git a/gnome-shell/src/shell-network-agent.c b/gnome-shell/src/shell-network-agent.c
+--- a/gnome-shell/src/shell-network-agent.c
++++ b/gnome-shell/src/shell-network-agent.c
+@@ -240,7 +240,6 @@
+   ShellNetworkAgent *self;
+   ShellNetworkAgentPrivate *priv;
+   GError *secret_error = NULL;
+-  GError *error = NULL;
+   GList *items;
+   GList *l;
+   gboolean secrets_found = FALSE;
+@@ -261,14 +260,21 @@
+
+   if (secret_error != NULL)
+     {
+-      g_set_error (&error,
+-                   NM_SECRET_AGENT_ERROR,
+-                   NM_SECRET_AGENT_ERROR_FAILED,
+-                   "Internal error while retrieving secrets from the keyring (%s)", secret_error->message);
++      /* Fil-C: Pizlix ships no Secret Service (no gnome-keyring, and no
++       * org.freedesktop.secrets service on the session bus), so this keyring
++       * lookup is expected to fail with a D-Bus error.  A non-cancelled
++       * keyring failure must therefore degrade to "no secrets found in the
++       * keyring": log it and continue to the same code path that an
++       * empty-but-successful search would take, so that ALLOW_INTERACTION
++       * requests still reach request_secrets_from_ui() and the password
++       * dialog appears.  Returning NM_SECRET_AGENT_ERROR_FAILED here instead
++       * made NetworkManager drain its pending agents and report "No agents
++       * were available for this request", blocking the dialog forever.
++       * Cancellation is handled above and still aborts the request. */
++      g_warning ("Failed to retrieve secrets from the keyring: %s",
++                 secret_error->message);
+       g_error_free (secret_error);
+-      closure->callback (NM_SECRET_AGENT_OLD (closure->self), closure->connection, NULL, error, closure->callback_data);
+-
+-      goto out;
++      secret_error = NULL;
+     }
+
+   g_variant_builder_init (&builder_setting, NM_VARIANT_TYPE_SETTING);
+@@ -332,9 +338,7 @@
+                      g_variant_builder_end (&builder_connection), NULL,
+                      closure->callback_data);
+
+- out:
+   g_hash_table_remove (priv->requests, closure->request_id);
+-  g_clear_error (&error);
+ }
+
+ static void
 diff --git a/gnome-shell/src/st/st-theme-node.c b/gnome-shell/src/st/st-theme-node.c
 --- a/gnome-shell/src/st/st-theme-node.c
 +++ b/gnome-shell/src/st/st-theme-node.c
