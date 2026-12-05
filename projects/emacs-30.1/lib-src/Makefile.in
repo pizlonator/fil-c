@@ -245,6 +245,21 @@ endif
 endif
 endif
 
+# Fil-C: seccomp-filter$(EXEEXT) is executed at build time to generate the
+# .bpf/.pfc sandbox filters, and its first libseccomp call probes the raw
+# seccomp(2) syscall (syscall 317 on x86-64) to detect the kernel API level.
+# The Fil-C runtime does not support that syscall and panics on it
+# ("filc user error: unsupported syscall: 317") instead of letting the probe
+# come back -ENOSYS, so under Fil-C the generation cannot run.  The filters
+# would be unusable under Fil-C anyway: installing one on a pizlonated emacs
+# would strangle the Fil-C runtime's own syscalls.  So, when the compiler is
+# Fil-C, do not generate (or build) the seccomp sandbox filters at all; the
+# sandbox executable and its .bpf/.pfc files are simply absent, which is
+# harmless -- emacs itself never consumes them at startup.
+ifeq ($(shell $(CC) -E -dM -xc - 2>/dev/null | grep -c '^#define __FILC__'),1)
+SECCOMP_FILTER=0
+endif
+
 ifeq ($(SECCOMP_FILTER),1)
 DONT_INSTALL += seccomp-filter$(EXEEXT)
 endif
