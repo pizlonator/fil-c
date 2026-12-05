@@ -28,6 +28,11 @@ for n in 0 1 6; do
     ln -sfv ../init.d/elogind /etc/rc.d/rc${n}.d/K25elogind
 done
 
+# Fil-C: polkit's lfs default admin identities are unix-group:wheel; make the
+# desktop user an administrator so the polkit dialog offers their own password.
+usermod -a -G wheel pizlo
+id pizlo
+
 # The session definition.  gnome-session looks the session up in
 # /usr/share/gnome-session/sessions/ and resolves RequiredComponents
 # entries by desktop-file id.

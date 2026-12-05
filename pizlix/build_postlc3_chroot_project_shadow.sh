@@ -66,6 +66,39 @@ session    required    pam_env.so
 session    required    pam_unix.so
 EOF
 
+# Some packages install PAM configs that "include" system-account,
+# system-password, and system-session instead of the combined system-auth
+# (polkit under os_type=lfs is the motivating example; other
+# BLFS-convention packages do the same).  Provide them too: Linux-PAM turns
+# a missing include target into an always-fail handler for that phase,
+# which made the setuid polkit-agent-helper-1 reject every password.  Each
+# file carries the lines of system-auth for its phase.  (No pam_elogind in
+# system-session: a helper process authenticating on behalf of a user must
+# not register a session.)
+
+cat > /etc/pam.d/system-account << "EOF"
+#%PAM-1.0
+
+account    required    pam_unix.so
+EOF
+
+cat > /etc/pam.d/system-password << "EOF"
+#%PAM-1.0
+
+password   required    pam_unix.so     shadow nullok
+EOF
+
+cat > /etc/pam.d/system-session << "EOF"
+#%PAM-1.0
+
+session    required    pam_env.so
+session    required    pam_unix.so
+EOF
+
+for f in system-account system-password system-session; do
+    test -s /etc/pam.d/$f
+done
+
 cat > /etc/pam.d/login << "EOF"
 # Begin /etc/pam.d/login
 
