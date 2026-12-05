@@ -31,7 +31,7 @@
   ;; Your init file should contain only one such instance.
   ;; If there is more than one, they won't work right.
  '(c-basic-offset 4)
- '(default-frame-alist (quote ((font . "-DAMA-Ubuntu Sans Mono-regular-normal-normal-*-15-*-*-*-m-0-iso10646-1") (cursor-color . "Red") (vertical-scroll-bars . right) (width . 85) (height . 50) (top . 23))))
+ '(default-frame-alist (quote ((font . "DejaVu Sans Mono-11") (cursor-color . "Red") (vertical-scroll-bars . right) (width . 85) (height . 50) (top . 23))))
  '(mouse-wheel-mode nil))
 (custom-set-faces
   ;; custom-set-faces was added by Custom.
@@ -193,7 +193,7 @@ fonts."
   (interactive)
   (color-theme-install
    '(color-theme-piznight
-     ((font . "fixed")
+     ((font . "DejaVu Sans Mono-11")
       (width . 130)
       (height . 50)
       (background-color . "black")
