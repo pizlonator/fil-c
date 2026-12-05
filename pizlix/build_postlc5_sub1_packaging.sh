@@ -113,11 +113,23 @@ download_tarball "https://download.documentfoundation.org/libreoffice/src/24.8.0
 # gsd-media-keys carries the relocatable custom-keybinding schema behind
 # the Super-T terminal binding.  Its projeny patch makes gtk+-x11-3.0
 # optional (no X11 gtk backend) and forces the wacom/xsettings plugins off.
+#
+# gcr-3 3.41.2 + gnome-keyring 46.2 are the Secret Service (org.freedesktop.
+# secrets) pair: gnome-keyring 46.2 links the gck-1/gcr-base-3 API (only
+# gcr-4/gck-2 were installed before -- the API gnome-keyring links is the
+# gcr-3 series one), so gcr-3 3.41.2 (the last gcr-3 release) is packaged
+# first and gnome-keyring 46.2 second.  gnome-keyring 46.2 is the canonical
+# session-bus Secret Service provider (org.freedesktop.secrets activation
+# + the XDG autostart entry + pam_gnome_keyring.so), which the shell's
+# NetworkAgent queries for stored WiFi secrets before showing the password
+# dialog.
 filc/projeny package projects/libogg.projeny projects/libogg/pizlonated-libogg.tar.gz
 filc/projeny package projects/libvorbis.projeny projects/libvorbis/pizlonated-libvorbis.tar.gz
 filc/projeny package projects/libcanberra.projeny projects/libcanberra/pizlonated-libcanberra.tar.gz
 filc/projeny package projects/libnotify.projeny projects/libnotify/pizlonated-libnotify.tar.gz
 filc/projeny package projects/gnome-settings-daemon.projeny projects/gnome-settings-daemon/pizlonated-gnome-settings-daemon.tar.gz
+filc/projeny package projects/gcr-3.projeny projects/gcr-3/pizlonated-gcr-3.tar.gz
+filc/projeny package projects/gnome-keyring.projeny projects/gnome-keyring/pizlonated-gnome-keyring.tar.gz
 filc/projeny package projects/gdm.projeny projects/gdm/pizlonated-gdm.tar.gz
 
 ls -la projects/libogg/pizlonated-libogg.tar.gz \
@@ -125,4 +137,6 @@ ls -la projects/libogg/pizlonated-libogg.tar.gz \
        projects/libcanberra/pizlonated-libcanberra.tar.gz \
        projects/libnotify/pizlonated-libnotify.tar.gz \
        projects/gnome-settings-daemon/pizlonated-gnome-settings-daemon.tar.gz \
+       projects/gcr-3/pizlonated-gcr-3.tar.gz \
+       projects/gnome-keyring/pizlonated-gnome-keyring.tar.gz \
        projects/gdm/pizlonated-gdm.tar.gz

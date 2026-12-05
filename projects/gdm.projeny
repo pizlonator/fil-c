@@ -54,12 +54,15 @@ Name: gdm
        gdm-fingerprint,gdm-smartcard}.pam: upstream's lfs set includes
        system-account/system-password/system-session (files the pizlonated
        PAM setup does not ship -- only system-auth exists) and
-       pam_gnome_keyring.so (gnome-keyring is not built) and
        pam_systemd.so (systemd!).  Rewritten to the house module set
        (pam_env/pam_unix mirroring /etc/pam.d/login and system-auth, plus
        pam_elogind.so for the session registration -- the seat/DRM access
        both the greeter shell and the user session get through their
-       elogind sessions).  gdm-launch-environment's -session optional
+       elogind sessions).  gdm-password's pam_gnome_keyring.so lines stay
+       (upstream's lfs variant has them too): gnome-keyring 46.2 is built
+       in postlc5 since the 2026-12-04 Secret Service addition, and its
+       auth+session(auto_start) pair unlocks the login keyring at password
+       login.  gdm-launch-environment's -session optional
        pam_systemd.so becomes session required pam_elogind.so: the greeter
        session MUST register with elogind or its mutter gets no seat.
 diff --git a/gdm/daemon/gdm-local-display-factory.c b/gdm/daemon/gdm-local-display-factory.c
@@ -261,38 +264,48 @@ diff --git a/gdm/data/pam-lfs/gdm-launch-environment.pam b/gdm/data/pam-lfs/gdm-
 diff --git a/gdm/data/pam-lfs/gdm-password.pam b/gdm/data/pam-lfs/gdm-password.pam
 --- a/gdm/data/pam-lfs/gdm-password.pam
 +++ b/gdm/data/pam-lfs/gdm-password.pam
-@@ -1,17 +1,26 @@
+@@ -1,17 +1,37 @@
  # Begin /etc/pam.d/gdm-password
 
+-auth     requisite      pam_nologin.so
+-auth     required       pam_env.so
 +# Fil-C: rewritten for the pizlonated PAM stack.  Upstream's lfs variant
 +# includes system-account / system-password / system-session (files the
-+# pizlonated PAM setup does not ship -- /etc/pam.d only has system-auth)
-+# and pam_gnome_keyring.so (gnome-keyring is not built).  The module set
-+# below mirrors /etc/pam.d/system-auth + /etc/pam.d/login, with
-+# pam_elogind.so registering the session: elogind is the seat manager, and
-+# the GNOME session's mutter gets its DRM/input device access through the
-+# elogind session this creates.
-+
- auth     requisite      pam_nologin.so
-+auth     required       pam_succeed_if.so uid >= 1000 quiet
- auth     required       pam_env.so
-+auth     required       pam_unix.so     nullok
++# pizlonated PAM setup does not ship -- /etc/pam.d only has system-auth).
++# The module set below mirrors /etc/pam.d/system-auth + /etc/pam.d/login,
++# with pam_elogind.so registering the session: elogind is the seat manager,
++# and the GNOME session's mutter gets its DRM/input device access through
++# the elogind session this creates.
++#
++# Fil-C: pam_gnome_keyring.so is back (gnome-keyring 46.2 is built in this
++# stage now): the auth line, placed AFTER pam_unix has set PAM_AUTHTOK,
++# captures the typed password; the session line (auto_start, as in
++# upstream's lfs variant) starts gnome-keyring-daemon at session open with
++# that password on stdin, unlocking the login keyring -- without
++# auto_start nothing would unlock, since no keyring daemon is running
++# before the session's autostart entries run (pizlix has no systemd user
++# session).  On the autologin stack (gdm-autologin) it stays absent: there
++# is no password conversation, so there is nothing to unlock.
 
--auth     required       pam_succeed_if.so uid >= 1000 quiet
++auth     requisite      pam_nologin.so
+ auth     required       pam_succeed_if.so uid >= 1000 quiet
 -auth     include        system-auth
--auth     optional       pam_gnome_keyring.so
-+account  required       pam_unix.so
++auth     required       pam_env.so
++auth     required       pam_unix.so     nullok
+ auth     optional       pam_gnome_keyring.so
 
 -account  include        system-account
 -password include        system-password
-+password required       pam_unix.so     shadow nullok
++account  required       pam_unix.so
 
++password required       pam_unix.so     shadow nullok
++
 +session  required       pam_env.so
  session  required       pam_limits.so
 -session  include        system-session
--session  optional       pam_gnome_keyring.so auto_start
 +session  required       pam_elogind.so
 +session  required       pam_unix.so
+ session  optional       pam_gnome_keyring.so auto_start
 
  # End /etc/pam.d/gdm-password
 diff --git a/gdm/data/pam-lfs/gdm-smartcard.pam b/gdm/data/pam-lfs/gdm-smartcard.pam

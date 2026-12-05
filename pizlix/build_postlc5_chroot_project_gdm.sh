@@ -73,10 +73,13 @@ set -x
 # existing /etc/xdg/autostart/org.gnome.Shell.desktop -> /usr/bin/pizlix-shell
 # with GNOME_SHELL_SESSION_MODE=gdm); #2 the data/pam-lfs/*.pam files are
 # rewritten for the pizlonated PAM stack (no system-account/system-password/
-# system-session includes, no pam_gnome_keyring.so, pam_systemd.so ->
-# pam_elogind.so -- the greeter session MUST register with elogind to get its
-# runtime dir and its seat).  libgdm's version script (libgdm.map) already
-# has `global: *;` so the pizlonated_ forwarders are exported unmodified.
+# system-session includes, pam_systemd.so -> pam_elogind.so -- the greeter
+# session MUST register with elogind to get its runtime dir and its seat;
+# gdm-password keeps upstream's pam_gnome_keyring.so auth+session lines --
+# gnome-keyring 46.2 is built just before this in this stage, and the
+# PAM pair unlocks the login keyring at password login).  libgdm's version
+# script (libgdm.map) already has `global: *;` so the pizlonated_ forwarders
+# are exported unmodified.
 
 cd /sources
 rm -rf pizlonated-gdm
@@ -139,15 +142,22 @@ for f in gdm-autologin gdm-launch-environment gdm-fingerprint gdm-smartcard gdm-
 done
 grep -q "pam_elogind.so" /etc/pam.d/gdm-password
 grep -q "pam_elogind.so" /etc/pam.d/gdm-launch-environment
-if grep -vE "^[[:space:]]*#" /etc/pam.d/gdm-* | grep -qE "system-account|system-password|system-session|gnome_keyring|pam_systemd"; then
+# pam_gnome_keyring.so is expected in gdm-password now (gnome-keyring 46.2 is
+# built in this stage; the auth+session(auto_start) pair unlocks the login
+# keyring at password login) -- the autologin/launch-environment stacks stay
+# without it (no password conversation there).
+grep -q "auth     optional       pam_gnome_keyring.so" /etc/pam.d/gdm-password
+grep -q "session  optional       pam_gnome_keyring.so auto_start" /etc/pam.d/gdm-password
+if grep -vE "^[[:space:]]*#" /etc/pam.d/gdm-* | grep -qE "system-account|system-password|system-session|pam_systemd"; then
     echo "FATAL: the gdm PAM files still reference the stack Pizlix does not ship:" >&2
-    grep -vnE "^[[:space:]]*#" /etc/pam.d/gdm-* | grep -E "system-account|system-password|system-session|gnome_keyring|pam_systemd" >&2
+    grep -vnE "^[[:space:]]*#" /etc/pam.d/gdm-* | grep -E "system-account|system-password|system-session|pam_systemd" >&2
     exit 1
 fi
 cat /etc/pam.d/gdm-password
 
-echo "=== gate: pam_gdm.so built into the pizlonated PAM module dir ==="
+echo "=== gate: pam_gdm.so + the keyring PAM module in the pizlonated PAM module dir ==="
 test -e /usr/lib/security/pam_gdm.so
+test -e /usr/lib/security/pam_gnome_keyring.so
 
 echo "=== gate: the gdm dbus policy + the greeter dconf db + the gschema ==="
 test -e /usr/share/dbus-1/system.d/gdm.conf

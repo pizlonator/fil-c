@@ -34,10 +34,20 @@ ulimit -c unlimited
 #    the /etc/xdg/autostart/org.gnome.SettingsDaemon.*.desktop entries the
 #    session autostarts.  gsd-media-keys' relocatable custom-keybinding
 #    schema backs the Super-T terminal binding seeded by the setup script.
-# 7. gdm 46.2 (meson; -Dlogind-provider=elogind, no systemd, no plymouth,
+# 7. gcr-3 3.41.2 (meson; the gck-1/gcr-base-3/gcr-3/gcr-ui-3 API) --
+#    gnome-keyring 46.2 links the gcr-3 series API and only gcr-4/gck-2 was
+#    installed before (postlc3); co-installable with it by soname/pc/gir.
+# 8. gnome-keyring 46.2 (autotools; the session-bus Secret Service,
+#    org.freedesktop.secrets: the daemon, its dbus activation files, the
+#    XDG autostart entry, and pam_gnome_keyring.so).  Built BEFORE gdm so
+#    gdm's data/pam-lfs/gdm-password.pam (patched in the projeny file to
+#    keep the pam_gnome_keyring.so lines) installs into a stack that can
+#    actually unlock the login keyring at password login, and so the
+#    gdm-password PAM gate can require the module.
+# 9. gdm 46.2 (meson; -Dlogind-provider=elogind, no systemd, no plymouth,
 #    the lfs PAM set patched for the pizlonated stack, the greeter session's
 #    RequiredComponents reduced to org.gnome.Shell).
-# 8. The boot wiring (setup): the gdm user/group + /var/lib/gdm, the blfs
+# 10. The boot wiring (setup): the gdm user/group + /var/lib/gdm, the blfs
 #    xdm bootscript + /etc/sysconfig/xdm (DISPLAY_MANAGER=/usr/sbin/gdm),
 #    the tracked inittab (id:5:initdefault, tty1's getty restricted to
 #    runlevels 2-4, x:5:respawn:/etc/rc.d/init.d/xdm), and
@@ -62,6 +72,12 @@ hash -r
 hash -r
 
 ./build_postlc5_chroot_project_gnome_settings_daemon.sh
+hash -r
+
+./build_postlc5_chroot_project_gcr3.sh
+hash -r
+
+./build_postlc5_chroot_project_gnome_keyring.sh
 hash -r
 
 ./build_postlc5_chroot_project_gdm.sh

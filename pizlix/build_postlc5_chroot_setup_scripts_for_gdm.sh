@@ -77,7 +77,12 @@ ulimit -c unlimited
 #
 # The gdm package's PAM configs (/etc/pam.d/gdm-*) are installed by the
 # gdm build script (patched for the pizlonated stack); this script only
-# GATE-checks them.
+# GATE-checks them.  gdm-password keeps the pam_gnome_keyring.so
+# auth+session(auto_start) pair from upstream's lfs variant: gnome-keyring
+# 46.2 (built earlier in this stage) is the Secret Service provider, and
+# that PAM pair starts its daemon at session open with the typed password
+# on stdin, unlocking the login keyring at password login (nothing to
+# unlock on the autologin stack, which stays without the lines).
 
 cd /sources
 
