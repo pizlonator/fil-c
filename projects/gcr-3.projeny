@@ -1,0 +1,357 @@
+URL: https://download.gnome.org/sources/gcr/3.41/gcr-3.41.2.tar.xz 8e229aa9adaa41245d2e8aad178c2d4f6d81771fe885cf265e81a3b8fbec25fd
+URL: https://ftp.gnome.org/pub/GNOME/sources/gcr/3.41/gcr-3.41.2.tar.xz 8e229aa9adaa41245d2e8aad178c2d4f6d81771fe885cf265e81a3b8fbec25fd
+Origname: gcr-3.41.2
+Name: gcr-3
+
+    gcr-3 3.41.2 (the last release of the gcr-3 series: the gck-1 / gcr-base-3 / gcr-3 / gcr-ui-3 API) for gnome-keyring 46.2, the Secret Service (org.freedesktop.secrets) provider. Co-installable with gcr-4 (projects/gcr.projeny): distinct sonames, .pc files, girs and typelibs.
+diff --git a/gcr-3/gck/libgck.map b/gcr-3/gck/libgck.map
+--- a/gcr-3/gck/libgck.map
++++ b/gcr-3/gck/libgck.map
+@@ -2,6 +2,10 @@
+ global:
+   gck_*;
+   SECMEM_*;
++  /* Fil-C pizlonation exports pizlonated_<name> aliases for every exported
++   * function; consumers (the g-ir-scanner dumper, gnome-keyring) reference
++   * those aliases directly; they must not be caught by "local: *". */
++  pizlonated*;
+ local:
+   *;
+ };
+diff --git a/gcr-3/gck/meson.build b/gcr-3/gck/meson.build
+--- a/gcr-3/gck/meson.build
++++ b/gcr-3/gck/meson.build
+@@ -141,16 +141,21 @@
+     install: true,
+   )
+
+-  gck_vapi = gnome.generate_vapi('gck-@0@'.format(gck_major_version),
+-    sources: gck_gir[0],
+-    metadata_dirs: meson.current_source_dir(),
+-    packages: [ 'glib-2.0', 'gio-2.0' ],
+-    install: true,
+-  )
++  # Fil-C pizlix: only build the vala bindings when a vala compiler exists
++  # (see the with_vala probe in the top-level meson.build -- gcr-3.41.2 has
++  # no 'vapi' option and would otherwise hard-require vapigen).
++  if with_vala
++    gck_vapi = gnome.generate_vapi('gck-@0@'.format(gck_major_version),
++      sources: gck_gir[0],
++      metadata_dirs: meson.current_source_dir(),
++      packages: [ 'glib-2.0', 'gio-2.0' ],
++      install: true,
++    )
+
+-  install_data('pkcs11.vapi',
+-    install_dir: get_option('datadir') / 'vala' / 'vapi',
+-  )
++    install_data('pkcs11.vapi',
++      install_dir: get_option('datadir') / 'vala' / 'vapi',
++    )
++  endif
+ endif
+
+ # pkg-config file
+diff --git a/gcr-3/gcr/gcr-mock-prompter.c b/gcr-3/gcr/gcr-mock-prompter.c
+--- a/gcr-3/gcr/gcr-mock-prompter.c
++++ b/gcr-3/gcr/gcr-mock-prompter.c
+@@ -286,34 +286,29 @@
+
+ 	g_assert (G_VALUE_TYPE (a) == G_VALUE_TYPE (b));
+
+-	switch (G_VALUE_TYPE (a)) {
+-	case G_TYPE_BOOLEAN:
++	/* Fil-C pizlix: the Fil-C glib represents GType as an int-derived
++	 * pointer type, so a switch over G_VALUE_TYPE() does not compile; use
++	 * an if/else chain over pointer equality instead. */
++	GType a_type = G_VALUE_TYPE (a);
++
++	if (a_type == G_TYPE_BOOLEAN) {
+ 		ret = (g_value_get_boolean (a) == g_value_get_boolean (b));
+-		break;
+-	case G_TYPE_UCHAR:
++	} else if (a_type == G_TYPE_UCHAR) {
+ 		ret = (g_value_get_uchar (a) == g_value_get_uchar (b));
+-		break;
+-	case G_TYPE_INT:
++	} else if (a_type == G_TYPE_INT) {
+ 		ret = (g_value_get_int (a) == g_value_get_int (b));
+-		break;
+-	case G_TYPE_UINT:
++	} else if (a_type == G_TYPE_UINT) {
+ 		ret = (g_value_get_uint (a) == g_value_get_uint (b));
+-		break;
+-	case G_TYPE_INT64:
++	} else if (a_type == G_TYPE_INT64) {
+ 		ret = (g_value_get_int64 (a) == g_value_get_int64 (b));
+-		break;
+-	case G_TYPE_UINT64:
++	} else if (a_type == G_TYPE_UINT64) {
+ 		ret = (g_value_get_uint64 (a) == g_value_get_uint64 (b));
+-		break;
+-	case G_TYPE_DOUBLE:
++	} else if (a_type == G_TYPE_DOUBLE) {
+ 		ret = (g_value_get_double (a) == g_value_get_double (b));
+-		break;
+-	case G_TYPE_STRING:
++	} else if (a_type == G_TYPE_STRING) {
+ 		ret = (g_strcmp0 (g_value_get_string (a), g_value_get_string (b)) == 0);
+-		break;
+-	default:
+-		g_critical ("no support for comparing of type %s", g_type_name (G_VALUE_TYPE (a)));
+-		break;
++	} else {
++		g_critical ("no support for comparing of type %s", g_type_name (a_type));
+ 	}
+
+ 	return ret;
+diff --git a/gcr-3/gcr/gcr-system-prompter.c b/gcr-3/gcr/gcr-system-prompter.c
+--- a/gcr-3/gcr/gcr-system-prompter.c
++++ b/gcr-3/gcr/gcr-system-prompter.c
+@@ -448,17 +448,16 @@
+ 		g_value_init (&value, pspec->value_type);
+ 		g_object_get_property (obj, property_name, &value);
+
+-		switch (pspec->value_type) {
+-		case G_TYPE_STRING:
++		/* Fil-C pizlix: the Fil-C glib represents GType as an int-derived
++		 * pointer type, so a switch over it does not compile; use an
++		 * if/else chain over pointer equality instead. */
++		if (pspec->value_type == G_TYPE_STRING) {
+ 			type = G_VARIANT_TYPE ("s");
+-			break;
+-		case G_TYPE_INT:
++		} else if (pspec->value_type == G_TYPE_INT) {
+ 			type = G_VARIANT_TYPE ("i");
+-			break;
+-		case G_TYPE_BOOLEAN:
++		} else if (pspec->value_type == G_TYPE_BOOLEAN) {
+ 			type = G_VARIANT_TYPE ("b");
+-			break;
+-		default:
++		} else {
+ 			g_critical ("encountered unsupported property type on GcrPrompt: %s",
+ 			            g_type_name (pspec->value_type));
+ 			continue;
+diff --git a/gcr-3/gcr/libgcr-base.map b/gcr-3/gcr/libgcr-base.map
+--- a/gcr-3/gcr/libgcr-base.map
++++ b/gcr-3/gcr/libgcr-base.map
+@@ -3,6 +3,10 @@
+   gcr_*;
+   _gcr_*;
+   SECMEM_*;
++  /* Fil-C pizlonation exports pizlonated_<name> aliases for every exported
++   * function; consumers (the g-ir-scanner dumper, gnome-keyring) reference
++   * those aliases directly; they must not be caught by "local: *". */
++  pizlonated*;
+ local:
+   *;
+ };
+diff --git a/gcr-3/gcr/meson.build b/gcr-3/gcr/meson.build
+--- a/gcr-3/gcr/meson.build
++++ b/gcr-3/gcr/meson.build
+@@ -204,18 +204,23 @@
+     install: true,
+   )
+
+-  gcr_vapi = gnome.generate_vapi('gcr-@0@'.format(gcr_major_version),
+-    sources: gcr_gir[0],
+-    packages: [ 'glib-2.0', 'gio-2.0', gck_vapi ],
+-    metadata_dirs: meson.current_source_dir(),
+-    vapi_dirs: [
+-      build_root / 'gck',
+-    ],
+-    gir_dirs: [
+-      build_root / 'gck',
+-    ],
+-    install: true,
+-  )
++  # Fil-C pizlix: only build the vala bindings when a vala compiler exists
++  # (see the with_vala probe in the top-level meson.build -- gcr-3.41.2 has
++  # no 'vapi' option and would otherwise hard-require vapigen).
++  if with_vala
++    gcr_vapi = gnome.generate_vapi('gcr-@0@'.format(gcr_major_version),
++      sources: gcr_gir[0],
++      packages: [ 'glib-2.0', 'gio-2.0', gck_vapi ],
++      metadata_dirs: meson.current_source_dir(),
++      vapi_dirs: [
++        build_root / 'gck',
++      ],
++      gir_dirs: [
++        build_root / 'gck',
++      ],
++      install: true,
++    )
++  endif
+ endif
+
+ # pkg-config file
+diff --git a/gcr-3/meson.build b/gcr-3/meson.build
+--- a/gcr-3/meson.build
++++ b/gcr-3/meson.build
+@@ -28,6 +28,15 @@
+ build_root = meson.current_build_dir()
+ cc = meson.get_compiler('c')
+
++# Fil-C pizlix: no vala compiler is built in the pizlonated chroot (and
++# nothing in Pizlix consumes the vapi files), but gcr-3.41.2 predates the
++# 'vapi' meson option that upstream gcr-4 grew -- it calls
++# gnome.generate_vapi() unconditionally whenever introspection is enabled,
++# which hard-requires vapigen at setup time.  Probe for vala once here and
++# gate every generate_vapi() on the result (gck/, gcr/ and ui/ meson.build);
++# this is the same skip the gcr-4 build gets from -Dvapi=false.
++with_vala = add_languages('vala', required: false)
++
+ gcr_prefix = get_option('prefix')
+ libexecbindir = gcr_prefix / get_option('libexecdir')
+ podir = source_root / 'po'
+diff --git a/gcr-3/ui/frob-prompt.c b/gcr-3/ui/frob-prompt.c
+--- a/gcr-3/ui/frob-prompt.c
++++ b/gcr-3/ui/frob-prompt.c
+@@ -149,21 +149,19 @@
+ 				g_error ("couldn't find property %s on prompt %s",
+ 				      key, G_OBJECT_TYPE_NAME (prompt));
+ 			g_value_init (&value, spec->value_type);
+-			switch (spec->value_type) {
+-			case G_TYPE_STRING:
++			/* Fil-C pizlix: the Fil-C glib represents GType as an
++			 * int-derived pointer type, so a switch over it does not
++			 * compile; use an if/else chain over pointer equality
++			 * instead. */
++			if (spec->value_type == G_TYPE_STRING)
+ 				g_value_take_string (&value, g_key_file_get_string (file, groups[i], key, NULL));
+-				break;
+-			case G_TYPE_INT:
++			else if (spec->value_type == G_TYPE_INT)
+ 				g_value_set_int (&value, g_key_file_get_integer (file, groups[i], key, NULL));
+-				break;
+-			case G_TYPE_BOOLEAN:
++			else if (spec->value_type == G_TYPE_BOOLEAN)
+ 				g_value_set_boolean (&value, g_key_file_get_boolean (file, groups[i], key, NULL));
+-				break;
+-			default:
++			else
+ 				g_error ("unsupported type %s for property %s",
+ 				      g_type_name (spec->value_type), key);
+-				break;
+-			}
+
+ 			g_object_set_property (G_OBJECT (prompt), key, &value);
+ 			g_value_unset (&value);
+diff --git a/gcr-3/ui/gcr-collection-model.c b/gcr-3/ui/gcr-collection-model.c
+--- a/gcr-3/ui/gcr-collection-model.c
++++ b/gcr-3/ui/gcr-collection-model.c
+@@ -227,18 +227,19 @@
+ static CompareValueFunc
+ lookup_compare_func (GType type)
+ {
+-	switch (type) {
+-	case G_TYPE_INT:
++	/* Fil-C pizlix: the Fil-C glib represents GType as an int-derived
++	 * pointer type, so a switch over it does not compile; use an if/else
++	 * chain over pointer equality instead. */
++	if (type == G_TYPE_INT)
+ 		return compare_int_value;
+-	case G_TYPE_UINT:
++	else if (type == G_TYPE_UINT)
+ 		return compare_uint_value;
+-	case G_TYPE_LONG:
++	else if (type == G_TYPE_LONG)
+ 		return compare_long_value;
+-	case G_TYPE_ULONG:
++	else if (type == G_TYPE_ULONG)
+ 		return compare_ulong_value;
+-	case G_TYPE_STRING:
++	else if (type == G_TYPE_STRING)
+ 		return compare_string_value;
+-	}
+
+ 	if (type == G_TYPE_DATE)
+ 		return compare_date_value;
+diff --git a/gcr-3/ui/gcr-live-search.c b/gcr-3/ui/gcr-live-search.c
+--- a/gcr-3/ui/gcr-live-search.c
++++ b/gcr-3/ui/gcr-live-search.c
+@@ -500,7 +500,13 @@
+ 	                                0,
+ 	                                g_signal_accumulator_true_handled, NULL,
+ 	                                _gcr_marshal_BOOLEAN__BOXED,
+-	                                G_TYPE_BOOLEAN, 1, GDK_TYPE_EVENT | G_SIGNAL_TYPE_STATIC_SCOPE);
++	                                /* Fil-C pizlix: GType is a pointer type in
++	                                 * the Fil-C glib, so the flag OR goes
++	                                 * through uintptr_t, matching how the
++	                                 * pizlonated glib does it (see the dconf
++	                                 * port). */
++	                                G_TYPE_BOOLEAN, 1,
++	                                (GType)((uintptr_t)GDK_TYPE_EVENT | (uintptr_t)G_SIGNAL_TYPE_STATIC_SCOPE));
+
+ 	param_spec = g_param_spec_object ("hook-widget", "Live Search Hook Widget",
+ 	                                  "The live search catches key-press-events on this widget",
+diff --git a/gcr-3/ui/libgcr-ui.map b/gcr-3/ui/libgcr-ui.map
+--- a/gcr-3/ui/libgcr-ui.map
++++ b/gcr-3/ui/libgcr-ui.map
+@@ -3,6 +3,10 @@
+   gcr_*;
+   _gcr_*;
+   SECMEM_*;
++  /* Fil-C pizlonation exports pizlonated_<name> aliases for every exported
++   * function; consumers (the g-ir-scanner dumper) reference those aliases
++   * directly; they must not be caught by "local: *". */
++  pizlonated*;
+ local:
+   *;
+ };
+diff --git a/gcr-3/ui/meson.build b/gcr-3/ui/meson.build
+--- a/gcr-3/ui/meson.build
++++ b/gcr-3/ui/meson.build
+@@ -172,26 +172,31 @@
+     install: true,
+   )
+
+-  gcr_ui_vapi = gnome.generate_vapi('gcr-ui-@0@'.format(gcr_major_version),
+-    sources: gcr_ui_gir[0],
+-    packages: [
+-      'glib-2.0',
+-      'gio-2.0',
+-      gck_vapi,
+-      gcr_vapi,
+-      'gtk+-3.0'
+-    ],
+-    metadata_dirs: meson.current_source_dir(),
+-    vapi_dirs: [
+-      build_root / 'gck',
+-      build_root / 'gcr',
+-    ],
+-    gir_dirs: [
+-      build_root / 'gck',
+-      build_root / 'gcr',
+-    ],
+-    install: true,
+-  )
++  # Fil-C pizlix: only build the vala bindings when a vala compiler exists
++  # (see the with_vala probe in the top-level meson.build -- gcr-3.41.2 has
++  # no 'vapi' option and would otherwise hard-require vapigen).
++  if with_vala
++    gcr_ui_vapi = gnome.generate_vapi('gcr-ui-@0@'.format(gcr_major_version),
++      sources: gcr_ui_gir[0],
++      packages: [
++        'glib-2.0',
++        'gio-2.0',
++        gck_vapi,
++        gcr_vapi,
++        'gtk+-3.0'
++      ],
++      metadata_dirs: meson.current_source_dir(),
++      vapi_dirs: [
++        build_root / 'gck',
++        build_root / 'gcr',
++      ],
++      gir_dirs: [
++        build_root / 'gck',
++        build_root / 'gcr',
++      ],
++      install: true,
++    )
++  endif
+ endif
+
+ # gcr-viewer
