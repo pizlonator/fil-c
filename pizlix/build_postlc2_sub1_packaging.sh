@@ -26,7 +26,7 @@ filc/projeny package projects/p11-kit.projeny projects/p11-kit/pizlonated-p11-ki
 filc/projeny package projects/libidn2.projeny projects/libidn2/pizlonated-libidn2.tar.gz
 filc/projeny package projects/libunistring.projeny projects/libunistring/pizlonated-libunistring.tar.gz
 filc/projeny package projects/curl.projeny projects/curl/pizlonated-curl.tar.gz
-./package-source.sh projects/emacs-30.1 pizlonated-emacs
+# emacs moved to postlc3 (built there with pgtk; this stage has no GTK yet).
 ./package-source.sh projects/sudo-1.9.17p2 pizlonated-sudo
 filc/projeny package projects/git.projeny projects/git/pizlonated-git.tar.gz
 filc/projeny package projects/libuv.projeny projects/libuv/pizlonated-libuv.tar.gz

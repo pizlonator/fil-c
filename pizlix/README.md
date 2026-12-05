@@ -168,7 +168,7 @@ If you want to start the build here, do `sudo ./build_with_recovered_lc.sh`.
 
 ### Post-LC 2
 
-This builds the CLI/network/crypto tooling (openssh, emacs, dhcpcd, cmake, curl, git, sudo, ...), the Wayland/Weston environment (so you can have a GUI), the GTK/GL foundation (glib, mesa, gtk3/gtk4, pango, ...), and the crypto/text libraries (gnutls, sqlite, aspell/enchant, ...). It also seeds the CA trust state (the checked-in `etc/ssl/ca-bundle.crt`) and builds GnuTLS with that bundle as its default trust store, so HTTPS works from the first build.
+This builds the CLI/network/crypto tooling (openssh, dhcpcd, cmake, curl, git, sudo, ...), the Wayland/Weston environment (so you can have a GUI), the GTK/GL foundation (glib, mesa, gtk3/gtk4, pango, ...), and the crypto/text libraries (gnutls, sqlite, aspell/enchant, ...). It also seeds the CA trust state (the checked-in `etc/ssl/ca-bundle.crt`) and builds GnuTLS with that bundle as its default trust store, so HTTPS works from the first build.
 
 If you want to just do this stage of the build and nothing more, do `sudo ./build_postlc2.sh`.
 
@@ -176,7 +176,7 @@ If you want to start the build here, do `sudo ./build_with_recovered_postlc.sh`.
 
 ### Post-LC 3
 
-This builds the X11 client libraries, the GNOME desktop on top of the Wayland environment (dbus, elogind, dconf, mutter (the Wayland compositor), gnome-session, libadwaita, GNOME Shell — top bar, activities overview, app grid, notifications — and a couple of GNOME apps), and installs the session wiring (dbus/elogind bootscripts, the PAM bits that make logins register with elogind, and the `pizlix-gnome`/`pizlix-shell` launchers). It ends with the WiFi tail: the kernel rebuild with the mac80211 HWSIM module, the iwlwifi firmware subset + the regulatory db, and the NetworkManager boot wiring (NM manages eth0 and the wifi radios). After this stage, `pizlix-gnome` starts the full GNOME Shell session — this is the full GNOME desktop experience.
+This builds the X11 client libraries, the GNOME desktop on top of the Wayland environment (dbus, elogind, dconf, emacs (GTK/Wayland build — the same binary runs `emacs -nw` in a terminal and pops the GUI under GNOME), mutter (the Wayland compositor), gnome-session, libadwaita, GNOME Shell — top bar, activities overview, app grid, notifications — and a couple of GNOME apps), and installs the session wiring (dbus/elogind bootscripts, the PAM bits that make logins register with elogind, and the `pizlix-gnome`/`pizlix-shell` launchers). It ends with the WiFi tail: the kernel rebuild with the mac80211 HWSIM module, the iwlwifi firmware subset + the regulatory db, and the NetworkManager boot wiring (NM manages eth0 and the wifi radios). After this stage, `pizlix-gnome` starts the full GNOME Shell session — this is the full GNOME desktop experience.
 
 If you want to just do this stage of the build and nothing more, do `sudo ./build_postlc3.sh`.
 

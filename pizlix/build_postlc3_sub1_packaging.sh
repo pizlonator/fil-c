@@ -71,6 +71,10 @@ download_tarball() {
 ./package-source.sh projects/zip-3.0 pizlonated-zip
 ./package-source.sh projects/unzip-6.0 pizlonated-unzip
 
+# emacs moved here from postlc2 so its build (build_postlc3_chroot_project_emacs.sh)
+# can use the pgtk configuration -- this stage has the GTK stack behind it.
+./package-source.sh projects/emacs-30.1 pizlonated-emacs
+
 # Boost (built in this stage's chroot; the download used to live with the
 # LibreOffice downloads in the old postlc6 sub1).
 download_tarball "https://archives.boost.org/release/1.86.0/source/boost_1_86_0.tar.bz2" \

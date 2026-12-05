@@ -156,15 +156,9 @@ cd ..
 rm -rf pizlonated-openssh
 hash -r
 
-tar -xf pizlonated-emacs.tar.gz
-cd pizlonated-emacs
-./configure --without-all --without-x --with-dumping=none --with-pdumper=no --with-unexec=no --prefix=/usr
-make
-make install
-cd ..
-rm -rf pizlonated-emacs
-hash -r
-cp -rv emacs-lisp/* /usr/share/emacs/site-lisp/
+# emacs moved to postlc3 (build_postlc3_chroot_project_emacs.sh): the pgtk
+# build needs the GTK stack, which lands in this stage -- the terminal
+# (-nw) build never needed it.
 
 tar -xf pizlonated-sudo.tar.gz
 cd pizlonated-sudo

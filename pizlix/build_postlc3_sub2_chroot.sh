@@ -68,6 +68,10 @@ hash -r
 ./build_postlc3_chroot_project_dbus.sh
 hash -r
 
+# --- emacs: pgtk build (Wayland GUI + -nw); needs dbus, gtk3 (postlc2), gnutls (postlc2) ---
+./build_postlc3_chroot_project_emacs.sh
+hash -r
+
 # PAM first: everything else in this stage (shadow, elogind) needs it.
 ./build_postlc3_chroot_project_pam.sh
 hash -r
