@@ -1,0 +1,626 @@
+URL: https://download.gnome.org/sources/gnome-keyring/46/gnome-keyring-46.2.tar.xz 725f61729a094384f5790530c43bb7957434a0cdf73b6a6e7a016675c0ea539d
+URL: https://ftp.gnome.org/pub/GNOME/sources/gnome-keyring/46/gnome-keyring-46.2.tar.xz 725f61729a094384f5790530c43bb7957434a0cdf73b6a6e7a016675c0ea539d
+Origname: gnome-keyring-46.2
+Name: gnome-keyring
+
+    gnome-keyring 46.2 -- the canonical session-bus Secret Service (org.freedesktop.secrets) provider: D-Bus activation (org.freedesktop.secrets.service, org.gnome.keyring.service, org.freedesktop.impl.portal.Secret.service), the XDG autostart entry, and pam_gnome_keyring.so for the gdm-password unlock.  Depends on the gck-1/gcr-base-3 API from projects/gcr-3.projeny.  ssh-agent component off (no openssh in the chroot).
+diff --git a/gnome-keyring/configure b/gnome-keyring/configure
+frozen-mtime 1720782134
+--- a/gnome-keyring/configure
++++ b/gnome-keyring/configure
+@@ -2888,7 +2888,14 @@
+
+ GLIB_REQ=2.44.0
+ GLIB_MIN=GLIB_VERSION_2_44
+-GLIB_MAX=GLIB_VERSION_2_44
++# Fil-C pizlix: raise only the MAX_ALLOWED pin to 2.80 (MIN_REQUIRED stays
++# 2.44) so the installed glib's G_DEFINE_TYPE family expands into the
++# pointer-based _g_type_once_init_* boilerplate -- the Fil-C glib represents
++# GType as an int-derived pointer type and the 2.44-pinned gsize-static
++# expansion mixes gsize and GType (int-conversion errors in every class's
++# get_type; the whole daemon fails to compile).  Mirrors configure.ac; the
++# same fix as the NetworkManager port.
++GLIB_MAX=GLIB_VERSION_2_80
+
+ GCK_REQ=3.3.4
+ GCR_REQ=3.27.90
+@@ -8636,7 +8643,7 @@
+ symcode='[BCDEGRST]'
+
+ # Regexp to match symbols that can be accessed directly from C.
+-sympat='\([_A-Za-z][_A-Za-z0-9]*\)'
++sympat='\(pizlonated_[_A-Za-z][_A-Za-z0-9]*\)'
+
+ # Define system-specific variables.
+ case $host_os in
+@@ -8702,22 +8709,22 @@
+ # so use this general approach.
+ lt_cv_sys_global_symbol_to_cdecl="$SED -n"\
+ $lt_cdecl_hook\
+-" -e 's/^T .* \(.*\)$/extern int \1();/p'"\
+-" -e 's/^$symcode$symcode* .* \(.*\)$/extern char \1;/p'"
++" -e 's/^T .* pizlonated_\(.*\)$/extern int \1();/p'"\
++" -e 's/^$symcode$symcode* .* pizlonated_\(.*\)$/extern char \1;/p'"
+
+ # Transform an extracted symbol line into symbol name and symbol address
+ lt_cv_sys_global_symbol_to_c_name_address="$SED -n"\
+ $lt_c_name_hook\
+ " -e 's/^: \(.*\) .*$/  {\"\1\", (void *) 0},/p'"\
+-" -e 's/^$symcode$symcode* .* \(.*\)$/  {\"\1\", (void *) \&\1},/p'"
++" -e 's/^$symcode$symcode* .* pizlonated_\(.*\)$/  {\"\1\", (void *) \&\1},/p'"
+
+ # Transform an extracted symbol line into symbol name with lib prefix and
+ # symbol address.
+ lt_cv_sys_global_symbol_to_c_name_address_lib_prefix="$SED -n"\
+ $lt_c_name_lib_hook\
+ " -e 's/^: \(.*\) .*$/  {\"\1\", (void *) 0},/p'"\
+-" -e 's/^$symcode$symcode* .* \(lib.*\)$/  {\"\1\", (void *) \&\1},/p'"\
+-" -e 's/^$symcode$symcode* .* \(.*\)$/  {\"lib\1\", (void *) \&\1},/p'"
++" -e 's/^$symcode$symcode* .* pizlonated_\(lib.*\)$/  {\"\1\", (void *) \&\1},/p'"\
++" -e 's/^$symcode$symcode* .* pizlonated_\(.*\)$/  {\"lib\1\", (void *) \&\1},/p'"
+
+ # Handle CRLF in mingw tool chain
+ opt_cr=
+@@ -8796,8 +8803,8 @@
+       fi
+
+       # Make sure that we snagged all the symbols we need.
+-      if $GREP ' nm_test_var$' "$nlist" >/dev/null; then
+-	if $GREP ' nm_test_func$' "$nlist" >/dev/null; then
++      if $GREP ' pizlonated_nm_test_var$' "$nlist" >/dev/null; then
++	if $GREP ' pizlonated_nm_test_func$' "$nlist" >/dev/null; then
+ 	  cat <<_LT_EOF > conftest.$ac_ext
+ /* Keep this code in sync between libtool.m4, ltmain, lt_system.h, and tests.  */
+ #if defined _WIN32 || defined __CYGWIN__ || defined _WIN32_WCE
+@@ -8830,7 +8837,7 @@
+ {
+   { "@PROGRAM@", (void *) 0 },
+ _LT_EOF
+-	  $SED "s/^$symcode$symcode* .* \(.*\)$/  {\"\1\", (void *) \&\1},/" < "$nlist" | $GREP -v main >> conftest.$ac_ext
++	  $SED "s/^$symcode$symcode* .* pizlonated_\(.*\)$/  {\"\1\", (void *) \&\1},/" < "$nlist" | $GREP -v main >> conftest.$ac_ext
+ 	  cat <<\_LT_EOF >> conftest.$ac_ext
+   {0, (void *) 0}
+ };
+diff --git a/gnome-keyring/configure.ac b/gnome-keyring/configure.ac
+frozen-mtime 1720781914
+--- a/gnome-keyring/configure.ac
++++ b/gnome-keyring/configure.ac
+@@ -9,7 +9,15 @@
+
+ GLIB_REQ=2.44.0
+ GLIB_MIN=GLIB_VERSION_2_44
+-GLIB_MAX=GLIB_VERSION_2_44
++# Fil-C pizlix: the pizlonated glib represents GType as an int-derived
++# pointer type.  With MAX_ALLOWED pinned at 2.44 the installed glib's
++# G_DEFINE_TYPE family expands into the gsize-static form, which mixes
++# gsize and GType (int-conversion errors in every class's get_type --
++# the whole daemon fails to compile).  Raising only MAX_ALLOWED to 2.80
++# selects the pointer-based _g_type_once_init_* boilerplate; MIN_REQUIRED
++# stays at 2.44 so upstream's old-API deprecation semantics are unchanged
++# (the same fix as the NetworkManager port).
++GLIB_MAX=GLIB_VERSION_2_80
+
+ GCK_REQ=3.3.4
+ GCR_REQ=3.27.90
+diff --git a/gnome-keyring/daemon/dbus/gkd-daemon-generated.c b/gnome-keyring/daemon/dbus/gkd-daemon-generated.c
+frozen-mtime 1720782182
+--- a/gnome-keyring/daemon/dbus/gkd-daemon-generated.c
++++ b/gnome-keyring/daemon/dbus/gkd-daemon-generated.c
+@@ -153,46 +153,40 @@
+ {
+   gboolean ret = FALSE;
+   g_assert (G_VALUE_TYPE (a) == G_VALUE_TYPE (b));
+-  switch (G_VALUE_TYPE (a))
++  /* Fil-C pizlix: the Fil-C glib represents GType as an int-derived pointer
++   * type, so a switch over G_VALUE_TYPE() does not compile (this file is the
++   * gdbus-codegen output shipped in the tarball); use an if/else chain over
++   * pointer equality instead. */
++  GType a_type = G_VALUE_TYPE (a);
++  if (a_type == G_TYPE_BOOLEAN)
++    ret = (g_value_get_boolean (a) == g_value_get_boolean (b));
++  else if (a_type == G_TYPE_UCHAR)
++    ret = (g_value_get_uchar (a) == g_value_get_uchar (b));
++  else if (a_type == G_TYPE_INT)
++    ret = (g_value_get_int (a) == g_value_get_int (b));
++  else if (a_type == G_TYPE_UINT)
++    ret = (g_value_get_uint (a) == g_value_get_uint (b));
++  else if (a_type == G_TYPE_INT64)
++    ret = (g_value_get_int64 (a) == g_value_get_int64 (b));
++  else if (a_type == G_TYPE_UINT64)
++    ret = (g_value_get_uint64 (a) == g_value_get_uint64 (b));
++  else if (a_type == G_TYPE_DOUBLE)
+     {
+-      case G_TYPE_BOOLEAN:
+-        ret = (g_value_get_boolean (a) == g_value_get_boolean (b));
+-        break;
+-      case G_TYPE_UCHAR:
+-        ret = (g_value_get_uchar (a) == g_value_get_uchar (b));
+-        break;
+-      case G_TYPE_INT:
+-        ret = (g_value_get_int (a) == g_value_get_int (b));
+-        break;
+-      case G_TYPE_UINT:
+-        ret = (g_value_get_uint (a) == g_value_get_uint (b));
+-        break;
+-      case G_TYPE_INT64:
+-        ret = (g_value_get_int64 (a) == g_value_get_int64 (b));
+-        break;
+-      case G_TYPE_UINT64:
+-        ret = (g_value_get_uint64 (a) == g_value_get_uint64 (b));
+-        break;
+-      case G_TYPE_DOUBLE:
+-        {
+-          /* Avoid -Wfloat-equal warnings by doing a direct bit compare */
+-          gdouble da = g_value_get_double (a);
+-          gdouble db = g_value_get_double (b);
+-          ret = memcmp (&da, &db, sizeof (gdouble)) == 0;
+-        }
+-        break;
+-      case G_TYPE_STRING:
+-        ret = (g_strcmp0 (g_value_get_string (a), g_value_get_string (b)) == 0);
+-        break;
+-      case G_TYPE_VARIANT:
+-        ret = _g_variant_equal0 (g_value_get_variant (a), g_value_get_variant (b));
+-        break;
+-      default:
+-        if (G_VALUE_TYPE (a) == G_TYPE_STRV)
+-          ret = _g_strv_equal0 (g_value_get_boxed (a), g_value_get_boxed (b));
+-        else
+-          g_critical ("_g_value_equal() does not handle type %s", g_type_name (G_VALUE_TYPE (a)));
+-        break;
++      /* Avoid -Wfloat-equal warnings by doing a direct bit compare */
++      gdouble da = g_value_get_double (a);
++      gdouble db = g_value_get_double (b);
++      ret = memcmp (&da, &db, sizeof (gdouble)) == 0;
++    }
++  else if (a_type == G_TYPE_STRING)
++    ret = (g_strcmp0 (g_value_get_string (a), g_value_get_string (b)) == 0);
++  else if (a_type == G_TYPE_VARIANT)
++    ret = _g_variant_equal0 (g_value_get_variant (a), g_value_get_variant (b));
++  else
++    {
++      if (a_type == G_TYPE_STRV)
++        ret = _g_strv_equal0 (g_value_get_boxed (a), g_value_get_boxed (b));
++      else
++        g_critical ("_g_value_equal() does not handle type %s", g_type_name (a_type));
+     }
+   return ret;
+ }
+diff --git a/gnome-keyring/daemon/dbus/gkd-internal-generated.c b/gnome-keyring/daemon/dbus/gkd-internal-generated.c
+frozen-mtime 1720782182
+--- a/gnome-keyring/daemon/dbus/gkd-internal-generated.c
++++ b/gnome-keyring/daemon/dbus/gkd-internal-generated.c
+@@ -153,46 +153,40 @@
+ {
+   gboolean ret = FALSE;
+   g_assert (G_VALUE_TYPE (a) == G_VALUE_TYPE (b));
+-  switch (G_VALUE_TYPE (a))
++  /* Fil-C pizlix: the Fil-C glib represents GType as an int-derived pointer
++   * type, so a switch over G_VALUE_TYPE() does not compile (this file is the
++   * gdbus-codegen output shipped in the tarball); use an if/else chain over
++   * pointer equality instead. */
++  GType a_type = G_VALUE_TYPE (a);
++  if (a_type == G_TYPE_BOOLEAN)
++    ret = (g_value_get_boolean (a) == g_value_get_boolean (b));
++  else if (a_type == G_TYPE_UCHAR)
++    ret = (g_value_get_uchar (a) == g_value_get_uchar (b));
++  else if (a_type == G_TYPE_INT)
++    ret = (g_value_get_int (a) == g_value_get_int (b));
++  else if (a_type == G_TYPE_UINT)
++    ret = (g_value_get_uint (a) == g_value_get_uint (b));
++  else if (a_type == G_TYPE_INT64)
++    ret = (g_value_get_int64 (a) == g_value_get_int64 (b));
++  else if (a_type == G_TYPE_UINT64)
++    ret = (g_value_get_uint64 (a) == g_value_get_uint64 (b));
++  else if (a_type == G_TYPE_DOUBLE)
+     {
+-      case G_TYPE_BOOLEAN:
+-        ret = (g_value_get_boolean (a) == g_value_get_boolean (b));
+-        break;
+-      case G_TYPE_UCHAR:
+-        ret = (g_value_get_uchar (a) == g_value_get_uchar (b));
+-        break;
+-      case G_TYPE_INT:
+-        ret = (g_value_get_int (a) == g_value_get_int (b));
+-        break;
+-      case G_TYPE_UINT:
+-        ret = (g_value_get_uint (a) == g_value_get_uint (b));
+-        break;
+-      case G_TYPE_INT64:
+-        ret = (g_value_get_int64 (a) == g_value_get_int64 (b));
+-        break;
+-      case G_TYPE_UINT64:
+-        ret = (g_value_get_uint64 (a) == g_value_get_uint64 (b));
+-        break;
+-      case G_TYPE_DOUBLE:
+-        {
+-          /* Avoid -Wfloat-equal warnings by doing a direct bit compare */
+-          gdouble da = g_value_get_double (a);
+-          gdouble db = g_value_get_double (b);
+-          ret = memcmp (&da, &db, sizeof (gdouble)) == 0;
+-        }
+-        break;
+-      case G_TYPE_STRING:
+-        ret = (g_strcmp0 (g_value_get_string (a), g_value_get_string (b)) == 0);
+-        break;
+-      case G_TYPE_VARIANT:
+-        ret = _g_variant_equal0 (g_value_get_variant (a), g_value_get_variant (b));
+-        break;
+-      default:
+-        if (G_VALUE_TYPE (a) == G_TYPE_STRV)
+-          ret = _g_strv_equal0 (g_value_get_boxed (a), g_value_get_boxed (b));
+-        else
+-          g_critical ("_g_value_equal() does not handle type %s", g_type_name (G_VALUE_TYPE (a)));
+-        break;
++      /* Avoid -Wfloat-equal warnings by doing a direct bit compare */
++      gdouble da = g_value_get_double (a);
++      gdouble db = g_value_get_double (b);
++      ret = memcmp (&da, &db, sizeof (gdouble)) == 0;
++    }
++  else if (a_type == G_TYPE_STRING)
++    ret = (g_strcmp0 (g_value_get_string (a), g_value_get_string (b)) == 0);
++  else if (a_type == G_TYPE_VARIANT)
++    ret = _g_variant_equal0 (g_value_get_variant (a), g_value_get_variant (b));
++  else
++    {
++      if (a_type == G_TYPE_STRV)
++        ret = _g_strv_equal0 (g_value_get_boxed (a), g_value_get_boxed (b));
++      else
++        g_critical ("_g_value_equal() does not handle type %s", g_type_name (a_type));
+     }
+   return ret;
+ }
+diff --git a/gnome-keyring/daemon/dbus/gkd-portal-generated.c b/gnome-keyring/daemon/dbus/gkd-portal-generated.c
+frozen-mtime 1720782182
+--- a/gnome-keyring/daemon/dbus/gkd-portal-generated.c
++++ b/gnome-keyring/daemon/dbus/gkd-portal-generated.c
+@@ -153,46 +153,40 @@
+ {
+   gboolean ret = FALSE;
+   g_assert (G_VALUE_TYPE (a) == G_VALUE_TYPE (b));
+-  switch (G_VALUE_TYPE (a))
++  /* Fil-C pizlix: the Fil-C glib represents GType as an int-derived pointer
++   * type, so a switch over G_VALUE_TYPE() does not compile (this file is the
++   * gdbus-codegen output shipped in the tarball); use an if/else chain over
++   * pointer equality instead. */
++  GType a_type = G_VALUE_TYPE (a);
++  if (a_type == G_TYPE_BOOLEAN)
++    ret = (g_value_get_boolean (a) == g_value_get_boolean (b));
++  else if (a_type == G_TYPE_UCHAR)
++    ret = (g_value_get_uchar (a) == g_value_get_uchar (b));
++  else if (a_type == G_TYPE_INT)
++    ret = (g_value_get_int (a) == g_value_get_int (b));
++  else if (a_type == G_TYPE_UINT)
++    ret = (g_value_get_uint (a) == g_value_get_uint (b));
++  else if (a_type == G_TYPE_INT64)
++    ret = (g_value_get_int64 (a) == g_value_get_int64 (b));
++  else if (a_type == G_TYPE_UINT64)
++    ret = (g_value_get_uint64 (a) == g_value_get_uint64 (b));
++  else if (a_type == G_TYPE_DOUBLE)
+     {
+-      case G_TYPE_BOOLEAN:
+-        ret = (g_value_get_boolean (a) == g_value_get_boolean (b));
+-        break;
+-      case G_TYPE_UCHAR:
+-        ret = (g_value_get_uchar (a) == g_value_get_uchar (b));
+-        break;
+-      case G_TYPE_INT:
+-        ret = (g_value_get_int (a) == g_value_get_int (b));
+-        break;
+-      case G_TYPE_UINT:
+-        ret = (g_value_get_uint (a) == g_value_get_uint (b));
+-        break;
+-      case G_TYPE_INT64:
+-        ret = (g_value_get_int64 (a) == g_value_get_int64 (b));
+-        break;
+-      case G_TYPE_UINT64:
+-        ret = (g_value_get_uint64 (a) == g_value_get_uint64 (b));
+-        break;
+-      case G_TYPE_DOUBLE:
+-        {
+-          /* Avoid -Wfloat-equal warnings by doing a direct bit compare */
+-          gdouble da = g_value_get_double (a);
+-          gdouble db = g_value_get_double (b);
+-          ret = memcmp (&da, &db, sizeof (gdouble)) == 0;
+-        }
+-        break;
+-      case G_TYPE_STRING:
+-        ret = (g_strcmp0 (g_value_get_string (a), g_value_get_string (b)) == 0);
+-        break;
+-      case G_TYPE_VARIANT:
+-        ret = _g_variant_equal0 (g_value_get_variant (a), g_value_get_variant (b));
+-        break;
+-      default:
+-        if (G_VALUE_TYPE (a) == G_TYPE_STRV)
+-          ret = _g_strv_equal0 (g_value_get_boxed (a), g_value_get_boxed (b));
+-        else
+-          g_critical ("_g_value_equal() does not handle type %s", g_type_name (G_VALUE_TYPE (a)));
+-        break;
++      /* Avoid -Wfloat-equal warnings by doing a direct bit compare */
++      gdouble da = g_value_get_double (a);
++      gdouble db = g_value_get_double (b);
++      ret = memcmp (&da, &db, sizeof (gdouble)) == 0;
++    }
++  else if (a_type == G_TYPE_STRING)
++    ret = (g_strcmp0 (g_value_get_string (a), g_value_get_string (b)) == 0);
++  else if (a_type == G_TYPE_VARIANT)
++    ret = _g_variant_equal0 (g_value_get_variant (a), g_value_get_variant (b));
++  else
++    {
++      if (a_type == G_TYPE_STRV)
++        ret = _g_strv_equal0 (g_value_get_boxed (a), g_value_get_boxed (b));
++      else
++        g_critical ("_g_value_equal() does not handle type %s", g_type_name (a_type));
+     }
+   return ret;
+ }
+diff --git a/gnome-keyring/daemon/dbus/gkd-portal-request-generated.c b/gnome-keyring/daemon/dbus/gkd-portal-request-generated.c
+frozen-mtime 1720782182
+--- a/gnome-keyring/daemon/dbus/gkd-portal-request-generated.c
++++ b/gnome-keyring/daemon/dbus/gkd-portal-request-generated.c
+@@ -153,46 +153,40 @@
+ {
+   gboolean ret = FALSE;
+   g_assert (G_VALUE_TYPE (a) == G_VALUE_TYPE (b));
+-  switch (G_VALUE_TYPE (a))
++  /* Fil-C pizlix: the Fil-C glib represents GType as an int-derived pointer
++   * type, so a switch over G_VALUE_TYPE() does not compile (this file is the
++   * gdbus-codegen output shipped in the tarball); use an if/else chain over
++   * pointer equality instead. */
++  GType a_type = G_VALUE_TYPE (a);
++  if (a_type == G_TYPE_BOOLEAN)
++    ret = (g_value_get_boolean (a) == g_value_get_boolean (b));
++  else if (a_type == G_TYPE_UCHAR)
++    ret = (g_value_get_uchar (a) == g_value_get_uchar (b));
++  else if (a_type == G_TYPE_INT)
++    ret = (g_value_get_int (a) == g_value_get_int (b));
++  else if (a_type == G_TYPE_UINT)
++    ret = (g_value_get_uint (a) == g_value_get_uint (b));
++  else if (a_type == G_TYPE_INT64)
++    ret = (g_value_get_int64 (a) == g_value_get_int64 (b));
++  else if (a_type == G_TYPE_UINT64)
++    ret = (g_value_get_uint64 (a) == g_value_get_uint64 (b));
++  else if (a_type == G_TYPE_DOUBLE)
+     {
+-      case G_TYPE_BOOLEAN:
+-        ret = (g_value_get_boolean (a) == g_value_get_boolean (b));
+-        break;
+-      case G_TYPE_UCHAR:
+-        ret = (g_value_get_uchar (a) == g_value_get_uchar (b));
+-        break;
+-      case G_TYPE_INT:
+-        ret = (g_value_get_int (a) == g_value_get_int (b));
+-        break;
+-      case G_TYPE_UINT:
+-        ret = (g_value_get_uint (a) == g_value_get_uint (b));
+-        break;
+-      case G_TYPE_INT64:
+-        ret = (g_value_get_int64 (a) == g_value_get_int64 (b));
+-        break;
+-      case G_TYPE_UINT64:
+-        ret = (g_value_get_uint64 (a) == g_value_get_uint64 (b));
+-        break;
+-      case G_TYPE_DOUBLE:
+-        {
+-          /* Avoid -Wfloat-equal warnings by doing a direct bit compare */
+-          gdouble da = g_value_get_double (a);
+-          gdouble db = g_value_get_double (b);
+-          ret = memcmp (&da, &db, sizeof (gdouble)) == 0;
+-        }
+-        break;
+-      case G_TYPE_STRING:
+-        ret = (g_strcmp0 (g_value_get_string (a), g_value_get_string (b)) == 0);
+-        break;
+-      case G_TYPE_VARIANT:
+-        ret = _g_variant_equal0 (g_value_get_variant (a), g_value_get_variant (b));
+-        break;
+-      default:
+-        if (G_VALUE_TYPE (a) == G_TYPE_STRV)
+-          ret = _g_strv_equal0 (g_value_get_boxed (a), g_value_get_boxed (b));
+-        else
+-          g_critical ("_g_value_equal() does not handle type %s", g_type_name (G_VALUE_TYPE (a)));
+-        break;
++      /* Avoid -Wfloat-equal warnings by doing a direct bit compare */
++      gdouble da = g_value_get_double (a);
++      gdouble db = g_value_get_double (b);
++      ret = memcmp (&da, &db, sizeof (gdouble)) == 0;
++    }
++  else if (a_type == G_TYPE_STRING)
++    ret = (g_strcmp0 (g_value_get_string (a), g_value_get_string (b)) == 0);
++  else if (a_type == G_TYPE_VARIANT)
++    ret = _g_variant_equal0 (g_value_get_variant (a), g_value_get_variant (b));
++  else
++    {
++      if (a_type == G_TYPE_STRV)
++        ret = _g_strv_equal0 (g_value_get_boxed (a), g_value_get_boxed (b));
++      else
++        g_critical ("_g_value_equal() does not handle type %s", g_type_name (a_type));
+     }
+   return ret;
+ }
+diff --git a/gnome-keyring/daemon/dbus/gkd-secrets-generated.c b/gnome-keyring/daemon/dbus/gkd-secrets-generated.c
+frozen-mtime 1720782182
+--- a/gnome-keyring/daemon/dbus/gkd-secrets-generated.c
++++ b/gnome-keyring/daemon/dbus/gkd-secrets-generated.c
+@@ -153,46 +153,40 @@
+ {
+   gboolean ret = FALSE;
+   g_assert (G_VALUE_TYPE (a) == G_VALUE_TYPE (b));
+-  switch (G_VALUE_TYPE (a))
++  /* Fil-C pizlix: the Fil-C glib represents GType as an int-derived pointer
++   * type, so a switch over G_VALUE_TYPE() does not compile (this file is the
++   * gdbus-codegen output shipped in the tarball); use an if/else chain over
++   * pointer equality instead. */
++  GType a_type = G_VALUE_TYPE (a);
++  if (a_type == G_TYPE_BOOLEAN)
++    ret = (g_value_get_boolean (a) == g_value_get_boolean (b));
++  else if (a_type == G_TYPE_UCHAR)
++    ret = (g_value_get_uchar (a) == g_value_get_uchar (b));
++  else if (a_type == G_TYPE_INT)
++    ret = (g_value_get_int (a) == g_value_get_int (b));
++  else if (a_type == G_TYPE_UINT)
++    ret = (g_value_get_uint (a) == g_value_get_uint (b));
++  else if (a_type == G_TYPE_INT64)
++    ret = (g_value_get_int64 (a) == g_value_get_int64 (b));
++  else if (a_type == G_TYPE_UINT64)
++    ret = (g_value_get_uint64 (a) == g_value_get_uint64 (b));
++  else if (a_type == G_TYPE_DOUBLE)
+     {
+-      case G_TYPE_BOOLEAN:
+-        ret = (g_value_get_boolean (a) == g_value_get_boolean (b));
+-        break;
+-      case G_TYPE_UCHAR:
+-        ret = (g_value_get_uchar (a) == g_value_get_uchar (b));
+-        break;
+-      case G_TYPE_INT:
+-        ret = (g_value_get_int (a) == g_value_get_int (b));
+-        break;
+-      case G_TYPE_UINT:
+-        ret = (g_value_get_uint (a) == g_value_get_uint (b));
+-        break;
+-      case G_TYPE_INT64:
+-        ret = (g_value_get_int64 (a) == g_value_get_int64 (b));
+-        break;
+-      case G_TYPE_UINT64:
+-        ret = (g_value_get_uint64 (a) == g_value_get_uint64 (b));
+-        break;
+-      case G_TYPE_DOUBLE:
+-        {
+-          /* Avoid -Wfloat-equal warnings by doing a direct bit compare */
+-          gdouble da = g_value_get_double (a);
+-          gdouble db = g_value_get_double (b);
+-          ret = memcmp (&da, &db, sizeof (gdouble)) == 0;
+-        }
+-        break;
+-      case G_TYPE_STRING:
+-        ret = (g_strcmp0 (g_value_get_string (a), g_value_get_string (b)) == 0);
+-        break;
+-      case G_TYPE_VARIANT:
+-        ret = _g_variant_equal0 (g_value_get_variant (a), g_value_get_variant (b));
+-        break;
+-      default:
+-        if (G_VALUE_TYPE (a) == G_TYPE_STRV)
+-          ret = _g_strv_equal0 (g_value_get_boxed (a), g_value_get_boxed (b));
+-        else
+-          g_critical ("_g_value_equal() does not handle type %s", g_type_name (G_VALUE_TYPE (a)));
+-        break;
++      /* Avoid -Wfloat-equal warnings by doing a direct bit compare */
++      gdouble da = g_value_get_double (a);
++      gdouble db = g_value_get_double (b);
++      ret = memcmp (&da, &db, sizeof (gdouble)) == 0;
++    }
++  else if (a_type == G_TYPE_STRING)
++    ret = (g_strcmp0 (g_value_get_string (a), g_value_get_string (b)) == 0);
++  else if (a_type == G_TYPE_VARIANT)
++    ret = _g_variant_equal0 (g_value_get_variant (a), g_value_get_variant (b));
++  else
++    {
++      if (a_type == G_TYPE_STRV)
++        ret = _g_strv_equal0 (g_value_get_boxed (a), g_value_get_boxed (b));
++      else
++        g_critical ("_g_value_equal() does not handle type %s", g_type_name (a_type));
+     }
+   return ret;
+ }
+diff --git a/gnome-keyring/pkcs11/gkm/gkm-manager.c b/gnome-keyring/pkcs11/gkm/gkm-manager.c
+frozen-mtime 1701622761
+--- a/gnome-keyring/pkcs11/gkm/gkm-manager.c
++++ b/gnome-keyring/pkcs11/gkm/gkm-manager.c
+@@ -194,43 +194,51 @@
+ 	attr.ulValueLen = 0;
+
+ 	/* We only support specific types of values */
+-	switch (spec->value_type)
++	/* Fil-C pizlix: the Fil-C glib represents GType as an int-derived
++	 * pointer type, so a switch over it does not compile; use an if/else
++	 * chain over pointer equality instead. */
++	if (spec->value_type == G_TYPE_STRING)
+ 	{
+-	case G_TYPE_STRING:
+ 		attr.pValue = g_value_dup_string (&value);
+ 		attr.ulValueLen = attr.pValue ? strlen (attr.pValue) : 0;
+-		break;
+-	case G_TYPE_INT:
++	}
++	else if (spec->value_type == G_TYPE_INT)
++	{
+ 		number = g_value_get_int (&value);
+ 		attr.ulValueLen = sizeof (number);
+ 		attr.pValue = g_memdup (&number, attr.ulValueLen);
+-		break;
+-	case G_TYPE_UINT:
++	}
++	else if (spec->value_type == G_TYPE_UINT)
++	{
+ 		number = g_value_get_uint (&value);
+ 		attr.ulValueLen = sizeof (number);
+ 		attr.pValue = g_memdup (&number, attr.ulValueLen);
+-		break;
+-	case G_TYPE_LONG:
++	}
++	else if (spec->value_type == G_TYPE_LONG)
++	{
+ 		number = g_value_get_long (&value);
+ 		attr.ulValueLen = sizeof (number);
+ 		attr.pValue = g_memdup (&number, attr.ulValueLen);
+-		break;
+-	case G_TYPE_ULONG:
++	}
++	else if (spec->value_type == G_TYPE_ULONG)
++	{
+ 		number = g_value_get_ulong (&value);
+ 		attr.ulValueLen = sizeof (number);
+ 		attr.pValue = g_memdup (&number, attr.ulValueLen);
+-		break;
+-	case G_TYPE_BOOLEAN:
++	}
++	else if (spec->value_type == G_TYPE_BOOLEAN)
++	{
+ 		boolean = g_value_get_boolean (&value) ? CK_TRUE : CK_FALSE;
+ 		attr.ulValueLen = sizeof (boolean);
+ 		attr.pValue = g_memdup (&boolean, attr.ulValueLen);
+-		break;
+-	default:
++	}
++	else
++	{
+ 		g_warning ("couldn't convert value from type %s into attribute",
+ 		           g_type_name (spec->value_type));
+ 		g_value_unset (&value);
+ 		return FALSE;
+-	};
++	}
+
+ 	if (attr.pValue) {
+ 		*result = g_slice_new (CK_ATTRIBUTE);
+diff --git a/gnome-keyring/pkcs11/gkm/gkm-serializable.c b/gnome-keyring/pkcs11/gkm/gkm-serializable.c
+frozen-mtime 1701622761
+--- a/gnome-keyring/pkcs11/gkm/gkm-serializable.c
++++ b/gnome-keyring/pkcs11/gkm/gkm-serializable.c
+@@ -37,9 +37,15 @@
+ GType
+ gkm_serializable_get_type (void)
+ {
+-	static gsize type_inited = 0;
++	/* Fil-C pizlix: the plain g_once_init_enter/leave pair round-trips the
++	 * interface GType through gsize, so registering the GkmSerializable
++	 * iface stores an int-cast pointer -- loading it back yields a
++	 * capability-less pointer and every GKM_IS_SERIALIZABLE check panics
++	 * on use.  Make the guard a real GType and use the _pointer variants,
++	 * which store a real pointer (the dconf house pattern). */
++	static GType type_inited = 0;
+
+-	if (g_once_init_enter (&type_inited)) {
++	if (g_once_init_enter_pointer (&type_inited)) {
+ 		static const GTypeInfo info = {
+ 			sizeof (GkmSerializableIface),
+ 			gkm_serializable_base_init,               /* base init */
+@@ -55,7 +61,7 @@
+ 		GType type_id = g_type_register_static (G_TYPE_INTERFACE, "GkmSerializableIface", &info, 0);
+ 		g_type_interface_add_prerequisite (type_id, G_TYPE_OBJECT);
+
+-		g_once_init_leave (&type_inited, type_id);
++		g_once_init_leave_pointer (&type_inited, type_id); /* Fil-C: see above. */
+ 	}
+
+ 	return type_inited;
