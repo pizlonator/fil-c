@@ -168,8 +168,8 @@ CC="cc -yolo-assembler" ./config --prefix=/usr \
 make
 sed -i '/INSTALL_LIBS/s/libcrypto.a libssl.a//' Makefile
 make MANSUFFIX=ssl install
-mv -v /usr/share/doc/openssl /usr/share/doc/openssl-4.0.3
-cp -vfr doc/* /usr/share/doc/openssl-4.0.3
+mv -v /usr/share/doc/openssl /usr/share/doc/openssl-4.0.4
+cp -vfr doc/* /usr/share/doc/openssl-4.0.4
 cd ..
 rm -rf pizlonated-openssl
 hash -r

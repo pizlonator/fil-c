@@ -41,7 +41,7 @@ fi
 
 filc/projeny setup projects/sarcastic-openssl4.projeny
 
-# Builds OpenSSL 4.0.3 (projeny checkout at projects/sarcastic-openssl4, so unlike
+# Builds OpenSSL 4.0.4 (projeny checkout at projects/sarcastic-openssl4, so unlike
 # build_zunsafe_openssl4.sh there is no extract_source step and the relative paths go
 # up two levels, not three) with assembly enabled: the perlasm generators
 # emit sarcasm annotations (gated on SARCASM=1) and Fil-C clang assembles the

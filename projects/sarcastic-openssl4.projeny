@@ -1,5 +1,5 @@
 Projeny: base-openssl4.projeny
-Origname: openssl-4.0.3
+Origname: openssl-4.0.4
 Name: sarcastic-openssl4
 
     openssl with the Fil-C port (constant-time crypto and assembly handled by the sarcasm assembler, so it is completely memory safe; does not rely on any zunsafe API).
@@ -1999,7 +1999,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesni-x86_64.pl b/sarcastic-opens
 diff --git a/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl
 --- a/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl
 +++ b/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl
-@@ -82,7 +82,12 @@
+@@ -83,7 +83,12 @@
    # right now, >= 0x80 (128) is used for expanded keys. all usages of
    # rsp should be invoked via $TW, not shadowed by any other name or
    # used directly.
@@ -2013,7 +2013,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
    my $TEMPHIGH = "%rbx";
    my $TEMPLOW = "%rax";
    my $ZPOLY = "%zmm25";
-@@ -1112,14 +1117,14 @@
+@@ -1113,14 +1118,14 @@
      .globl	aesni_xts_avx512_eligible
      .type	aesni_xts_avx512_eligible,\@abi-omnipotent
      .align	32
@@ -2031,7 +2031,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
      	# 1<<10|1<<9|1<<6 vaes + vpclmulqdq + vbmi2
          and	\$0x640, %ecx
          cmp	\$0x640, %ecx
-@@ -1150,7 +1155,7 @@
+@@ -1151,7 +1156,7 @@
        .hidden	aesni_xts_128_encrypt_avx512
        .type	aesni_xts_128_encrypt_avx512,\@function,6
        .align	32
@@ -2040,7 +2040,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
        .cfi_startproc
        endbranch
  ___
-@@ -1160,15 +1165,19 @@
+@@ -1161,15 +1166,19 @@
        .hidden	aesni_xts_256_encrypt_avx512
        .type	aesni_xts_256_encrypt_avx512,\@function,6
        .align	32
@@ -2065,7 +2065,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
      $code .= "mov 	 %rbx,$GP_STORAGE($TW)\n";
 
      if ($win64) {
-@@ -1552,9 +1561,11 @@
+@@ -1553,9 +1562,11 @@
      }
 
      {
@@ -2079,7 +2079,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
      vzeroupper
      ret
 
-@@ -1833,7 +1844,7 @@
+@@ -1834,7 +1845,7 @@
        .hidden	aesni_xts_128_decrypt_avx512
        .type	aesni_xts_128_decrypt_avx512,\@function,6
        .align	32
@@ -2088,7 +2088,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
        .cfi_startproc
        endbranch
  ___
-@@ -1843,15 +1854,19 @@
+@@ -1844,15 +1855,19 @@
        .hidden	aesni_xts_256_decrypt_avx512
        .type	aesni_xts_256_decrypt_avx512,\@function,6
        .align	32
@@ -2113,7 +2113,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
      $code .= "mov 	 %rbx,$GP_STORAGE($TW)\n";
 
      if ($win64) {
-@@ -2388,9 +2403,11 @@
+@@ -2389,9 +2404,11 @@
      }
 
      {
@@ -2127,7 +2127,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
      vzeroupper
      ret
 
-@@ -2853,7 +2870,7 @@
+@@ -2854,7 +2871,7 @@
      .globl  aesni_xts_128_encrypt_avx512
      .globl  aesni_xts_128_decrypt_avx512
 
@@ -2136,7 +2136,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
      aesni_xts_128_decrypt_avx512:
      .byte   0x0f,0x0b    # ud2
      ret
-@@ -2861,14 +2878,14 @@
+@@ -2862,14 +2879,14 @@
      .globl  aesni_xts_256_encrypt_avx512
      .globl  aesni_xts_256_decrypt_avx512
 
@@ -2441,7 +2441,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl b/sarcastic-openss
  print $code;
 
  close STDOUT or die "error closing STDOUT: $!"; # enforce flush
-@@ -1025,7 +1210,7 @@
+@@ -1024,7 +1209,7 @@
  //   Output plaintext filled in
  //   Initialisation vector overwritten with last quadword of ciphertext
  //   No output registers, usual AAPCS64 register preservation
@@ -2450,7 +2450,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl b/sarcastic-openss
          AARCH64_VALID_CALL_TARGET
          cmp     x2, #128
          bhs     .Lcbc_do_bsaes
-@@ -1113,6 +1298,7 @@
+@@ -1112,6 +1297,7 @@
          blo     .Lcbc_dec_one
          ldr     q1, [x0], #16
          mov     x9, sp                      // pass the key
@@ -2458,7 +2458,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl b/sarcastic-openss
          mov     x10, x15
          beq     .Lcbc_dec_two
          ldr     q2, [x0], #16
-@@ -1278,7 +1464,7 @@
+@@ -1277,7 +1463,7 @@
  // On exit:
  //   Output text filled in
  //   No output registers, usual AAPCS64 register preservation
@@ -2467,7 +2467,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl b/sarcastic-openss
          AARCH64_VALID_CALL_TARGET
          cmp     x2, #8                      // use plain AES for
          blo     .Lctr_enc_short             // small sizes
-@@ -1484,7 +1670,7 @@
+@@ -1483,7 +1669,7 @@
  // On exit:
  //   Output ciphertext filled in
  //   No output registers, usual AAPCS64 register preservation
@@ -2476,7 +2476,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl b/sarcastic-openss
          AARCH64_VALID_CALL_TARGET
          // Stack layout:
          // sp ->
-@@ -1930,7 +2116,7 @@
+@@ -1929,7 +2115,7 @@
  // On exit:
  //   Output plaintext filled in
  //   No output registers, usual AAPCS64 register preservation
@@ -4117,8 +4117,8 @@ diff --git a/sarcastic-openssl4/crypto/armcap.c b/sarcastic-openssl4/crypto/armc
      OPENSSL_armcap_P |= arm_probe_for(_armv8_rng_probe, ARMV8_RNG);
  #endif
 
-@@ -460,6 +486,13 @@
-             || MIDR_IS_CPU_MODEL(OPENSSL_arm_midr, ARM_CPU_IMP_NVIDIA, NVIDIA_CPU_PART_OLYMPUS)))
+@@ -462,6 +488,13 @@
+             || MIDR_IS_CPU_MODEL(OPENSSL_arm_midr, ARM_CPU_IMP_ARM, ARM_CPU_PART_V3)))
          OPENSSL_armcap_P |= ARMV8_HAVE_SHA3_AND_WORTH_USING;
 
 +#if !defined(__FILC__)
@@ -4128,10 +4128,10 @@ diff --git a/sarcastic-openssl4/crypto/armcap.c b/sarcastic-openssl4/crypto/armc
 +     * the Fil-C build — see the gates above) this probe never runs and the
 +     * SVE2 Poly1305 path is never selected; see the getauxval gate's comment.
 +     */
-     if (OPENSSL_armcap_P & ARMV9_SVE2) {
-         uint64_t vl_bytes = _armv8_sve_get_vl_bytes();
-
-@@ -471,6 +504,7 @@
+     /*
+      * _armv8_sve_get_vl_bytes() executes an SVE instruction. Some kernels and
+      * hypervisors report SVE2 without SVE (e.g. guests on Apple M4, which has
+@@ -478,6 +511,7 @@
              OPENSSL_armcap_P |= ARMV9_SVE2_POLY1305;
          }
      }

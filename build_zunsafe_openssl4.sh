@@ -24,13 +24,13 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-# Builds the OpenSSL 4.0.3 zunsafe port (projects/zunsafe-openssl4.projeny),
+# Builds the OpenSSL 4.0.4 zunsafe port (projects/zunsafe-openssl4.projeny),
 # runs its test suite, and INSTALLS it into pizfix: this build owns pizfix's
 # libcrypto.so.4/libssl.so.4 and the include/openssl headers, and it is what
 # optfil/pizlix package (see optfil/build_filc_packages.sh and
 # pizlix/build_postlc_sub1_filc.sh). This is the primary OpenSSL track. The
 # 3-series (build_zunsafe_openssl3.sh) is the retained previous track: it
-# still builds and tests OpenSSL 3.5.9, but it no longer installs.
+# still builds and tests OpenSSL 3.5.10, but it no longer installs.
 
 . libpas/common.sh
 

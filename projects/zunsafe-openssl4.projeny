@@ -1,5 +1,5 @@
 Projeny: base-openssl4.projeny
-Origname: openssl-4.0.3
+Origname: openssl-4.0.4
 Name: zunsafe-openssl4
 
     openssl with the Fil-C port (constant-time crypto and assembly-call changes; see https://fil-c.org/constant_time_crypto).
@@ -1222,10 +1222,10 @@ diff --git a/zunsafe-openssl4/crypto/armcap.c b/zunsafe-openssl4/crypto/armcap.c
 
      if ((OPENSSL_armcap_P & ARMV7_NEON)
          && (MIDR_IS_CPU_MODEL(OPENSSL_arm_midr, ARM_CPU_IMP_ARM, ARM_CPU_PART_CORTEX_A72)
-@@ -461,7 +591,7 @@
-         OPENSSL_armcap_P |= ARMV8_HAVE_SHA3_AND_WORTH_USING;
-
-     if (OPENSSL_armcap_P & ARMV9_SVE2) {
+@@ -468,7 +598,7 @@
+      * SME but no SVE), so require both before probing the vector length.
+      */
+     if ((OPENSSL_armcap_P & ARMV8_SVE) && (OPENSSL_armcap_P & ARMV9_SVE2)) {
 -        uint64_t vl_bytes = _armv8_sve_get_vl_bytes();
 +        uint64_t vl_bytes = armv8_sve_get_vl_bytes();
 

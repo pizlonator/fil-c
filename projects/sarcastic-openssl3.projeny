@@ -1,6 +1,6 @@
-URL: https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz be2f7530fe5cd02a06e67d8916e6574f1c53b8071393aae2364b4ed817cf0354
-URL: https://www.openssl.org/source/openssl-3.5.9.tar.gz be2f7530fe5cd02a06e67d8916e6574f1c53b8071393aae2364b4ed817cf0354
-Origname: openssl-3.5.9
+URL: https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz acd92816251c5d37c5aeaebf4164e3c9b560aa0c70ec39cb291b88bf543bc5a5
+URL: https://www.openssl.org/source/openssl-3.5.10.tar.gz acd92816251c5d37c5aeaebf4164e3c9b560aa0c70ec39cb291b88bf543bc5a5
+Origname: openssl-3.5.10
 Name: sarcastic-openssl3
 
     openssl with the Fil-C port (constant-time crypto and assembly handled by the sarcasm assembler, so it is completely memory safe; does not rely on any zunsafe API).
@@ -1845,7 +1845,7 @@ diff --git a/sarcastic-openssl3/crypto/aes/asm/aesni-x86_64.pl b/sarcastic-opens
 diff --git a/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl
 --- a/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl
 +++ b/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl
-@@ -82,7 +82,12 @@
+@@ -83,7 +83,12 @@
    # right now, >= 0x80 (128) is used for expanded keys. all usages of
    # rsp should be invoked via $TW, not shadowed by any other name or
    # used directly.
@@ -1859,7 +1859,7 @@ diff --git a/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
    my $TEMPHIGH = "%rbx";
    my $TEMPLOW = "%rax";
    my $ZPOLY = "%zmm25";
-@@ -1112,14 +1117,14 @@
+@@ -1113,14 +1118,14 @@
      .globl	aesni_xts_avx512_eligible
      .type	aesni_xts_avx512_eligible,\@abi-omnipotent
      .align	32
@@ -1877,7 +1877,7 @@ diff --git a/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
      	# 1<<10|1<<9|1<<6 vaes + vpclmulqdq + vbmi2
          and	\$0x640, %ecx
          cmp	\$0x640, %ecx
-@@ -1150,7 +1155,7 @@
+@@ -1151,7 +1156,7 @@
        .hidden	aesni_xts_128_encrypt_avx512
        .type	aesni_xts_128_encrypt_avx512,\@function,6
        .align	32
@@ -1886,7 +1886,7 @@ diff --git a/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
        .cfi_startproc
        endbranch
  ___
-@@ -1160,15 +1165,19 @@
+@@ -1161,15 +1166,19 @@
        .hidden	aesni_xts_256_encrypt_avx512
        .type	aesni_xts_256_encrypt_avx512,\@function,6
        .align	32
@@ -1911,7 +1911,7 @@ diff --git a/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
      $code .= "mov 	 %rbx,$GP_STORAGE($TW)\n";
 
      if ($win64) {
-@@ -1552,9 +1561,11 @@
+@@ -1553,9 +1562,11 @@
      }
 
      {
@@ -1925,7 +1925,7 @@ diff --git a/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
      vzeroupper
      ret
 
-@@ -1833,7 +1844,7 @@
+@@ -1834,7 +1845,7 @@
        .hidden	aesni_xts_128_decrypt_avx512
        .type	aesni_xts_128_decrypt_avx512,\@function,6
        .align	32
@@ -1934,7 +1934,7 @@ diff --git a/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
        .cfi_startproc
        endbranch
  ___
-@@ -1843,15 +1854,19 @@
+@@ -1844,15 +1855,19 @@
        .hidden	aesni_xts_256_decrypt_avx512
        .type	aesni_xts_256_decrypt_avx512,\@function,6
        .align	32
@@ -1959,7 +1959,7 @@ diff --git a/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
      $code .= "mov 	 %rbx,$GP_STORAGE($TW)\n";
 
      if ($win64) {
-@@ -2388,9 +2403,11 @@
+@@ -2389,9 +2404,11 @@
      }
 
      {
@@ -1973,7 +1973,7 @@ diff --git a/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
      vzeroupper
      ret
 
-@@ -2853,7 +2870,7 @@
+@@ -2854,7 +2871,7 @@
      .globl  aesni_xts_128_encrypt_avx512
      .globl  aesni_xts_128_decrypt_avx512
 
@@ -1982,7 +1982,7 @@ diff --git a/sarcastic-openssl3/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
      aesni_xts_128_decrypt_avx512:
      .byte   0x0f,0x0b    # ud2
      ret
-@@ -2861,14 +2878,14 @@
+@@ -2862,14 +2879,14 @@
      .globl  aesni_xts_256_encrypt_avx512
      .globl  aesni_xts_256_decrypt_avx512
 
