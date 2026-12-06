@@ -108,10 +108,17 @@ local function classifyReg(tok: string)
 	end
 	-- SVE scalable vector / predicate registers (parsed so the ISA layer can reject
 	-- them cleanly): z0-z31 bare or .b/.h/.s/.d-qualified, p0-p15 bare, qualified,
-	-- or with a /z or /m predication suffix.
+	-- or with a /z or /m predication suffix. The z element reference z0.d[1]
+	-- (SVE by-element multiplies, DUP element) parses like the NEON form so the
+	-- spelled-mnemonic SVE dispatch can bind it.
 	local zn = string.match(low, "^z(%d+)$") or string.match(low, "^z(%d+)%.[bhsdq]$")
 	if zn and tonumber(zn) <= 31 then
 		return { kind = "reg", name = low, rc = "sve", width = 128, num = tonumber(zn) }
+	end
+	local zen, zeelem, zeidx = string.match(low, "^z(%d+)%.([bhsdq])%[(%d+)%]$")
+	if zen and tonumber(zen) <= 31 then
+		return { kind = "reg", name = low, rc = "sve", width = 128, num = tonumber(zen),
+			element = { elem = zeelem, index = tonumber(zeidx) } }
 	end
 	local pn = string.match(low, "^p(%d+)$") or string.match(low, "^p(%d+)%.[bhsdq]$")
 		or string.match(low, "^p(%d+)/[zm]$") or string.match(low, "^p(%d+)%.[bhsdq]/[zm]$")
@@ -204,9 +211,30 @@ local function parseRegList(field: string)
 	local body = string.sub(inner, 2, -2)
 	local regs = {}
 	for part in string.gmatch(body .. ",", "(.-),") do
-		local r = classifyReg((string.gsub(part, "^%s*(.-)%s*$", "%1")))
-		if not r or (r.rc ~= "neon" and r.rc ~= "sve") then return nil end
-		table.insert(regs, r)
+		part = (string.gsub(part, "^%s*(.-)%s*$", "%1"))
+		if part ~= "" then
+			-- SVE multi-register range ({z9.s-z12.s}): expand to the consecutive
+			-- registers (wrapping at 32, exactly like the encoding's Zt+N mod 32).
+			local first, last = string.match(part, "^(z%d+%.[bhsdq])%s*-%s*(z%d+%.[bhsdq])$")
+			if first then
+				local n1 = tonumber(string.match(first, "^z(%d+)"))
+				local n2 = tonumber(string.match(last, "^z(%d+)"))
+				if not n1 or not n2 then return nil end
+				local q1 = string.match(first, "%.[bhsdq]$")
+				local q2 = string.match(last, "%.[bhsdq]$")
+				if q1 ~= q2 then return nil end
+				local count = (n2 - n1) % 32 + 1
+				for i = 0, count - 1 do
+					local r = classifyReg(string.format("z%d%s", (n1 + i) % 32, q1))
+					if not r then return nil end
+					table.insert(regs, r)
+				end
+			else
+				local r = classifyReg(part)
+				if not r or (r.rc ~= "neon" and r.rc ~= "sve") then return nil end
+				table.insert(regs, r)
+			end
+		end
 	end
 	if #regs == 0 then return nil end
 	local lane = string.match(rest, "^%[(%d+)%]$")
@@ -288,6 +316,14 @@ local function parseMem(field: string, postIndex: string?)
 		end
 		if #parts >= 3 then
 			mem.shift = parseShift(parts[3])
+		end
+	end
+	-- the SVE MUL VL addressing suffix ([xN, #imm, mul vl]): recorded on the mem
+	-- operand so the SVE load/store modeling reads the vector-scaled displacement
+	-- (arm64_isa's spelled-SVE dispatch) and the renderer reproduces the text.
+	for _, part in parts do
+		if string.lower(string.gsub(part, "^%s*(.-)%s*$", "%1")) == "mul vl" then
+			mem.mulvl = true
 		end
 	end
 	if postIndex then

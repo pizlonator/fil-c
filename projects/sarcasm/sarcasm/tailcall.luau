@@ -94,10 +94,47 @@
 -- splitFunctions integration lives in sarcasm.luau, the emission in the glue
 -- modules).
 --
--- arm64: none of this runs there — an annotated jump reaches validateBody's
--- annotation walk, which rejects it with a clean "not yet supported" error.
+-- arm64: the B1 shapes run there too (the openssl arm64 dispatcher delegation
+-- shapes — vpaes_cbc_encrypt's `b.eq vpaes_cbc_decrypt`, armv8-mont's
+-- `cbnz bn_mul8x_mont_neon` / `b.eq __bn_sqr8x_mont` family, the sha512/sha1
+-- `.Lv8_entry` dispatchers, ghashv8's `.Lgcm_ghash_v8_4x` alias branch,
+-- chacha's `.LChaCha20_neon`, poly1305's scalar-variant dispatches, bsaes's
+-- extern `b AES_cbc_encrypt`). The B1 rewrite is the SAME call+epilogue
+-- conversion on both architectures, with the arm64 spellings: the annotated
+-- call is `bl` (the arm64 fast-CC marshal — x0=myth, dense argument words in
+-- x2..x7, words beyond the sixth in the callsite's outgoing stack-argument
+-- window — marshals the brancher's yolo argument webs exactly like the x86
+-- marshal marshals the SysV ones), the unconditional tail hop is `b`, the
+-- synthetic epilogue is an ordinary `ret` (the arm64 return path emits the
+-- result move, the frame pop and the real `ret` at every ret statement — the
+-- arm64 frame pass has no depth-0-at-ret gate, so the tail epilogue needs no
+-- exemption mark; the st.tailRet mark is still applied for symmetry with the
+-- x86 consumers), and a conditional dispatch keeps its own mnemonic/operands
+-- with only the target symbol retargeted to the via block (`b.eq`/`cbz`/
+-- `tbz` — the x86 `jcc` has no register operands to preserve).
+--
+-- The x30/return-address derivation that makes the conversion hardware-faithful
+-- on arm64: a literal hardware tail branch does not touch x30, so the callee's
+-- authored `stp x29,x30,[sp,#-N]!` would save WHATEVER x30 held at the branch
+-- point and its epilogue would return there — the shape is only sound upstream
+-- when x30 still holds the dispatcher's caller's return address (a `bl` before
+-- the dispatch would leave a literal tail branch returning to garbage). The
+-- call+epilogue conversion never consumes the branch-point x30: the `bl` writes
+-- its own return address into x30, the callee's epilogue returns to the call
+-- site, and the synthetic epilogue's `ret` reads x30 as restored by the
+-- function's own synthesized frame (the sarcasm prologue saved the entry x30
+-- into the frame slot; the epilogue reloads it). So the model is sound for ANY
+-- branch-point x30 state — including shapes upstream cannot spell soundly —
+-- and caller-visible behavior matches the literal tail branch for every shape
+-- upstream spells (the same arguments marshalled from the same untouched webs,
+-- the same return value passed through, the return to the dispatcher's caller).
+-- The B2 shared-tail mid-body joins stay x86_64-only: classifySite's B2 arms
+-- read the same resolution maps on both architectures, but the region cloning
+-- is gated to x86_64 (an arm64 branch to another function's mid-body label
+-- keeps validateBody's cross-function-branch rejection, fail-closed).
 
 local x86_64_isa = require("./x86_64_isa")
+local arm64_isa = require("./arm64_isa")
 local sig = require("./sig")
 local transform = require("./transform")
 local err = require("./err")
@@ -110,48 +147,77 @@ local SECTION_DIRECTIVES = {
 	[".pushsection"] = true, [".popsection"] = true,
 }
 
-local function isRetMnem(m)
-	return x86_64_isa.baseMnemonic(string.lower(m or "")) == "ret"
+local function isRetMnem(arch, m)
+	m = string.lower(m or "")
+	if arch == "arm64" then return m == "ret" end
+	return x86_64_isa.baseMnemonic(m) == "ret"
 end
 
--- Unconditionally trapping mnemonics (ud2 — including the `.byte 0x0f,0x0b`
--- spelling, which decodes to ud2 — int3/int $3/hlt): a control-flow path through
--- a trap has NO successors, exactly like ret. Mirrors x86_64_isa.classify's
--- fallsThrough=false and x86_64_frame's successors(); computeRegion's walk is
--- mnemonic-based (it runs on raw source statements, before classify), so it
--- needs its own copy of the trap set.
-local TRAP_MNEM = { ud2 = true, int3 = true, int = true, hlt = true }
+-- Unconditionally trapping mnemonics (x86_64: ud2 — including the
+-- `.byte 0x0f,0x0b` spelling, which decodes to ud2 — int3/int $3/hlt; arm64:
+-- brk/udf, the pure traps arm64_isa.classify allows): a control-flow path
+-- through a trap has NO successors, exactly like ret. Mirrors the per-arch
+-- classify's fallsThrough=false and the frame passes' successors();
+-- computeRegion's walk is mnemonic-based (it runs on raw source statements,
+-- before classify), so it needs its own copy of the trap set.
+local TRAP_MNEM = {
+	x86_64 = { ud2 = true, int3 = true, int = true, hlt = true },
+	arm64 = { brk = true, udf = true },
+}
 
-local function isTrapMnem(m)
-	return TRAP_MNEM[string.lower(m or "")] == true
+local function isTrapMnem(arch, m)
+	return TRAP_MNEM[arch][string.lower(m or "")] == true
 end
 
--- Is the mnemonic a DIRECT jump (conditional or unconditional)? loop* classifies
--- as a conditional branch too, but it carries an implicit counter register —
--- cross-function loop branches are deliberately NOT rewritten (they keep the
--- ordinary "leaves the function" rejection), so this returns nil for them.
-local function jumpKind(mnemonic)
-	local b = x86_64_isa.baseMnemonic(string.lower(mnemonic or ""))
+-- Is the mnemonic a DIRECT jump (conditional or unconditional)? x86_64: loop*
+-- classifies as a conditional branch too, but it carries an implicit counter
+-- register — cross-function loop branches are deliberately NOT rewritten (they
+-- keep the ordinary "leaves the function" rejection), so this returns nil for
+-- them. arm64: `b` is the unconditional direct branch; the conditional direct
+-- forms are the b.<cond> spellings, the cbz/cbnz compare-branches and the
+-- tbz/tbnz test-branches (the same set localcall.branchShapeOf walks).
+local function jumpKind(arch, mnemonic)
+	local m = string.lower(mnemonic or "")
+	if arch == "arm64" then
+		if m == "b" then return "jmp" end
+		if m == "cbz" or m == "cbnz" or m == "tbz" or m == "tbnz"
+			or string.match(m, "^b%.") or arm64_isa.COND_BRANCH_ALIASES[m] then
+			return "jcc"
+		end
+		return nil
+	end
+	local b = x86_64_isa.baseMnemonic(m)
 	if b == "jmp" then return "jmp" end
 	if b == "jcc" then return "jcc" end
 	return nil
 end
 
+-- The branch's target symbol: the first `sym` operand. On x86_64 every direct
+-- jump names its target in its only operand; on arm64 the target is the LAST
+-- operand (`b.eq sym`, `cbz reg, sym`, `tbz reg, #imm, sym`) — the first sym
+-- operand finds it in every form (the other operands are registers and
+-- immediates, never syms).
 local function branchTargetSym(st)
-	local op = st.operands and st.operands[1]
-	if op and op.kind == "sym" then return op.text end
+	for _, op in (st.operands or {}) do
+		if op.kind == "sym" then return op.text end
+	end
 	return nil
 end
 
 -- A potentially-local call (a direct call with a bare-symbol target, unannotated
 -- or carrying the explicit `#! local` marker) — mirrors localcall.luau.
-local function localCallTarget(st)
+local function localCallTarget(arch, st)
 	if st.kind ~= "insn" then return nil end
 	local m = string.lower(st.mnemonic or "")
-	if m ~= "call" and m ~= "callq" then return nil end
+	if arch == "arm64" then
+		if m ~= "bl" then return nil end
+	else
+		if m ~= "call" and m ~= "callq" then return nil end
+	end
 	if st.annotation ~= nil and st.annotation ~= "local" then return nil end
-	local op = st.operands and st.operands[1]
-	if op and op.kind == "sym" then return op.text end
+	for _, op in (st.operands or {}) do
+		if op.kind == "sym" then return op.text end
+	end
 	return nil
 end
 tailcall.localCallTarget = localCallTarget
@@ -239,11 +305,12 @@ end
 tailcall.deepCopyStmt = deepCopyStmt
 
 -- Build the cross-jump resolution context. `functions` is the splitFunctions
--- result (bodies already .byte-decoded on x86_64), `aliases` the scanAliases
--- result (already filtered by splitFunctions to the labels it accepted),
--- `locals` the localcall discovery result (or nil).
-function tailcall.buildContext(functions, aliases, locals)
+-- result (bodies already .byte/.inst-decoded), `aliases` the scanAliases result
+-- (already filtered by splitFunctions to the labels it accepted), `locals` the
+-- localcall discovery result (or nil), `arch` the target ("x86_64" | "arm64").
+function tailcall.buildContext(functions, aliases, locals, arch)
 	local ctx = {
+		arch = arch or "x86_64",
 		fnSigs = {},      -- function name -> its signature annotation text
 		fnByName = {},    -- function name -> its splitFunctions record
 		fnLabels = {},    -- mid-body label name -> { fn = <record>, pos = <body index> }
@@ -293,6 +360,10 @@ end
 -- (source, label) in ctx.regions (validation errors therefore fire at most
 -- once, at the first jumper in file order — deterministic).
 function tailcall.computeRegion(ctx, srcName, srcStmts, srcEntryName, entryLabel, entryPos, jumperName)
+	-- localcall.discover's tail-join discovery passes a MINIMAL context ({ regions
+	-- = {} }) whose walk is x86_64-only (the discovery is x86-gated), so the nil
+	-- arch defaults to x86_64 there; a full buildContext always carries the arch.
+	local arch = ctx.arch or "x86_64"
 	local key = srcName .. "\0" .. entryLabel
 	local cached = ctx.regions[key]
 	if cached then return cached end
@@ -345,11 +416,11 @@ function tailcall.computeRegion(ctx, srcName, srcStmts, srcEntryName, entryLabel
 				local st = srcStmts[pos]
 				local ft = true
 				if st.kind == "insn" then
-					if isRetMnem(st.mnemonic) then
+					if isRetMnem(arch, st.mnemonic) then
 						ft = false
 						retPos[pos] = true
 					else
-						local jk = jumpKind(st.mnemonic)
+						local jk = jumpKind(arch, st.mnemonic)
 						local isLoop = string.match(string.lower(st.mnemonic or ""), "^loop") ~= nil
 						if jk or isLoop then
 							local t = branchTargetSym(st)
@@ -380,7 +451,7 @@ function tailcall.computeRegion(ctx, srcName, srcStmts, srcEntryName, entryLabel
 								end
 							end
 							ft = (jk == "jcc") or isLoop
-						elseif isTrapMnem(st.mnemonic) then
+						elseif isTrapMnem(arch, st.mnemonic) then
 							-- a trap terminates the path (no successors, no
 							-- fall-through), exactly like ret
 							ft = false
@@ -404,7 +475,7 @@ function tailcall.computeRegion(ctx, srcName, srcStmts, srcEntryName, entryLabel
 			posToIdx[pos] = #stmts + 1
 			table.insert(stmts, st)
 			if retPos[pos] then rets[#stmts] = true end
-			local t = localCallTarget(st)
+			local t = localCallTarget(arch, st)
 			if t then calls[#stmts] = t end
 		end
 	end
@@ -487,12 +558,17 @@ local function classifySite(st, jk, t, ann, fnName, ctx)
 	local hasSigAnn = ann and string.find(ann, "%(") ~= nil
 	if not hasSigAnn then
 		local fl = ctx.fnLabels[t]
-		if fl and fl.fn.name ~= fnName then
+		-- The B2 shared-tail mid-body joins are x86_64-only: the region cloning
+		-- (and its frame-coordinate bands) is x86 machinery, so on arm64 a
+		-- branch to another function's mid-body label classifies as nothing —
+		-- the site stays unrewritten and validateBody rejects the branch
+		-- fail-closed (the sarcasm-reject-sharedtail-arm test pins it).
+		if fl and fl.fn.name ~= fnName and ctx.arch == "x86_64" then
 			return { stmt = st, kind = "b2", jk = jk, target = t,
 				srcName = fl.fn.name, srcStmts = ctx.fnBodies[fl.fn.name],
 				srcEntry = fl.fn.name, entryPos = fl.pos }
 		end
-		local sl = ctx.subLabels[t]
+		local sl = ctx.arch == "x86_64" and ctx.subLabels[t] or nil
 		if sl then
 			return { stmt = st, kind = "b2", jk = jk, target = t,
 				srcName = sl.name, srcStmts = sl.stmts,
@@ -537,7 +613,7 @@ function tailcall.rewriteFunction(fnName, body, ctx, locals, userLabels)
 	local sites = {}
 	for _, st in body do
 		if st.kind == "insn" then
-			local jk = jumpKind(st.mnemonic)
+			local jk = jumpKind(ctx.arch, st.mnemonic)
 			if jk then
 				local t = branchTargetSym(st)
 				if t and not localLabels[t] then
@@ -548,6 +624,38 @@ function tailcall.rewriteFunction(fnName, body, ctx, locals, userLabels)
 		end
 	end
 	if #sites == 0 then return body end
+
+	-- The arch's direct-call and unconditional-branch mnemonics (x86_64: call/jmp;
+	-- arm64: bl/b — the fast-CC marshal machinery is shared, only the spelling
+	-- differs).
+	local callMnem = (ctx.arch == "arm64") and "bl" or "call"
+	local brMnem = (ctx.arch == "arm64") and "b" or "jmp"
+
+	-- Retarget a branch statement to a new symbol target: a copy of the
+	-- statement whose FIRST sym operand (branchTargetSym's rule — the target)
+	-- names the new target. On x86_64 the target is the only operand; on arm64
+	-- the compare/test branches carry register and immediate operands before it
+	-- (`cbz w17, sym`, `tbz w17, #i, sym`) that must survive verbatim — the
+	-- synthesized via-block branch takes the SAME condition on the SAME
+	-- register operands.
+	local function retargetBranch(st, target, line)
+		local cp = {}
+		for k, v in pairs(st) do cp[k] = v end
+		local ops = {}
+		local done = false
+		for i, op in st.operands do
+			if op.kind == "sym" and not done then
+				ops[i] = { kind = "sym", text = target }
+				done = true
+			else
+				ops[i] = op
+			end
+		end
+		cp.operands = ops
+		cp.annotation = nil
+		cp.line = line or st.line
+		return cp
+	end
 
 	-- Fresh-label allocator, bumped past every user label in the file.
 	local used = {}
@@ -576,10 +684,10 @@ function tailcall.rewriteFunction(fnName, body, ctx, locals, userLabels)
 				.. "' does not return a pointer, but '" .. fnName .. "' returns one (the"
 				.. " callee's return value becomes the caller's): " .. (site.stmt.raw or ""))
 		end
-		return { kind = "insn", mnemonic = "call",
+		return { kind = "insn", mnemonic = callMnem,
 			operands = { { kind = "sym", text = site.callTarget } },
-			annotation = site.sigAnn, raw = "call\t" .. site.callTarget, line = line,
-			tailCall = true }
+			annotation = site.sigAnn, raw = callMnem .. "\t" .. site.callTarget,
+			line = line, tailCall = true }
 	end
 
 	local newBody, tail = {}, {}
@@ -703,23 +811,24 @@ function tailcall.rewriteFunction(fnName, body, ctx, locals, userLabels)
 			-- epilogue (the return path).
 			local tr = ensureTailRet()
 			table.insert(newBody, callStmt(s, st.line))
-			table.insert(newBody, { kind = "insn", mnemonic = "jmp",
-				operands = { { kind = "sym", text = tr } }, raw = "jmp\t" .. tr, line = st.line })
+			table.insert(newBody, { kind = "insn", mnemonic = brMnem,
+				operands = { { kind = "sym", text = tr } },
+				raw = brMnem .. "\t" .. tr, line = st.line })
 		elseif s.kind == "b1" then
-			-- Conditional tail branch: jcc .Lvia_K; <fallthrough>; the via block
-			-- (appended) calls the target and jumps to the epilogue. The
-			-- annotation moves from the jump to the synthesized call.
+			-- Conditional tail branch: jcc/b.cond/cbz .Lvia_K; <fallthrough>;
+			-- the via block (appended) calls the target and jumps to the
+			-- epilogue. The branch copy keeps its own mnemonic and register
+			-- operands (retargetBranch) — the via block takes the SAME
+			-- condition — and the annotation moves from the jump to the
+			-- synthesized call.
 			local via = viaLabel()
 			local tr = ensureTailRet()
-			local cp = {}
-			for k, v in pairs(st) do cp[k] = v end
-			cp.operands = { { kind = "sym", text = via } }
-			cp.annotation = nil
-			table.insert(newBody, cp)
+			table.insert(newBody, retargetBranch(st, via))
 			table.insert(tail, { kind = "label", name = via, crossJumpEntry = true })
 			table.insert(tail, callStmt(s, st.line))
-			table.insert(tail, { kind = "insn", mnemonic = "jmp",
-				operands = { { kind = "sym", text = tr } }, raw = "jmp\t" .. tr, line = st.line })
+			table.insert(tail, { kind = "insn", mnemonic = brMnem,
+				operands = { { kind = "sym", text = tr } },
+				raw = brMnem .. "\t" .. tr, line = st.line })
 		else
 			-- B2 mid-body join: retarget the jump to the per-jumper clone's entry.
 			local cl = b2Clone(s)
@@ -732,8 +841,11 @@ function tailcall.rewriteFunction(fnName, body, ctx, locals, userLabels)
 	for _, blk in tail do table.insert(newBody, blk) end
 	if tailRet then
 		-- The shared synthetic epilogue block: an ordinary `ret` (the transform's
-		-- return path emits the frame teardown), marked so the frame pass exempts
-		-- its depth-0 proof gate — the jump site may sit at any virtual depth.
+		-- return path emits the frame teardown), marked st.tailRet — the x86
+		-- frame pass exempts its depth-0 proof gate (the jump site may sit at
+		-- any virtual depth); the arm64 frame pass has no such gate (its
+		-- synthesized epilogue owns the real sp at every ret), so there the mark
+		-- is documentation only.
 		table.insert(newBody, { kind = "label", name = tailRet, crossJumpEntry = true })
 		table.insert(newBody, { kind = "insn", mnemonic = "ret", operands = {},
 			raw = "ret", tailRet = true })

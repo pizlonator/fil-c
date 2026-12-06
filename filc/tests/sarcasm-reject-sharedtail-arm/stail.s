@@ -1,6 +1,8 @@
-/* A mid-body shared-tail join (B2 cross-function jump): on arm64 the
-   cross-function-jump machinery does not run, so the jump into another
-   function's body keeps the clean tail-call rejection. */
+/* A mid-body shared-tail join (B2 cross-function jump): the arm64
+   cross-function-jump port supports the B1 shapes (branches to signatured
+   entries, entry-adjacent aliases, and annotated externs) but the B2 region
+   cloning stays x86_64-only, so a jump into another function's mid-body keeps
+   the clean cross-function-branch rejection. */
 	.text
 	.global	foo
 	.type	foo, %function

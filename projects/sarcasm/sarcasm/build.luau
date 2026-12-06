@@ -58,7 +58,9 @@ end
 
 -- Instruction node. `attrs` may include defs, uses, move, control, targets, fallsThrough,
 -- noreturnCall (marks a call that never returns, e.g. a fail-stub panic call; regalloc
--- may then model it as not falling through — see sarcasm.luau's buildRaInsns).
+-- may then model it as not falling through — see sarcasm.luau's buildRaInsns),
+-- dotInst/raw (a synthesized raw `.inst` word — e.g. the SVE RDVL the access
+-- checks emit; the renderer emits `raw` verbatim).
 function build.insn(mnemonic, operands, attrs)
 	attrs = attrs or {}
 	return {
@@ -73,6 +75,8 @@ function build.insn(mnemonic, operands, attrs)
 		targets = attrs.targets,
 		fallsThrough = attrs.fallsThrough,
 		noreturnCall = attrs.noreturnCall,
+		dotInst = attrs.dotInst,
+		raw = attrs.raw,
 	}
 end
 

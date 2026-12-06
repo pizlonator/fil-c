@@ -4,9 +4,10 @@
 /* bn_mul_mont through sarcasm: rp = ap*bp*R^-1 mod n, R = 2^(64*num). The
    dispatcher's upstream tail branches (cbnz bn_mul8x_mont_neon, b.eq
    __bn_sqr8x_mont, b.eq __bn_mul4x_mont, and __bn_sqr8x_mont's b.ne
-   __bn_mul4x_mont) are cross-function branches the sarcasm arm64 cannot
-   model; the patched perlasm turns them into full-CC CALLS of the variant
-   bodies. The dynamic tp[] scratch below sp becomes a GC-allocated `.alloca`
+   __bn_mul4x_mont) are kept verbatim and convert through the tailcall B1
+   pass (annotated calls of the variant bodies whose stack words marshal from
+   the jumper's incoming argument slots, then the shared-epilogue returns).
+   The dynamic tp[] scratch below sp becomes a GC-allocated `.alloca`
    region. The vectors here were produced by an independent word-level REDC
    reference and verified against the defining identity a*b == result*R
    (mod n). */

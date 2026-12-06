@@ -20,6 +20,7 @@ local prof = require("./prof")
 -- Per-architecture module pairs (arm64_* / x86_64_*).
 local arm64_parse = require("./arm64_parse")
 local x86_64_parse = require("./x86_64_parse")
+local arm64_dotinst = require("./arm64_dotinst")
 local arm64_glue = require("./arm64_glue")
 local x86_64_glue = require("./x86_64_glue")
 local arm64_codegen = require("./arm64_codegen")
@@ -60,6 +61,14 @@ local function makeTarget(arch, syntax)
 	local backend = { cg = arm64_codegen, frame = arm64_frame, arch = "arm64" }
 	return {
 		arch = "arm64", syntax = nil,
+		-- OpenSSL's arm64 perlasm emits the Armv8 crypto instructions as
+		-- hand-encoded `.inst` words in function bodies (older assemblers could
+		-- not spell the mnemonics). Decode the accepted register-only Advanced
+		-- SIMD words into pass-through instructions at parse time, so every
+		-- downstream pass sees ordinary instructions (arm64_dotinst.decodeDotInsts);
+		-- anything else keeps the usual in-body data rejection, replaced by the
+		-- decoder's class-naming fail-closed error.
+		decodeBody = arm64_dotinst.decodeDotInsts,
 		transformFunction = function(nm, sd, body, extra) return transform.transformFunction(nm, sd, body, backend, extra) end,
 		emitFip = function(out, tr, cr) return emit.emitFip(out, tr, cr, arm64_render, nil) end,
 		glue = arm64_glue,
@@ -1224,11 +1233,11 @@ function sarcasm.compile(stmts, fileDirective, debug, target)
 		subNames = {}
 		for nm in pairs(locals.subs) do subNames[nm] = true end
 	end
-	-- x86_64: decode .byte-encoded instructions in EVERY function body up front
-	-- (the per-function loop decodes again below — a no-op): the cross-function
-	-- jump analysis (tailcall.luau) and its B2 shared-tail region extraction
-	-- need spelled instructions (a ret hides in every OpenSSL tail's rep-ret
-	-- .byte run).
+	-- Decode hand-encoded instructions in EVERY function body up front (x86_64:
+	-- .byte runs; arm64: `.inst` words — the per-function loop decodes again
+	-- below, a no-op): the cross-function jump analysis (tailcall.luau) and its
+	-- B2 shared-tail region extraction need spelled instructions (a ret hides in
+	-- every OpenSSL tail's rep-ret .byte run).
 	if target.decodeBody then
 		for _, fn in functions do fn.body = target.decodeBody(fn.body) end
 	end
@@ -1378,15 +1387,14 @@ function sarcasm.compile(stmts, fileDirective, debug, target)
 		x86_64_frame.endStackBufResolution()
 		prof.mark("stackBufDeclarations")
 	end
-	-- Cross-function jumps (x86_64): the B1/B2 resolution context (tail branches
-	-- to signatured function entries become call+epilogue; mid-body shared-tail
-	-- joins clone the region into the jumper — tailcall.luau). arm64 does not
-	-- run this: an annotated jump reaches validateBody's annotation walk, which
-	-- rejects it with a clean "not yet supported" error.
-	local xj = nil
-	if target.arch == "x86_64" then
-		xj = tailcall.buildContext(functions, aliases, locals)
-	end
+	-- Cross-function jumps (x86_64 AND arm64): the B1/B2 resolution context
+	-- (tail branches to signatured function entries become annotated calls plus
+	-- a synthetic epilogue; x86_64 mid-body shared-tail joins clone the region
+	-- into the jumper — tailcall.luau). arm64 runs the B1 shapes (the openssl
+	-- dispatcher delegations); its branches to mid-body labels keep
+	-- validateBody's cross-function-branch rejection (the B2 region cloning is
+	-- x86 machinery).
+	local xj = tailcall.buildContext(functions, aliases, locals, target.arch)
 	local archDirectives = {}   -- arm64 only: forwarded .arch/.arch_extension lines
 	local dataGlobals, dos = nil, nil   -- collected data objects (DOs): both arches
 	-- x86_64 only: validated `.section .init`/`.fini` annotated calls, in input
@@ -1672,12 +1680,13 @@ function sarcasm.compile(stmts, fileDirective, debug, target)
 		-- body = statements after the function label up to (not incl) .size
 		local body = {}
 		for _, st in fn.body do table.insert(body, st) end
-		-- Cross-function jumps (x86_64): rewrite B1 tail branches (annotated
-		-- call + epilogue jump, via blocks for conditional ones) and B2
-		-- mid-body shared-tail joins (per-jumper region clones) BEFORE localcall
-		-- augmentation — local calls inside the B2 clones feed its subroutine
-		-- closure — and before any validation (the rewrite turns cross-function
-		-- branches into local ones; validateBody then sees the final body).
+		-- Cross-function jumps (x86_64 and arm64): rewrite B1 tail branches
+		-- (annotated call + epilogue jump, via blocks for conditional ones) and
+		-- the x86_64 B2 mid-body shared-tail joins (per-jumper region clones)
+		-- BEFORE localcall augmentation — local calls inside the B2 clones feed
+		-- its subroutine closure — and before any validation (the rewrite turns
+		-- cross-function branches into local ones; validateBody then sees the
+		-- final body).
 		if xj then
 			body = tailcall.rewriteFunction(fn.name, body, xj, locals, fileAllLabels)
 		end
@@ -1690,11 +1699,11 @@ function sarcasm.compile(stmts, fileDirective, debug, target)
 		if locals and locals.callsByFn[fn.name] then
 			body, clonesInfo = localcall.augment(fn.name, body, locals, fileAllLabels, target.arch)
 		end
-		-- x86_64 only: decode .byte-encoded instructions (OpenSSL perlasm
-		-- legacy-gas workarounds) before any other pass sees the body, so
-		-- validation, the frame pass and codegen all see ordinary spelled
-		-- instructions. Undecodable sequences stay `.byte` directives and keep
-		-- hitting the usual in-body data rejection.
+		-- Decode hand-encoded instructions (x86_64: `.byte` runs; arm64: `.inst`
+		-- words) before any other pass sees the body, so validation, the frame
+		-- pass and codegen all see ordinary spelled instructions. Undecodable
+		-- sequences stay directives (x86_64) or raise the decoder's class-naming
+		-- rejection (arm64).
 		if target.decodeBody then body = target.decodeBody(body) end
 		prof.mark("fn " .. fn.name .. " pre-transform")
 		local tr = target.transformFunction(fn.name, sigDesc, body,

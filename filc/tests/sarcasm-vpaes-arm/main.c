@@ -1,10 +1,10 @@
 /* vpaes-armv8 through sarcasm: the AES scalar kernels, the key schedule, and
    the CBC dispatcher's decrypt delegation. The dispatcher's upstream tail
-   branch (b.eq vpaes_cbc_decrypt) is a cross-function branch the sarcasm arm64
-   cannot model; the patched perlasm inverts it into a full-CC CALL of
-   vpaes_cbc_decrypt followed by the dispatcher's own return. The CBC-decrypt
-   runs below exercise that delegation with the SP 800-38A vectors; the
-   scalar/ECB runs are the FIPS-197 known answers. */
+   branch (b.eq vpaes_cbc_decrypt) is kept verbatim and converts through the
+   tailcall B1 pass (conditional via block, annotated call of vpaes_cbc_decrypt,
+   shared-epilogue return). The CBC-decrypt runs below exercise that converted
+   dispatch with the SP 800-38A vectors; the scalar/ECB runs are the FIPS-197
+   known answers. */
 #include <stdio.h>
 #include <string.h>
 

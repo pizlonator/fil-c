@@ -14,6 +14,7 @@ local regalloc = require("./regalloc")
 local err = require("./err")
 
 local M = {}
+M.arch = "x86_64"
 
 -- ISA passthrough ---------------------------------------------------------
 -- High-byte register names (%ah/%ch/%dh/%bh): emitPinned keeps an operand with

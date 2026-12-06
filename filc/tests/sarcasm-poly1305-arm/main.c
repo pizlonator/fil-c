@@ -19,10 +19,12 @@
    at offset 0; the asm keeps h[0..2] at offsets 0..23 and the masked r[2]
    at offsets 32..47 of that opaque region).  The asm consults the
    OPENSSL_armcap_P global through the `adrp x17,OPENSSL_armcap_P ;! global
-   ptr` + pizlonated_ getter; stubs.c defines it with ARMV7_NEON (bit 0 in
-   this tree's crypto/arm_arch.h) set so the NEON variants are selected, and
-   the tests below flip it back and forth so both csel arms of the funcref
-   chain are exercised.
+   ptr` + pizlonated_ getter; stubs.c defines it and the tests below flip it
+   back and forth to exercise the getter chain with both values. Under the
+   round-4 re-gate the SARCASM init materializes only the generic pointers
+   (the NEON body miscomputes; see projects/sarcasm/DESIGN.md "Re-gated"), so
+   the snapshot has no csel and the bit does not change which flight pointers
+   poly1305_init returns.
 
    Verification: the RFC 8439 section 2.5.2 test vector (key
    85:d6:be:78:57:55:6d:33:7f:44:52:fe:42:d5:06:a8:01:03:80:8a:fb:0d:b2:fd:

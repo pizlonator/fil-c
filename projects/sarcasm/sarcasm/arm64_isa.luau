@@ -3,6 +3,8 @@
 -- defs/uses and control-flow behavior. Register operands are reported as the
 -- reg operand tables produced by parse.luau (with .num/.width/.name).
 
+-- lazy arm64_dotinst binding for the spelled-SVE dispatch (set on first use)
+local sveDotinst: any = nil
 local err = require("./err")
 
 local arm64 = {}
@@ -169,19 +171,28 @@ for _, m in {
 
 local function checkSve(insn)
 	local m = string.lower(insn.mnemonic)
+	local function sveReject(why: string)
+		err.at(insn, "SVE instruction is not supported (" .. why .. "): " .. (insn.raw or m))
+	end
 	if SVE_MNEMONICS[m] then
-		err.at(insn, "SVE is not yet supported (NEON/AdvSIMD only): " .. (insn.raw or m))
+		sveReject("this form is not one of the modeled SVE instruction families --"
+			.. " see projects/sarcasm/sarcasm/arm64_dotinst.luau for the accepted set")
 	end
 	local function rcIsSve(o) return o and o.kind == "reg" and o.rc == "sve" end
 	for _, o in (insn.operands or {}) do
 		if rcIsSve(o) then
-			err.at(insn, "SVE is not yet supported (NEON/AdvSIMD only): " .. (insn.raw or m))
+			sveReject("this SVE register form is not one of the modeled SVE instruction"
+				.. " families -- see projects/sarcasm/sarcasm/arm64_dotinst.luau for the"
+				.. " accepted set")
 		end
 		if o.kind == "reglist" and o.regs[1] and o.regs[1].rc == "sve" then
-			err.at(insn, "SVE is not yet supported (NEON/AdvSIMD only): " .. (insn.raw or m))
+			sveReject("this SVE register-list form is not one of the modeled SVE instruction"
+				.. " families -- see projects/sarcasm/sarcasm/arm64_dotinst.luau for the"
+				.. " accepted set")
 		end
 		if o.kind == "mem" and (rcIsSve(o.base) or rcIsSve(o.index)) then
-			err.at(insn, "SVE is not yet supported (NEON/AdvSIMD only): " .. (insn.raw or m))
+			sveReject("SVE gather/scatter forms address memory through z registers, which"
+				.. " sarcasm cannot model (pointers live only in x registers)")
 		end
 	end
 end
@@ -236,6 +247,121 @@ function arm64.classify(insn)
 			targets = insn.localRet.conts, fallsThrough = false }
 	end
 	local m = string.lower(insn.mnemonic)
+	-- Hand-encoded `.inst` words (decoded into statements by
+	-- arm64_dotinst.decodeDotInsts at parse time — see that module for the
+	-- encoding-class design): a decoded NEON word is a REGISTER-ONLY Advanced
+	-- SIMD operation, so it models ZERO GPR effects and falls through. A decoded
+	-- SVE word carries the register-field kinds from its group: the GPR fields
+	-- (guse/gdef/grmw) ride `operands` with `sveKind` tags and model the web
+	-- effects below (pinned to their physical registers — the instruction reads
+	-- and writes the real register); the z/vs fields ride as NEON-overlay
+	-- operands for vecEffects (never GPR webs); the p fields ride as rc="sve"
+	-- and model nothing. The `dotInst` key proves the statement went through the
+	-- decoder: an insn with the `.inst` mnemonic that did not is an internal
+	-- error (parseLine produces a DIRECTIVE for `.inst` text, so this shape
+	-- cannot come from user input).
+	if m == ".inst" or insn.dotInstSve then
+		if not insn.dotInst then
+			err.at(insn, "internal error: an `.inst` statement reached classify without"
+				.. " a decoded word (it should have gone through arm64_dotinst.decodeDotInsts): "
+				.. (insn.raw or m))
+		end
+		if insn.dotInstSve then
+			local defs, uses, rmw = {}, {}, {}
+			local pinUses, pinDefs = {}, {}
+			for _, o in (insn.operands or {}) do
+				if o.kind == "reg" and o.rc == "gpr" then
+					if o.sveKind == "guse" or o.sveKind == "abase" or o.sveKind == "asrc" then
+						table.insert(uses, o)
+						table.insert(pinUses, o)
+					elseif o.sveKind == "gdef" then
+						table.insert(defs, o)
+						table.insert(pinDefs, o)
+					elseif o.sveKind == "grmw" then
+						table.insert(defs, o)
+						table.insert(uses, o)
+						table.insert(pinDefs, o)
+						table.insert(pinUses, o)
+						table.insert(rmw, o.num)
+					end
+				elseif o.kind == "mem" then
+					-- the SVE load/store base: a GPR use, pinned (the checked
+					-- access computes the effective address from its web and the
+					-- instruction itself reads the physical register)
+					if o.base and o.base.rc == "gpr" then
+						table.insert(uses, o.base)
+						table.insert(pinUses, o.base)
+					end
+				end
+			end
+			local pin = nil
+			if #pinUses > 0 or #pinDefs > 0 then
+				pin = { uses = pinUses, defs = pinDefs }
+			end
+			return { defs = defs, uses = uses, rmw = rmw, control = "none",
+				fallsThrough = true, unknown = true, pin = pin }
+		end
+		return { defs = {}, uses = {}, rmw = {}, control = "none",
+			fallsThrough = true, unknown = true }
+	end
+	-- SPELLED SVE statements: the mnemonic binds to one of the dotinst module's
+	-- SVE groups (the same modeling the decoded `.inst` words get — see
+	-- arm64_dotinst.matchSpelled). The binding maps the parsed operands to the
+	-- group's register-field kinds, so the GPR effects, the pinning and the
+	-- load/store memory metadata are IDENTICAL to the decoded route. Statements
+	-- with an SVE mnemonic that bind to nothing stay on the checkSve rejection
+	-- below (unmodeled SVE: gathers/scatters, ld1r replicates, ...). The
+	-- dotinst require is lazy (classify is hot; the module load is one-time).
+	if sveDotinst == nil then sveDotinst = require("./arm64_dotinst") end
+	if not insn.dotInst then
+		local g, bound = sveDotinst.matchSpelled(m, insn.operands or {})
+		if g then
+			local defs, uses, rmw = {}, {}, {}
+			local pinUses, pinDefs = {}, {}
+			for _, b in bound do
+				local o = b.op
+				local kind = b.field.kind
+				if kind == "guse" and o.rc == "gpr" then
+					table.insert(uses, o)
+					table.insert(pinUses, o)
+				elseif kind == "gdef" and o.rc == "gpr" then
+					table.insert(defs, o)
+					table.insert(pinDefs, o)
+				elseif kind == "grmw" and o.rc == "gpr" then
+					table.insert(defs, o)
+					table.insert(uses, o)
+					table.insert(pinDefs, o)
+					table.insert(pinUses, o)
+					table.insert(rmw, o.num)
+				end
+			end
+			-- the load/store memory metadata: nregs from the mnemonic, the MUL VL
+			-- displacement from the parsed mem operand, the direction from ld/st
+			if string.match(m, "^[ls][dt]([1-4])(sw|[bhw]d?)$") then
+				for _, o in (insn.operands or {}) do
+					if o.kind == "mem" then
+						local mulvl = 0
+						if o.mulvl and o.index and o.index.kind == "imm" and o.index.value then
+							mulvl = o.index.value
+						end
+						insn.dotInstSveMem = { nregs = nregs, mulvl = mulvl,
+							isWrite = string.sub(m, 1, 2) == "st" }
+						if o.base and o.base.rc == "gpr" then
+							table.insert(uses, o.base)
+							table.insert(pinUses, o.base)
+						end
+					end
+				end
+			end
+			insn.dotInstSveSpelled = g
+			local pin = nil
+			if #pinUses > 0 or #pinDefs > 0 then
+				pin = { uses = pinUses, defs = pinDefs }
+			end
+			return { defs = defs, uses = uses, rmw = rmw, control = "none",
+				fallsThrough = true, unknown = true, pin = pin }
+		end
+	end
 	checkSve(insn)
 	if isPauth(m) then
 		err.at(insn, "'" .. insn.mnemonic .. "' is not supported"
@@ -769,8 +895,13 @@ function arm64.vecEffects(stmt)
 	local uses, defs = {}, {}
 	local function addUse(n, w) if n and (uses[n] or 0) < w then uses[n] = w end end
 	local function addDef(n, w) if n and (defs[n] or 0) < w then defs[n] = w end end
+	-- SVE z registers (rc="sve", the spelled-mnemonic route) model their LOW 128
+	-- BITS = the NEON vN overlay, exactly like the decoded route's operands (see
+	-- arm64_dotinst's header for why the overlay is sound and complete here).
 	local function forEachNeon(o, f)
 		if o.kind == "reg" and o.rc == "neon" then f(o)
+		elseif o.kind == "reg" and o.rc == "sve" and string.sub(o.name, 1, 1) == "z" then
+			f({ num = o.num })
 		elseif o.kind == "reglist" then for _, r in o.regs do f(r) end end
 	end
 
@@ -805,10 +936,12 @@ function arm64.vecEffects(stmt)
 		-- non-load/store with a memory operand is rejected elsewhere.
 	end
 
-	-- Collect NEON operands.
+	-- Collect NEON operands (rc="sve" z registers count: they model their vN
+	-- overlay — see forEachNeon above).
 	local any = false
 	for _, o in ops do
-		if (o.kind == "reg" and o.rc == "neon") or o.kind == "reglist" then any = true break end
+		if (o.kind == "reg" and (o.rc == "neon" or (o.rc == "sve"
+				and string.sub(o.name, 1, 1) == "z"))) or o.kind == "reglist" then any = true break end
 	end
 	if not any then return uses, defs end
 

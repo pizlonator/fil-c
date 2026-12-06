@@ -233,13 +233,7 @@ gcm_gmult_v8: ;! void(ptr,ptr)
 gcm_ghash_v8: ;! void(ptr,ptr,ptr,size_t)
 
  cmp x3,#64
- b.lo .Lsarc_1x
- stp x29,x30,[sp,#-16]!
- add x29,sp,#0
- bl gcm_ghash_v8_4x ;! void(ptr,ptr,ptr,size_t)
- ldp x29,x30,[sp],#16
- ret
-.Lsarc_1x:
+ b.hs .Lgcm_ghash_v8_4x
  ld1 {v0.2d},[x0]
 
 

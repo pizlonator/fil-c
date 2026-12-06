@@ -2,9 +2,9 @@
    driven exactly the way crypto/modes/gcm128.c drives them (Xi kept as two
    little-endian u64 halves; data passed raw), completing the NIST GCM Test
    Case 4 flow with vpaes as the block cipher. The dispatcher's upstream tail
-   branch (b.hs .Lgcm_ghash_v8_4x) is a cross-function branch the sarcasm arm64
-   cannot model; the patched perlasm inverts it into a full-CC CALL of
-   gcm_ghash_v8_4x followed by the dispatcher's own return - exercised by
+   branch (b.hs .Lgcm_ghash_v8_4x) is kept verbatim and converts through the
+   tailcall B1 pass (conditional via block, annotated call of
+   gcm_ghash_v8_4x, shared-epilogue return) - exercised by
    every >=64-byte GHASH below. The final tag matches the published NIST
    GCM Test Case 4 tag, which validates gcm_init_v8 (twisted-Htable
    construction), gcm_ghash_v8 (the 1x/2x body), gcm_ghash_v8_4x (the

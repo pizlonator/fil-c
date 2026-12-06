@@ -3,8 +3,6 @@
 .hidden OPENSSL_armcap_P
 
 
-
-
 .section .rodata
 
 .align 5
@@ -33,6 +31,10 @@ ChaCha20_ctr32_dflt: ;! void(ptr,ptr,size_t,ptr,ptr)
  adrp x17,OPENSSL_armcap_P ;! global ptr
  ldr w17,[x17,#:lo12:OPENSSL_armcap_P]
 .Lcheck_neon:
+ tst x0,#7
+ b.ne .Lsarc_dflt_short
+ tst x1,#7
+ b.ne .Lsarc_dflt_short
  tst w17,#(1 << 0)
  b.eq .Lsarc_dflt_short
  stp x29,x30,[sp,#-16]!
@@ -202,16 +204,20 @@ ChaCha20_ctr32_dflt: ;! void(ptr,ptr,size_t,ptr,ptr)
 
  add x5,x5,x6,lsl#32
  add x7,x7,x8,lsl#32
- ldp x6,x8,[x1,#0]
+ ldr x6,[x1,#0]
+ ldr x8,[x1,#8]
  add x9,x9,x10,lsl#32
  add x11,x11,x12,lsl#32
- ldp x10,x12,[x1,#16]
+ ldr x10,[x1,#16]
+ ldr x12,[x1,#24]
  add x13,x13,x14,lsl#32
  add x15,x15,x16,lsl#32
- ldp x14,x16,[x1,#32]
+ ldr x14,[x1,#32]
+ ldr x16,[x1,#40]
  add x17,x17,x19,lsl#32
  add x20,x20,x21,lsl#32
- ldp x19,x21,[x1,#48]
+ ldr x19,[x1,#48]
+ ldr x21,[x1,#56]
  add x1,x1,#64
  eor x5,x5,x6
  eor x7,x7,x8
@@ -222,11 +228,15 @@ ChaCha20_ctr32_dflt: ;! void(ptr,ptr,size_t,ptr,ptr)
  eor x17,x17,x19
  eor x20,x20,x21
 
- stp x5,x7,[x0,#0]
+ str x5,[x0,#0]
+ str x7,[x0,#8]
  add x28,x28,#1
- stp x9,x11,[x0,#16]
- stp x13,x15,[x0,#32]
- stp x17,x20,[x0,#48]
+ str x9,[x0,#16]
+ str x11,[x0,#24]
+ str x13,[x0,#32]
+ str x15,[x0,#40]
+ str x17,[x0,#48]
+ str x20,[x0,#56]
  add x0,x0,#64
 
  b.hi .Loop_outer
@@ -298,6 +308,10 @@ ChaCha20_ctr32: ;! void(ptr,ptr,size_t,ptr,ptr)
 
  adrp x17,OPENSSL_armcap_P ;! global ptr
  ldr w17,[x17,#:lo12:OPENSSL_armcap_P]
+ tst x0,#7
+ b.ne .Lsarc32_dflt
+ tst x1,#7
+ b.ne .Lsarc32_dflt
  tst w17,#(1 << 0)
  b.eq .Lsarc32_dflt
  stp x29,x30,[sp,#-16]!

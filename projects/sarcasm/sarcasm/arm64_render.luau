@@ -47,6 +47,7 @@ local function renderOperand(op, numOf): string
 			table.insert(parts, s)
 		end
 		local inner = "[" .. table.concat(parts, ", ") .. "]"
+		if op.mulvl then inner = inner .. ", mul vl" end
 		if op.writeback == "pre" then inner = inner .. "!" end
 		if op.writeback == "post" then
 			if op.postShift then
@@ -80,7 +81,26 @@ arm64_render.renderOperand = renderOperand
 -- Both re-basings patch the node's single memory operand (a plain [sp, #disp]
 -- form: sp base, immediate index, no register index, no writeback).
 function arm64_render.renderInsn(node, colorOf, syntax, rc): string
-	local st = node.stmt or { mnemonic = node.mnemonic, operands = node.operands }
+	local st = node.stmt or { mnemonic = node.mnemonic, operands = node.operands,
+		dotInst = node.dotInst, raw = node.raw, dotInstSveSpelled = node.dotInstSveSpelled }
+	-- A decoded `.inst` word (arm64_dotinst.decodeDotInsts) renders its ORIGINAL
+	-- raw text verbatim: the word is emitted to the .yolo.s exactly as the input
+	-- wrote it (gas assembles `.inst` feature-gate-free, so the output assembles
+	-- regardless of `.arch`). No register-allocation machinery can apply — the
+	-- decoded statement models no GPR effects and its operands are the word's
+	-- unmodeled v-register fields (see arm64_isa.vecEffects). The SVE decoded
+	-- words whose GPR fields ARE modeled (arm64_dotinst's guse/gdef/grmw kinds)
+	-- also render raw — the pin machinery (arm64_codegen.emitPinned) materializes
+	-- the web values into the physical registers around the verbatim word.
+	if st.dotInst then
+		return "\t" .. (st.raw or ".inst 0x" .. string.format("%08x", st.dotInst))
+	end
+	-- A SPELLED SVE statement bound to a group (arm64_isa's spelled-SVE dispatch)
+	-- likewise renders its original text verbatim: the SVE registers are physical
+	-- and unmodeled; only the GPR effects are modeled, via the pin machinery.
+	if st.dotInstSveSpelled and st.raw then
+		return "\t" .. st.raw
+	end
 	if (node.inArgWord ~= nil and node.inArgWord ~= false) or node.spillShift then
 		if node.stmt then
 			err.plain("internal error: stack re-basing on a lifted instruction node")

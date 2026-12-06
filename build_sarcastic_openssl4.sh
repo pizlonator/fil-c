@@ -95,4 +95,40 @@ PIZFIX_LIB=../../pizfix/lib
 if test -e "$PIZFIX_LIB/libc.so.6666"
 then
     HARNESS_JOBS=${HARNESS_JOBS:-$NCPU} make test || HARNESS_JOBS=${HARNESS_JOBS:-$NCPU} make test
+
+    # Algorithm-level evp gate over the two assembly-dispatched recipes, with
+    # FORCED OPENSSL_armcap values. This makes the round-4 "0 errors under
+    # forcing" result reproducible from the repo on every script run: the
+    # round-4 re-gate keeps the SVE/SVE2 dispatchers off (crypto/armcap.c
+    # never advertises ARMV8_SVE or ARMV9_SVE2_POLY1305 under SARCASM), so
+    # every forced value must still come back with 0 errors. The runner goes
+    # through util/shlib_wrap.sh - the harness wrapper (LD_LIBRARY_PATH) is
+    # what makes the SARCASM build's libcrypto.so.4 win over any installed
+    # libcrypto. The forced values:
+    #   0x0     - no bits: the scalar dispatchers
+    #   0x1     - ARMV7_NEON: the NEON dispatchers (chacha's delegation shim;
+    #             poly1305 stays on the generic pointers per the re-gate)
+    #   0x6000  - ARMV8_SVE|ARMV9_SVE2: the re-gated SVE/SVE2 bits, which the
+    #             armcap advertisement never sets (the dispatchers must
+    #             ignore them)
+    #   0x20000 - ARMV9_SVE2_POLY1305: the re-gated poly1305 SVE2 bit (ditto)
+    for ac in 0x0 0x1 0x6000 0x20000
+    do
+        for recipe in test/recipes/30-test_evp_data/evpciph_chacha.txt \
+                      test/recipes/30-test_evp_data/evpmac_poly1305.txt
+        do
+            if ! OPENSSL_armcap=$ac util/shlib_wrap.sh test/evp_test \
+                     -config test/default-and-legacy.cnf "$recipe" \
+                     > evp_gate.log 2>&1 \
+                 || ! grep -q "tests with 0 errors" evp_gate.log
+            then
+                echo "EVP GATE FAILED: OPENSSL_armcap=$ac $recipe" >&2
+                cat evp_gate.log >&2
+                exit 1
+            fi
+            echo "evp gate OK: OPENSSL_armcap=$ac $(basename "$recipe"): " \
+                 "$(grep 'Completed' evp_gate.log)"
+        done
+    done
+    rm -f evp_gate.log
 fi

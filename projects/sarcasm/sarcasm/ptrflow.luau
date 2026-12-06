@@ -323,6 +323,16 @@ function ptrflow.analyze(lf, seeds, allocTemp, opts)
 		["and"] = true, ands = true,
 		["or"] = true,
 		bic = true, bics = true,
+		-- arm64's SVE scalar forms (decoded `.inst` words or spelled statements
+		-- bound to arm64_dotinst's groups): xN += a VL-scaled runtime amount.
+		-- addvl/addpl read a source register; the inc*/dec* family and incp/decp
+		-- are RMW on their destination. The destination keeps the source's
+		-- capability (exactly like an add) while the intval advances by the
+		-- instruction's real runtime effect.
+		addvl = true, addpl = true,
+		incb = true, inch = true, incw = true, incd = true,
+		decb = true, dech = true, decw = true, decd = true,
+		incp = true, decp = true,
 	}
 	local function capSaveSource(snode)
 		local m = baseMnemonic(snode.stmt and snode.stmt.mnemonic or snode.mnemonic or "")

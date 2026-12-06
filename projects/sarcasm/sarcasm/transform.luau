@@ -434,8 +434,24 @@ local function validateBody(body, cgm, funcName, dataGlobals)
 							.. " re-executing the prologue cannot be proven safe: " .. raw)
 					end
 					if not localLabels[t] then
-						err.at(st, "branch to '" .. t .. "' leaves the function"
-							.. " (a tail call); tail calls are not yet supported: " .. raw)
+						-- Everything resolvable (a signature-annotated function entry, an
+						-- entry-adjacent alias, an annotated extern) was rewritten into
+						-- an annotated call by the cross-function-jump pass before this
+						-- walk. The x86_64 message is historical (pinned by tests and
+						-- byte-identical output expectations); the arm64 wording states
+						-- its actual support boundary (the B1 shapes are supported
+						-- there; branches to mid-body labels land here because the B2
+						-- region cloning is x86_64 machinery).
+						if cgm.arch == "arm64" then
+							err.at(st, "branch to '" .. t .. "' leaves the function"
+								.. " (a cross-function branch that does not resolve to a"
+								.. " signature-annotated function entry or entry-adjacent alias"
+								.. " in this file, or to an extern symbol with an inline"
+								.. " signature annotation): " .. raw)
+						else
+							err.at(st, "branch to '" .. t .. "' leaves the function"
+								.. " (a tail call); tail calls are not yet supported: " .. raw)
+						end
 					end
 				end
 			end
@@ -1520,6 +1536,19 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 	-- arm64 cas/LSE forms — `;! load store ptr` excepted, arm64-only rejection).
 	local atomicLoadPtrDefs, atomicStorePtrNodes = {}, {}
 	local atomicCasPtrDefs, loadStorePtrNodes, atomicRmwPtrNodes = {}, {}, {}
+	-- SVE statements with scalar-data GPR uses (arm64_dotinst's guse field kind):
+	-- validated against pointer flow below (a pointer-carrying use fails closed).
+	local sveGprUseNodes = {}
+	for _, node in lf.nodes do
+		if node.kind == "insn" and node.stmt and node.stmt.operands then
+			for _, o in node.stmt.operands do
+				if o.kind == "reg" and o.rc == "gpr" and o.sveKind == "guse" then
+					sveGprUseNodes[node] = true
+					break
+				end
+			end
+		end
+	end
 	for _, node in lf.nodes do
 		if node.kind == "insn" then
 			local ann = node.stmt.annotation
@@ -2287,6 +2316,33 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 		end
 	end
 
+	-- SVE GPR-use validation: the arm64_dotinst SVE families whose general-purpose
+	-- register fields are SCALAR DATA SOURCES (the guse kind: dup/index/cpy
+	-- sources, whilelo/whilelt comparands) must never see a POINTER-carrying
+	-- web. The instruction would move the value into unmodeled z/p register
+	-- state and silently drop the capability — fail closed instead. (The
+	-- load/store BASES and the addvl/incw RMW forms are NOT guse fields: they
+	-- are legitimate pointer uses/arithmetic and ride the ordinary capability
+	-- flow.) Scanned in statement order for deterministic diagnostics.
+	if sveGprUseNodes then
+		for _, node in lf.nodes do
+			if node.kind == "insn" and sveGprUseNodes[node] then
+				for _, o in (node.stmt.operands or {}) do
+					if o.kind == "reg" and o.rc == "gpr" and o.sveKind == "guse" then
+						local t = node.opTemp and node.opTemp[o] or nil
+						if t and pf.isPtr[t] then
+							err.at(node.stmt, "SVE instruction reads a pointer-carrying"
+								.. " register as scalar data (the value would move into"
+								.. " unmodeled SVE register state and lose its capability;"
+								.. " these cryptosystems keep pointers only in x registers):"
+								.. " " .. (node.stmt.raw or node.stmt.mnemonic or "?"))
+						end
+					end
+				end
+			end
+		end
+	end
+
 	-- Capability save/restore validation. Pointer flow already threaded each
 	-- restore (sharing the saved lower with the restore's web, and pinning it
 	-- there against the natural merge); what remains is validating the
@@ -2764,6 +2820,29 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 		else
 			cg.cmpBranch(effTemp, upper, "uge", lbl)  -- eff >= upper
 		end
+	end
+
+	-- The RUNTIME-size variant of the access check: the footprint rides in a
+	-- register (arm64's SVE contiguous loads/stores: nregs * VL bytes, with VL
+	-- the machine's SVE vector length — computed by cg.rdvl). Same shape as
+	-- emitAccessCheck with the immediate `upper - size` replaced by a register
+	-- subtract; the recorded origin carries size 0 (the trap message degrades
+	-- to "valid capability" wording — the size is not a compile-time constant),
+	-- and alignment is 1 (SVE vector accesses need only element alignment).
+	local function emitAccessCheckRT(effTemp, capLo, sizeTemp, isWrite)
+		local lbl = failLabelFor(effTemp, capLo, 0, 1, isWrite)
+		cg.branchZero(capLo, lbl)                 -- null capability
+		if isWrite then
+			local auxword = allocTemp({ role = "scratch" })
+			cg.load(auxword, capLo, -8, 8)
+			cg.testMaskBranch(auxword, "0x6000000000000", "ne", lbl)
+		end
+		cg.cmpBranch(effTemp, capLo, "ult", lbl)  -- eff < lower
+		local upper = allocTemp({ role = "scratch" })
+		cg.load(upper, capLo, -16, 8)             -- upper = [lower-16]
+		local upperMinusSize = allocTemp({ role = "scratch" })
+		cg.subReg(upperMinusSize, upper, sizeTemp)  -- upperMinusSize = upper - VL*size
+		cg.cmpBranch(effTemp, upperMinusSize, "ugt", lbl)  -- eff > upper - size
 	end
 
 	-- AVX512 {k}-masked / AVX2 vmaskmov-vpmaskmov heap access check (x86_64 only —
@@ -5329,6 +5408,34 @@ function transform.transformFunction(name, sigDesc, body, backend, extra)
 					-- cmpxchg with an indexed buffer operand) lands here — emit its
 					-- pin moves around the verbatim instruction. (The bounds check
 					-- for the indexed forms was emitted just above.)
+					if not (cg.emitPinned and cg.emitPinned(node)) then emit(node) end
+				elseif mem and node.stmt.dotInstSveMem then
+					-- arm64 SVE contiguous load/store (a decoded `.inst` word or
+					-- a spelled-mnemonic statement bound to one of arm64_dotinst's
+					-- load/store groups): the checked access has a RUNTIME
+					-- footprint — nregs * VL bytes (VL = the machine's SVE vector
+					-- length, read by cg.rdvl into a scratch), and the word's
+					-- `[Rn, #imm, MUL VL]` displacement rides the same runtime
+					-- computation. The full-footprint check is conservative in
+					-- exactly the way the compiler's masked-access check is: the
+					-- predicate may disable tail elements, but the check covers
+					-- the whole footprint (a smaller object would trap fail-closed
+					-- rather than under-check — the predicate VALUE cannot be
+					-- read back to narrow the check). The data operands are z
+					-- registers (unmodeled pass-through); the base web's
+					-- capability guards the access; the instruction itself is
+					-- emitted verbatim (pinned to its base register).
+					local info = node.stmt.dotInstSveMem
+					withFlagSave(flagsLiveFrom(nodeIndex[node]), function()
+						local effTemp, capLo = cg.computeAddr(node,
+							{ kind = "mem", base = mem.base })
+						if info.mulvl > 0 then
+							local vt = cg.rdvl(info.mulvl)
+							cg.addReg(effTemp, effTemp, vt)
+						end
+						local szT = cg.rdvl(info.nregs)
+						emitAccessCheckRT(effTemp, capLo, szT, info.isWrite)
+					end)
 					if not (cg.emitPinned and cg.emitPinned(node)) then emit(node) end
 				elseif mem then
 					cg.checkMemInsn(node, mem)

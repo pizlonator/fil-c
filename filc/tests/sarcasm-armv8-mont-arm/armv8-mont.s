@@ -1,53 +1,32 @@
 
 
 .hidden OPENSSL_armv8_rsa_neonized
+
 .text
 
 .globl bn_mul_mont
 .type bn_mul_mont,%function
 .align 5
 bn_mul_mont: ;! int(ptr,ptr,ptr,ptr,ptr,int)
+
 .Lbn_mul_mont:
  tst x5,#3
  b.ne .Lmul_mont
  cmp x5,#32
  b.le .Lscalar_impl
+
+
  adrp x17,OPENSSL_armv8_rsa_neonized ;! global ptr
  ldr w17,[x17,#:lo12:OPENSSL_armv8_rsa_neonized]
- cbz w17,.Lscalar_impl
- sub sp, sp, #48
- str x3, [sp, #0]
- str x4, [sp, #8]
- str x5, [sp, #16]
- bl bn_mul8x_mont_neon ;! int(ptr,ptr,ptr,ptr,ptr,int)
- add sp, sp, #48
- ret
+ cbnz w17, bn_mul8x_mont_neon
+
+
 
 .Lscalar_impl:
  tst x5,#7
- b.ne .Lsarc_try4x
-
-
-
-
-
- sub sp, sp, #48
- str x3, [sp, #0]
- str x4, [sp, #8]
- str x5, [sp, #16]
- bl __bn_sqr8x_mont ;! int(ptr,ptr,ptr,ptr,ptr,int)
- add sp, sp, #48
- ret
-.Lsarc_try4x:
+ b.eq __bn_sqr8x_mont
  tst x5,#3
- b.ne .Lmul_mont
- sub sp, sp, #48
- str x3, [sp, #0]
- str x4, [sp, #8]
- str x5, [sp, #16]
- bl __bn_mul4x_mont ;! int(ptr,ptr,ptr,ptr,ptr,int)
- add sp, sp, #48
- ret
+ b.eq __bn_mul4x_mont
 
 .Lmul_mont:
  stp x29,x30,[sp,#-64]!
@@ -76,16 +55,6 @@ bn_mul_mont: ;! int(ptr,ptr,ptr,ptr,ptr,int)
 
  umulh x13,x13,x15
  mul x16,x14,x15
-
-
-
-
-
-
-
-
-
-
  subs xzr,x6,#1
  umulh x17,x14,x15
  adc x13,x13,xzr
@@ -242,6 +211,7 @@ bn_mul_mont: ;! int(ptr,ptr,ptr,ptr,ptr,int)
  mov x0,#1
  ldp x23,x24,[x29,#48]
  ldr x29,[sp],#64
+
  ret
 .size bn_mul_mont,.-bn_mul_mont
 .type bn_mul8x_mont_neon,%function
@@ -941,6 +911,7 @@ bn_mul8x_mont_neon: ;! int(ptr,ptr,ptr,ptr,ptr,int)
  ldp d10,d11,[sp,#32]
  ldp d8,d9,[sp,#16]
  ldr x29,[sp],#80
+
  ret
 
 .size bn_mul8x_mont_neon,.-bn_mul8x_mont_neon
@@ -948,11 +919,7 @@ bn_mul8x_mont_neon: ;! int(ptr,ptr,ptr,ptr,ptr,int)
 .align 5
 __bn_sqr8x_mont: ;! int(ptr,ptr,ptr,ptr,ptr,int)
  cmp x1,x2
- b.eq .Lsqr8x_mont
- stp x29,x30,[sp,#-16]!
- bl __bn_mul4x_mont ;! int(ptr,ptr,ptr,ptr,ptr,int)
- ldp x29,x30,[sp],#16
- ret
+ b.ne __bn_mul4x_mont
 .Lsqr8x_mont:
 
 
@@ -972,7 +939,8 @@ __bn_sqr8x_mont: ;! int(ptr,ptr,ptr,ptr,ptr,int)
 
  ldr x4,[x4]
  lsl x17,x5,#4
- add x17,x17,#4096
+ add x17,x17,#256
+
 
 
 
@@ -1013,35 +981,6 @@ __bn_sqr8x_mont: ;! int(ptr,ptr,ptr,ptr,ptr,int)
 
 .align 4
 .Lsqr8x_outer_loop:
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
  mul x14,x7,x6
  mul x15,x8,x6
  mul x16,x9,x6
@@ -1197,29 +1136,6 @@ __bn_sqr8x_mont: ;! int(ptr,ptr,ptr,ptr,ptr,int)
  add x1,x1,#8*8
 
  mov x27,#-8*8
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 .Lsqr8x_mul:
  mul x14,x6,x4
  adc x28,xzr,xzr
@@ -1568,7 +1484,8 @@ __bn_sqr8x_mont: ;! int(ptr,ptr,ptr,ptr,ptr,int)
  ldp x21,x22,[x0,#8*2]
  stp x23,x24,[x2,#8*4]
  ldp x23,x24,[x0,#8*4]
- cmp x27,x29
+ add x17,fil_sq8tp,x5,lsl#1
+ cmp x27,x17
  stp x25,x26,[x2,#8*6]
  mov x2,x0
  ldp x25,x26,[x0,#8*6]
@@ -1712,6 +1629,7 @@ __bn_sqr8x_mont: ;! int(ptr,ptr,ptr,ptr,ptr,int)
  ldp x25,x26,[x29,#64]
  ldp x27,x28,[x29,#80]
  ldr x29,[sp],#128
+
 
  ret
 .size __bn_sqr8x_mont,.-__bn_sqr8x_mont
@@ -2156,10 +2074,10 @@ __bn_mul4x_mont: ;! int(ptr,ptr,ptr,ptr,ptr,int)
  ldp x27,x28,[x29,#80]
  ldr x29,[sp],#128
 
+
  ret
 .size __bn_mul4x_mont,.-__bn_mul4x_mont
 .section .rodata
 .byte 77,111,110,116,103,111,109,101,114,121,32,77,117,108,116,105,112,108,105,99,97,116,105,111,110,32,102,111,114,32,65,82,77,118,56,44,32,67,82,89,80,84,79,71,65,77,83,32,98,121,32,60,104,116,116,112,115,58,47,47,103,105,116,104,117,98,46,99,111,109,47,100,111,116,45,97,115,109,62,0
 .align 2
 .align 4
-

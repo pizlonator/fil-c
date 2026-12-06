@@ -14,6 +14,8 @@ local M = {}
 
 M.classify = isa.classify
 M.baseMnemonic = function(m) return string.lower(m) end
+M.arch = "arm64"
+
 -- This backend implements `//! funcref` (function flight-pointer materialization
 -- through the same-file function-object symbol): the poly1305_init shape — the
 -- `adrp xD, <fn>` / `add xD, xD, #:lo12:<alias>` pair annotated on its adrp,
@@ -21,6 +23,17 @@ M.baseMnemonic = function(m) return string.lower(m) end
 M.funcrefSupport = true
 M.precolorName = function(num) return "x" .. num end
 M.ALLOCATABLE = isa.ALLOCATABLE
+
+-- This backend implements CROSS-FUNCTION JUMPS (tailcall.luau), B1 shapes: tail
+-- branches to signature-annotated function entries and entry-adjacent aliases
+-- (rewritten to an annotated `bl` plus a synthetic epilogue by the driver's
+-- cross-function-jump pass, the same call+epilogue conversion x86_64 makes) and
+-- tail branches to extern symbols carrying inline signature annotations (the
+-- bsaes `b AES_cbc_encrypt` shape). The B2 mid-body shared-tail joins stay
+-- x86_64-only: validateBody keeps rejecting an arm64 branch to another
+-- function's mid-body label (tailcall.classifySite gates the B2 arms to
+-- x86_64, so the shape fails closed there).
+M.crossFunctionJumps = true
 
 -- Strict raw-body validation (validateBody in transform.luau): unannotated calls,
 -- tail calls, unknown/misplaced `;!` annotations, in-body data, and forged
@@ -992,6 +1005,21 @@ function M.make(ctx)
 		end
 	end
 	function cg.addImm(dst, src, imm) emit(build.insn("add", { rt(dst), rt(src), build.imm(imm) }, { defs = {dst}, uses = {src} })) end
+	-- RDVL X8, #mult (SVE): the runtime SVE vector length in bytes, times mult,
+	-- into the dedicated scratch register x8 (never a web home, so the raw word's
+	-- fixed Rd=8 always matches where regalloc keeps the value). Encoding
+	-- 0x04bf5000 | mult<<5 | 8; emitted as a raw .inst word so no assembler
+	-- feature gate applies. The SVE load/store access checks use it for their
+	-- runtime (VL-scaled) footprint — see transform.luau's SVE access path.
+	-- Returns the precolored x8 temp.
+	function cg.rdvl(mult)
+		local t = pColored(isa.SCRATCH_NUM)
+		local word = 0x04bf5000 + mult * 32 + isa.SCRATCH_NUM
+		emit(build.insn(".inst", {},
+			{ dotInst = word, raw = ".inst\t0x" .. string.format("%08x", word),
+				defs = { t } }))
+		return t
+	end
 	function cg.subImm(dst, src, imm) emit(build.insn("sub", { rt(dst), rt(src), build.imm(imm) }, { defs = {dst}, uses = {src} })) end
 	function cg.subReg(dst, a, b) emit(build.insn("sub", { rt(dst), rt(a), rt(b) }, { defs = {dst}, uses = {a, b} })) end
 	function cg.addReg(dst, a, b) emit(build.insn("add", { rt(dst), rt(a), rt(b) }, { defs = {dst}, uses = {a, b} })) end
@@ -1671,11 +1699,24 @@ function M.make(ctx)
 			local t = pinnedNums[r.num] and pColored(r.num) or opT[r]
 			if t then table.insert(defTemps, t) end
 		end
+		-- A decoded `.inst` word or a spelled SVE statement renders its ORIGINAL
+		-- raw text (the SVE register fields are physical and unmodeled; the pin
+		-- moves above/below carry the modeled GPR values). The node also carries
+		-- vecStmt so expandFpSaves' width-liveness still sees the instruction's
+		-- z/v-register effects (a missing def would over-preserve, but a missing
+		-- USE would under-save around an injected call — unsound).
+		local raw = nil
+		if node.stmt.dotInst or node.stmt.dotInstSveSpelled then
+			raw = node.stmt.raw
+		end
 		emit({
 			kind = "insn", synth = true, mnemonic = node.stmt.mnemonic,
 			operands = newops, opTemp = opT,
 			defTemps = defTemps, useTemps = useTemps,
 			control = "none", fallsThrough = true,
+			raw = raw, vecStmt = node.stmt,
+			dotInst = node.stmt.dotInst,
+			dotInstSveSpelled = node.stmt.dotInstSveSpelled,
 		})
 		-- pin-out: every modeled def of a pinned register gets the physical
 		-- register copied out into its fresh web.

@@ -276,7 +276,9 @@ Per-architecture backends (`arm64_*` / `x86_64_*` pairs):
   GPR<->vector roles, the safe unknown-mnemonic default — read all NEON
   operands, provide nothing), vecEffects for the width-liveness vector
   saves, the NZCV flag-use/flag-def tables (adcs/sbcs are load-bearing
-  read+write), the SVE/SVE2 rejection, and the LSE_KIND table classifying
+  read+write), the SVE/SVE2 handling (checkSve as the fail-closed backstop
+  behind arm64_dotinst's SVE decode/bind — see the arm64_isa bullet below),
+  and the LSE_KIND table classifying
   the LSE RMW / cas / casp / load-store-exclusive families — including the
   cas/casp pin modeling (the compare register — and casp's data pair — are
   architectural read-modify-writes pinned to their written physical
@@ -1407,12 +1409,32 @@ x86_64 are in the frame policy and the save discipline:
   one saves nothing, and v8-v15 save only when live at MORE than 8 bytes.
   The save area is 16 bytes per v0..v31 slot past the GC root area, reserved
   regardless of elision; a GPR-only function emits NOTHING (vecSaveBytes == 0).
-- **SVE/SVE2 is rejected** (arm64_isa.checkSve, run on every instruction):
-  z0-31/p0-15 registers in any operand position (including structure lists
-  and memory base/index) and the SVE-only mnemonic family (rdvl/addvl/
-  inc*/dec*/cnt*/while*/ptrue/...) error with "SVE is not yet supported
-  (NEON/AdvSIMD only)" — variable-width vector state cannot be modeled by
-  the fixed 16-byte slot/save machinery.
+  A z8-z15 write clobbers the overlaid v8-v15 from the C caller's perspective
+  unless the hand-written asm saves the low 64 bits itself — the AAPCS
+  callee-save obligation for v8-v15 is the asm author's, exactly as for
+  spelled `eor v8.16b` writes, and sarcasm's compiler-owned-state saves around
+  injected calls neither create nor discharge it (openssl's SVE perlasm saves
+  d8-d15 in its own prologues, which is what makes its SVE bodies round-trip
+  the caller's v8-v15: a d8 value across an SVE body was observed clobbered
+  without that save and preserved with it).
+- **SVE/SVE2 decode + modeling** (arm64_dotinst.luau's SVE table, with
+  arm64_isa.checkSve as the fail-closed backstop): the `.inst` decoder accepts
+  the SVE families OpenSSL's arm64 SVE perlasm actually emits
+  (chacha-armv8-sve.pl, poly1305-armv9-sve2.pl and arm64cpuid.pl's probes —
+  the z/p/vs/GPR-field kinds are modeled per the arm64_dotinst header), and
+  spelled SVE mnemonics bind to the same groups. Unmodeled SVE
+  (gathers/scatters, ld1r replicates, ...) and SVE mnemonics that bind to
+  nothing still reject ("SVE is not yet supported (NEON/AdvSIMD only)" or the
+  per-group rejection). **The assembled SVE paths are NOT routed at runtime,
+  though**: the sarcasm build re-gated the SVE/SVE2 advertisement and the SVE
+  dispatchers after runtime verification found that the assembled full bodies
+  MISCOMPUTE (wrong ChaCha20 ciphertext, wrong Poly1305 MACs) and hit
+  fail-closed panics on this machine — see "Re-gated (SVE/SVE2 and
+  Poly1305-NEON)" below and the verification bullet at the end of this
+  section. The SVE KAT tests
+  (`sarcasm-inst-sve-arm`, `sarcasm-inst-sve2-poly-arm`) verify the DECODE
+  AND MODEL PRIMITIVES (small hand-assembled sequences) — they do NOT verify
+  the full perlasm bodies.
 
 ### ptrflow.luau — pointer-flow analysis
 Seeds pointer-ness: function ptr args (from the signature), results of `;! load ptr`
@@ -2710,19 +2732,50 @@ ret exemptions), and the transform (retaddr temps, emission, flag treatment).
     needs nothing special: the clone executes at the callsite's depth, so the
     sub's stores and the caller's reads key to the SAME slot webs.
 
-## Cross-function jumps (x86_64)
+## Cross-function jumps (x86_64 and arm64 B1)
 
 OpenSSL's perlasm tail-branches between functions: dispatcher functions
-capability-check and then `jnz variant` / `jmp variant` to same-file
-ISA-variant bodies or exported functions (56 entry-adjacent dispatch jumps
-corpus-wide), and a handful of functions jump into the MIDDLE of a sibling's
-tail, sharing register state (x25519 `.Lreduce51`/`.Lreduce64`, ecp
+capability-check and then `jnz variant` / `jmp variant` (arm64: `b.ne
+variant` / `cbnz variant` / `b.hs variant`) to same-file ISA-variant bodies
+or exported functions (56 entry-adjacent dispatch jumps corpus-wide), and a
+handful of functions jump into the MIDDLE of a sibling's tail, sharing
+register state (x25519 `.Lreduce51`/`.Lreduce64`, ecp
 `.Lpoint_double_shortcut[qx]`, chacha `.Ldo_sse3_after_all`, mont5
 `.Lsqr4x_sub_entry`). `tailcall.luau` implements both mechanisms plus alias
-entry labels; the localcall hooks carry the subroutine-internal case. All of
-it is x86_64-only: on arm64 an annotated jump reaches validateBody's
-annotation walk, which rejects it with a clean "not yet supported" error, and
-an unannotated one keeps the plain tail-call rejection.
+entry labels; the localcall hooks carry the subroutine-internal case. The
+B1 shapes (branches to signatured function entries, entry-adjacent aliases,
+and inline-annotated externs) run on BOTH architectures — on arm64 they let
+the openssl arm64 perlasm files run their UPSTREAM dispatcher tail-branches
+instead of modeled-shim CALLs. The restored upstream shapes (each verified by
+regenerating the `.S` under `SARCASM=1`, compiling it through the installed
+sarcasm, and checking the emitted `.Ltailcall_*_viaK` → marshal `bl` →
+`.Ltailret_*` shapes, plus the runtime vectors below):
+vpaes-armv8's `b.eq vpaes_cbc_decrypt`; sha1-armv8's `b.ne .Lv8_entry`;
+sha512-armv8's sha512 `b.ne .Lv8_entry` and sha256's `b.ne .Lv8_entry` +
+`b.ne .Lneon_entry` (the NEON body itself still delegates wholesale to the
+SHA-extension body — that delegation is a body-level shim, not a dispatcher
+branch); ghashv8-armx's `b.hs .Lgcm_ghash_v8_4x`; poly1305-armv8's
+`cbz ..., .Lpoly1305_blocks` + `cbz ...,poly1305_emit` (the conditional
+conversions keep the NEON fall-through exactly where upstream has it); and
+armv8-mont's four dispatch branches (`cbnz w17,bn_mul8x_mont_neon`,
+`b.eq __bn_sqr8x_mont`, `b.eq __bn_mul4x_mont`, and __bn_sqr8x_mont's
+`b.ne __bn_mul4x_mont`) — whose callees take 11 argument words (5 pointers
++ count), exercising the stack-argument marshalling from the jumper's own
+incoming argument slots. The openssl arm64 shims that REMAIN (modeled CALL
+treatments, with the precise reason): chacha's ChaCha20_ctr32 entry
+delegation (its branches target the sibling's MID-BODY labels
+`.Lcheck_neon`/`.Lshort` — B2 territory, still arm64-unmodelable) and
+chacha's ChaCha20_ctr32_dflt→ChaCha20_neon dispatch (the branch shape itself
+converts, but this dispatcher shim also owns the misaligned-buffer routing
+the NEON record path needs, so the delegation stays in the same shim block);
+bsaes-armv8's `b AES_cbc_encrypt` keeps the upstream branch with an inline
+`#!` prototype annotation (the inline-annotated-extern B1 shape). The B2
+mid-body shared-tail joins (and the subroutine-internal
+tailjoin discovery) stay x86_64-only: an arm64 branch to another function's
+mid-body label keeps the cross-function-branch rejection (the region cloning
+and its frame-coordinate bands are x86 machinery; the arm64 corpus shapes
+that need B2 — chacha's ChaCha20_ctr32 sibling joins and ecp_nistz256's
+`.Ldouble_shortcut` — keep their modeled-shim treatments).
 
 - **B1 — tail branch to a signatured function entry → call + epilogue jump.**
   A direct `jmp target` / `jcc target` whose target resolves to a function
@@ -2757,6 +2810,39 @@ an unannotated one keeps the plain tail-call rejection.
   reports unresolved targets clearly ("does not resolve to a function with a
   matching signature"); an unannotated jump to a non-local label keeps the
   plain tail-call rejection.
+- **B1 on arm64 — the same call+epilogue conversion with arm64 spellings.**
+  The direct-call mnemonic is `bl` (the arm64 fast-CC marshal — x0 = myth,
+  dense argument words in x2..x7, words beyond the sixth in the callsite's
+  outgoing stack-argument window — marshals the brancher's yolo argument webs
+  exactly like the x86 marshal marshals the SysV ones; for a tail call the
+  words past the six dense GPRs source from the yolo incoming stack-argument
+  slot webs, which the arm64 entry unpack seeds from the incoming fast-CC
+  stack words), the unconditional tail hop is `b`, the synthetic epilogue is
+  an ordinary `ret`, and a conditional dispatch keeps its OWN mnemonic and
+  register operands with only the target symbol retargeted to the via block
+  (`b.eq`/`cbz w17, …`/`tbz` — the x86 `jcc` has no register operands to
+  preserve). The arm64 frame pass has no depth-0-at-ret gate (its synthesized
+  epilogue owns the real sp at every ret), so the `st.tailRet` mark is
+  documentation only there.
+  The x30/return-address derivation that makes the conversion
+  hardware-faithful on arm64: a literal hardware tail branch does not touch
+  x30, so the callee's authored `stp x29,x30,[sp,#-N]!` would save WHATEVER
+  x30 held at the branch point and its epilogue would return THERE — the
+  upstream shape is only sound when x30 still holds the dispatcher's caller's
+  return address (a `bl` before the dispatch would leave a literal tail
+  branch returning into the helper's aftermath). The call+epilogue conversion
+  never consumes the branch-point x30: the `bl` writes its own return address
+  into x30, the callee's epilogue returns to the call site, and the synthetic
+  epilogue's `ret` reads x30 as restored by the function's own synthesized
+  frame (the sarcasm prologue saved the entry x30 into its frame slot; the
+  epilogue reloads it). The model is therefore sound for ANY branch-point
+  x30 state — including shapes upstream cannot spell soundly
+  (sarcasm-tailcall-x30-arm pins this) — and caller-visible behavior matches
+  the literal tail branch for every shape upstream spells: the same argument
+  webs marshalled, the same return value passed through, the return to the
+  dispatcher's caller. Dispatch sites at non-entry virtual depths work the
+  same way (the body's stack is virtual; the outgoing window rides the real
+  sp — sarcasm-tailcall-depth-arm).
 - **B2 — mid-body shared-tail join → region cloning.** A jump (conditional
   or unconditional) to a label INSIDE another same-file function's body (or
   inside a local subroutine's region) clones the region [target label .. the
@@ -3216,7 +3302,7 @@ verification step for shared-code changes. It builds the GOLDEN sarcasm from
 `git show HEAD:projects/sarcasm/sarcasm/*.luau` into a scratch prefix
 (symlinking the already-built `pizfix/bin/minilute` to satisfy install.sh's
 launcher shebang) and sweeps EVERY `filc/tests/*/*.s` input — all of
-`filc/tests`, not just the `sarcasm-*/` directories (1491 inputs today) —
+`filc/tests`, not just the `sarcasm-*/` directories (1521 inputs today) —
 through BOTH the golden and the currently installed sarcasm (`pizfix/bin/sarcasm`),
 with BOTH `--x86_64` and `--arm64`, in `-S` (no-assemble) mode, so it runs on
 any host. For every input it compares exit code + stdout + stderr + emitted
@@ -3227,7 +3313,7 @@ hard invariant — and prints the arm64 diffs for human review (arm64 diffs are
 the arm64 port's disclosed per-round output changes). Options: `--arch
 x86_64|arm64|both`, `--scratch <dir>` (default /tmp), `--jobs <n>`, `--quiet`,
 `--keep`; per-input scratch is cleaned as it goes. The full two-arch sweep is
-2 × 1491 comparisons (≈ 6000 sarcasm invocations; ~4 minutes at `--jobs 8`).
+2 × 1521 comparisons (≈ 6000 sarcasm invocations; ~4 minutes at `--jobs 8`).
 
 **Methodology rule:** the golden-master sweep compares OUTPUTS DIRECTLY against
 HEAD over the full corpus — diff-set identity between variants is NOT a
@@ -3251,7 +3337,7 @@ above (mont5's `$FR` frame, the rep/`x86_64` cross-function-jump machinery).
 ### The x86_64 preservation note
 
 The x86_64 sarcasm codegen was verified UNCHANGED by golden-master sweeps over
-the full test corpus (all `filc/tests/*/*.s` inputs — 1491 today; the
+the full test corpus (all `filc/tests/*/*.s` inputs — 1521 today; the
 committed script is `projects/sarcasm/sarcasm-golden-sweep.sh`) in every
 round that touched shared code — zero x86_64 output diffs in every sweep —
 while actual x86_64 *execution* of the sarcastic OpenSSL build was not run in
@@ -3275,15 +3361,15 @@ build), with the sarcasm state after the arm64 port:
 | `crypto/aes/bsaes-armv8.S` | compiling | `__END__` template substitutions under SARCASM (see below) |
 | `crypto/aes/vpaes-armv8.S` | compiling | |
 | `crypto/arm64cpuid.S` | compiling | `CRYPTO_memcmp`'s 16-byte fast path got a SARCASM alignment guard (below) |
-| `crypto/bn/armv8-mont.S` | compiling | dispatcher CALL shims + the GC-`.alloca` tp[] regions + the region-relative sliding-window bound (below) |
-| `crypto/chacha/chacha-armv8.S` | compiling | dispatcher CALL shims; misaligned buffers route to the scalar path (below) |
+| `crypto/bn/armv8-mont.S` | compiling | the GC-`.alloca` tp[] regions + the region-relative sliding-window bound (below); the four dispatcher tail-branches run upstream (B1-converted) |
+| `crypto/chacha/chacha-armv8.S` | compiling | keeps its dispatcher CALL shims (the B2 sibling joins + the NEON delegation); misaligned buffers route to the scalar path (below) |
 | `crypto/ec/ecp_nistz256-armv8.S` | compiling | the largest file (~815 KB generated) |
 | `crypto/ec/ecp_sm2p256-armv8.S` | compiling | macro-expanded `ONE`/`xMOD` shapes |
 | `crypto/md5/md5-aarch64.S` | compiling | |
 | `crypto/modes/aes-gcm-armv8_64.S` | compiling | |
 | `crypto/modes/aes-gcm-armv8-unroll8_64.S` | compiling | the EOR3 unroll8 shape; `.alloca` round-key treatment |
 | `crypto/modes/ghashv8-armx.S` | compiling | |
-| `crypto/poly1305/poly1305-armv8.S` | compiling | funcref pairs, the cross-function dispatch shims (below), 8-byte-granular message/MAC accesses (below) |
+| `crypto/poly1305/poly1305-armv8.S` | compiling | funcref pairs, 8-byte-granular message/MAC accesses (below); the two scalar-delegation dispatch branches run upstream (B1-converted) |
 | `crypto/sha/keccak1600-armv8.S` | compiling | the KeccakF1600_int local-call clone shape |
 | `crypto/sha/sha1-armv8.S` | compiling | |
 | `crypto/sha/sha256-armv8.S` | compiling | |
@@ -3293,15 +3379,24 @@ build), with the sarcasm state after the arm64 port:
 | `crypto/sm4/vpsm4-armv8.S` | compiling | the 12-push writeback walk restructured under SARCASM (below) |
 | `crypto/sm4/vpsm4_ex-armv8.S` | compiling | " plus the `.rodata` consts split |
 
-Excluded by design (SVE — sanctioned path exclusion, not a C fallback: the
-NEON paths still run, and SVE ChaCha20/Poly1305 are constant-time-equivalent
-to the NEON paths that remain; the Fil-C build never advertises the SVE/SVE2
-bits — see the `__FILC__` gates in `crypto/armcap.c`):
+Re-gated (SVE/SVE2 and Poly1305-NEON — the honest state: these files ASSEMBLE
+under sarcasm — the .inst decoder and the spelled-mnemonic route model them —
+but their runtime routing was re-gated after verification found that the
+assembled bodies MISCOMPUTE on this machine; not a C fallback: the remaining
+assembly paths still run, and the excluded paths are constant-time-equivalent
+to the ones that remain; the Fil-C build does not advertise the SVE/SVE2 bits
+— see the `__FILC__` gates in `crypto/armcap.c` — and the SARCASM build's
+dispatchers do not reference the excluded files):
 
 | file | status | notes |
 |------|--------|-------|
-| `crypto/chacha/chacha-armv8-sve.S` | excluded (SVE) | SVE vector state is not representable; `crypto/chacha/build.info` drops it under `SARCASM` |
-| `crypto/poly1305/poly1305-armv9-sve2.S` | excluded (SVE) | " plus the SVE2 vector-length probe in `armcap.c`/`arm64cpuid.pl` is `__FILC__`-gated off |
+| `crypto/chacha/chacha-armv8-sve.S` | re-gated (SVE) | assembles + models; forcing `ARMV8_SVE\|ARMV9_SVE2` and running the real dispatcher produced WRONG CIPHERTEXT (15/27 RFC 7539 VALUE_MISMATCHes in evpciph_chacha.txt; a direct 1MB call differs from the scalar path in ~996k of 1M bytes — every 64-byte block) and a fail-closed bounds panic with exactly-fitting buffers. `crypto/chacha/build.info` drops the file under `SARCASM` and the dispatcher's SVE branch is SARCASM-gated off. NOTE: the SVE1 body additionally cannot execute on this machine at all (VL=128 ⇒ `cntw` = 4 ⇒ `cmp $veclen,4; b.le .Lreturn` returns without doing anything — the dispatcher's residual-length fallback then routes everything to the scalar path), so even a "passing" forced-SVE1 run is vacuous here: the SVE1 body's computation is UNVERIFIED. |
+| `crypto/poly1305/poly1305-armv9-sve2.S` | re-gated (SVE2) | " plus wrong MACs then a filc panic; `crypto/poly1305/build.info` drops it under `SARCASM` and poly1305_init's SVE2 override is `!$ENV{SARCASM}`-gated |
+| `crypto/poly1305/poly1305-armv8.S` NEON body | re-gated (NEON) | the NEON body assembles + models and the init's function-pointer pair is well-formed, but the body MISCOMPUTES: forcing `ARMV7_NEON` produced 4/27 TAG_VALUE_MISMATCHes in evpmac_poly1305.txt (the round-3 SVE2-override flag-save additionally corrupted the stored NEON function pointer — an `mrs x19, nzcv` save temp landed on the live merged-cap web — causing a filc function-call-check panic; removing the override removed that corruption, exposing the underlying wrong-MAC miscompile). poly1305_init materializes only the generic pointers under SARCASM and runs no csel. The generic Poly1305 assembly path is constant-time-equivalent. |
+
+ChaCha20's NEON body (`ChaCha20_neon`) IS routed and IS verified (forced
+`ARMV7_NEON` runs the full evpciph_chacha.txt clean — the SVE re-gate did not
+touch it).
 
 Remaining walls (none block the build; each is a fail-closed compile-time
 rejection today): SVE/SVE2 vector state (the excluded files above); arm64
@@ -3318,18 +3413,23 @@ The port consumed the shared machinery documented in the sections above
 these arm64-specific pieces (each pinned by `filc/tests/sarcasm-*-arm`
 tests):
 
-- **Cross-function dispatch shims** (`bn/armv8-mont.pl`, `chacha/armv8.pl`,
-  `poly1305/armv8.pl`, `sha512-armv8.pl`): upstream perlasm tail-branches
-  between functions (`b.eq __bn_sqr8x_mont`, `cbz ...,poly1305_emit`,
-  `b.ne .LChaCha20_neon`) are not modeled; the SARCASM hunks invert the
-  branch into a full-CC CALL of the same-file sibling with its signature
-  (`bl __bn_sqr8x_mont ;! int(ptr,ptr,ptr,ptr,ptr,int)`) returning through a
-  frame-saved link register. Semantics-preserving shapes only: poly1305's
-  NEON dispatch falls into the NEON body when the state flag is set, so the
-  shim keeps `.Lblocks_neon`/`.Lblocks_neon_emit` reachable BEFORE the scalar
-  CALL shim (`cbz $is_base2_26,.Lsarc_to_scalar; b .Lblocks_neon` — the
-  `.Lsarc_to_emit` label sits AFTER the NEON emit body, or a NEON-path base-2^26
-  state would be consumed by the scalar body as base 2^64).
+- **Cross-function dispatch shims** (`chacha/armv8.pl`, and formerly
+  `bn/armv8-mont.pl` / `poly1305/armv8.pl` / `sha512-armv8.pl` /
+  `ghashv8-armx.pl` / `vpaes-armv8.pl` / `sha1-armv8.pl`): upstream perlasm
+  tail-branches between functions (`b.eq __bn_sqr8x_mont`, `cbz
+  ...,poly1305_emit`, `b.ne .LChaCha20_neon`) were originally treated with
+  inverted-branch + full-CC CALL shims. The shipped tailcall B1 pass converts
+  the entry-shape branches, so the mont/sha/ghash/poly1305/vpaes files now
+  run their upstream branches verbatim (see the B1 section above for the
+  per-branch list); the modeled-shim treatment REMAINS only where it still
+  has a job: chacha's ChaCha20_ctr32 entry delegation (its branches target
+  the sibling's mid-body labels — B2 stays arm64-unmodelable) and chacha's
+  ChaCha20_ctr32_dflt→ChaCha20_neon dispatch (whose shim block also owns the
+  misaligned-buffer routing the NEON record path needs). The historical
+  poly1305 shim note is still the reason the restored conditional branches
+  are safe: poly1305's NEON dispatch falls into the NEON body when the state
+  flag is set, and the B1 conditional via block preserves exactly that split
+  (the scalar body never consumes a NEON-path base-2^26 state).
 - **The GC-`.alloca` tp[] regions** (`armv8-mont.pl`, `x86_64-mont.pl`'s
   `$FR` treatment): upstream lowers sp with `sub tp,sp,#16*num; mov sp,tp`;
   under SARCASM the scratch becomes
@@ -3404,9 +3504,10 @@ tests):
 ### Verification status (arm64)
 
 - `filc/run-tests -f sarcasm` — SUCCESS (the whole suite; the arm64 corpus is
-  285 `sarcasm-*-arm` directories — 27 of them added by the port, plus three
-  arm64-only `sarcasm-reject-global-arm-*` reject tests).
-- The golden-master sweep over all 1491 `filc/tests/*/*.s` inputs (the
+  316 `sarcasm-*-arm` directories — 27 added by the port, the rest by the
+  later decoder/tailcall/dispatch rounds — plus six arm64-only
+  `sarcasm-reject-global-arm-*` reject tests).
+- The golden-master sweep over all 1521 `filc/tests/*/*.s` inputs (the
   committed script `projects/sarcasm/sarcasm-golden-sweep.sh`; see the
   verification section) — zero x86_64 diffs in every round that touched shared
   code (see the preservation note above). The sweep compares OUTPUTS DIRECTLY
@@ -3418,4 +3519,41 @@ tests):
   **366 recipe files, 4407 tests, all passing** (`Result: PASS`), including
   the full TLS 1.3/QUIC/DTLS/ECH suites, `30-test_evp.t`, `80-test_ssl_old.t`
   and the RSA/DSA/ECDSA speed paths through `bn_mul_mont`'s squaring
-  reduction.
+  reduction — then the script's evp gate: `test/evp_test` over
+  `evpciph_chacha.txt` + `evpmac_poly1305.txt` with `OPENSSL_armcap` forced
+  to `0x0`/`0x1`/`0x6000`/`0x20000` (all four values come back 0 errors,
+  reproducible from the repo on every script run).
+- **Known pre-existing Fil-C environment issue (discovered by this
+  verification): `getauxval(AT_HWCAP)` and `getauxval(AT_HWCAP2)` return 0 in
+  Fil-C processes.** The kernel delivers the real values — a raw
+  `/proc/self/auxv` read in a Fil-C process shows `AT_HWCAP` = 0xeff3ffff —
+  and `AT_PAGESZ`/`AT_PHDR` come through, but glibc's `getauxval` returns 0
+  for the HWCAP keys. Consequence: `OPENSSL_armcap_P` stays 0 at runtime in
+  the Fil-C environment (no environment variable set), so the openssl arm64
+  feature dispatchers (SVE, NEON, SHA-extension routing — including the
+  zunsafe build's) never route away from the scalar paths at runtime; the
+  vector paths are compiled, linked, and dispatched-only-when-forced. This is
+  PRE-EXISTING (it blanks all aarch64 feature gating in every openssl build,
+  Fil-C or sarcastic) and fail-safe (the scalar paths run). A libc
+  `getauxval` fix would re-enable the runtime routing — a separate task.
+- **Runtime verification of the vector paths (round 4): forcing the armcap
+  bits was required to exercise the vector paths at all (the `getauxval`
+  issue above), and the results are why the SVE/SVE2 and Poly1305-NEON
+  routing is RE-GATED.** An earlier revision of this file claimed the vector
+  paths were "KAT-verified ... with forced armcap values" — **that claim was
+  WRONG and does not reproduce**: with the bits forced, the sarcasm-built SVE
+  ChaCha20 produces wrong ciphertext (15/27 RFC 7539 VALUE_MISMATCHes;
+  ~996k/1M bytes wrong on a direct call — every block), the SVE2 Poly1305
+  produces wrong MACs and then panics, and the NEON Poly1305 miscomputes (and
+  panicked under the round-3 SVE2-override flag-save). Only the NEON ChaCha20
+  body verifies clean when forced. The committed end-to-end regression test
+  is `filc/tests/sarcasm-dispatch-arm` — it drives the REAL dispatcher
+  shapes (the chacha-armv8.S dispatcher + the NEON chacha body + the
+  poly1305-armv8.S dispatcher/bodies as checked-in snapshots) with forced
+  `OPENSSL_armcap_P` bits and asserts the RFC 8439 vectors for both
+  loose-slack and exactly-fitting buffers; see that test's main.c for the
+  per-path expectations under the re-gate. The SVE KAT tests
+  (`sarcasm-inst-sve-arm`, `sarcasm-inst-sve2-poly-arm`) verify the decode
+  and model PRIMITIVES only (small hand-assembled sequences with no
+  injected-call liveness pressure) — they do NOT verify the full bodies, and
+  this file previously conflated the two.

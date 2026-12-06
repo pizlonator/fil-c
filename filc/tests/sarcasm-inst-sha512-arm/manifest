@@ -1,0 +1,12 @@
+return:
+  success
+only-on-platform:
+  aarch64
+needsARMCrypto:
+  true
+needsSHA512:
+  true
+needsSHA3:
+  true
+output-includes:
+  - "inst sha512 ok"

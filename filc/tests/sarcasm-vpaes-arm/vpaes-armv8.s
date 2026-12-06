@@ -922,14 +922,7 @@ vpaes_cbc_encrypt: ;! void(ptr,ptr,size_t,ptr,ptr,int)
 
  cbz x2, .Lcbc_abort
  cmp w5, #0
- b.ne .Lsarc_cbc_enc
- stp x29,x30,[sp,#-16]!
- add x29,sp,#0
- bl vpaes_cbc_decrypt ;! void(ptr,ptr,size_t,ptr,ptr,int)
- ldp x29,x30,[sp],#16
-
- ret
-.Lsarc_cbc_enc:
+ b.eq vpaes_cbc_decrypt
 
  stp x29,x30,[sp,#-16]!
  add x29,sp,#0

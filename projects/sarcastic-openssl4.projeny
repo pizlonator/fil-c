@@ -156,34 +156,25 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aes-sha256-armv8.pl b/sarcastic-o
 diff --git a/sarcastic-openssl4/crypto/aes/asm/aes-sha512-armv8.pl b/sarcastic-openssl4/crypto/aes/asm/aes-sha512-armv8.pl
 --- a/sarcastic-openssl4/crypto/aes/asm/aes-sha512-armv8.pl
 +++ b/sarcastic-openssl4/crypto/aes/asm/aes-sha512-armv8.pl
-@@ -32,9 +32,25 @@
+@@ -32,9 +32,16 @@
  #define HMAC_OKEYPAD	32
 
  .text
 -.arch armv8-a+crypto
  ___
 
-+# SARCASM: the SHA512-extension mnemonics below (sha512h/sha512h2/sha512su0/
-+# sha512su1) are hand-encoded as .inst words in the default build, which
-+# bypasses the assembler's feature gating; sarcasm passes real mnemonics
-+# through to gas, so the extension must be named. Fil-C's assembler (the
-+# pizfix-installed binutils 2.47 `as` gates sha512 behind +sha3: there
-+# .arch armv8-a+crypto covers only aes/pmull/sha1/sha256, and there is no
-+# +sha512 extension name), while this module's AES half (aese/aesmc) still
-+# needs +crypto -- so name both. The system gas 2.42 covers sha512 under
-+# +crypto and accepts +sha3 as a no-op there, so +crypto+sha3 assembles with
-+# either assembler. Only under SARCASM: the default build keeps upstream's
-+# .arch spellings verbatim.
-+if ($ENV{SARCASM}) {
-+  $code.=".arch\tarmv8-a+crypto+sha3\n";
-+} else {
-+  $code.=".arch armv8-a+crypto\n";
-+}
++# The SHA512-extension mnemonics below (sha512h/sha512h2/sha512su0/sha512su1)
++# are hand-encoded as upstream's .inst words in BOTH builds: the sarcasm .inst
++# decoder accepts the 0xCE SHA512 space (see
++# projects/sarcasm/sarcasm/arm64_dotinst.luau), so no `.arch +sha3` naming and
++# no mnemonic spellings are needed. The AES half (aese/aesmc) keeps upstream's
++# `.arch armv8-a+crypto` in both builds (upstream text).
++$code.=".arch armv8-a+crypto\n";
 +
  sub aes_block_9_rounds() {
  	my $i = shift;
  $code.=<<___;
-@@ -357,7 +373,7 @@
+@@ -357,7 +364,7 @@
 
  .text
  	.align	4
@@ -192,7 +183,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aes-sha512-armv8.pl b/sarcastic-o
  	AARCH64_VALID_CALL_TARGET
  	/* save callee save register */
  	stp		d8, d9, [sp,#-64]!
-@@ -2073,7 +2089,7 @@
+@@ -2073,7 +2080,7 @@
  .type	asm_sha512_hmac_aescbc_dec,%function
 
  .align	4
@@ -201,21 +192,13 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aes-sha512-armv8.pl b/sarcastic-o
  	AARCH64_VALID_CALL_TARGET
  	/* save callee save register */
  	stp		d8, d9, [sp,#-64]!
-@@ -2947,8 +2963,17 @@
+@@ -2947,8 +2954,9 @@
  	my ($mnemonic,$arg)=@_;
 
  	$arg =~ m/[qv]([0-9]+)[^,]*,\s*[qv]([0-9]+)[^,]*(?:,\s*[qv]([0-9]+))?/o
 -	&&
 -	sprintf ".inst\t0x%08x\t//%s %s",
 +	  or return;
-+
-+	if ($ENV{SARCASM}) {
-+	  # SARCASM: emit the real mnemonics instead of hand-encoded .inst
-+	  # words. This module's vector arguments are already spelled the way
-+	  # GNU as accepts them (qN scalars for the 3-reg "h" forms, vN.2d for
-+	  # su0/su1).
-+	  return sprintf "%s\t%s", $mnemonic, $arg;
-+	}
 +
 +	return sprintf ".inst\t0x%08x\t//%s %s",
  			$opcode{$mnemonic}|$1|($2<<5)|($3<<16),
@@ -2173,22 +2156,16 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesni-xts-avx512.pl b/sarcastic-o
 diff --git a/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl b/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl
 --- a/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl
 +++ b/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl
-@@ -79,7 +79,13 @@
+@@ -79,7 +79,7 @@
 
  #if __ARM_MAX_ARCH__>=7
  ___
 -$code.=".arch	armv8-a+crypto\n.text\n"		if ($flavour =~ /64/);
-+# SARCASM: the SHA3-extension eor3 mnemonics emitted below are hand-encoded as
-+# .inst words in the default build, which bypasses the assembler's feature
-+# gating; sarcasm passes real mnemonics through to gas, so the extension must
-+# be named. Only under SARCASM: the default build keeps upstream's .inst
-+# spellings verbatim.
-+$code.=".arch\tarmv8-a+crypto\n.text\n"		if ($flavour =~ /64/ && !$ENV{SARCASM});
-+$code.=".arch\tarmv8-a+crypto+sha3\n.text\n"	if ($flavour =~ /64/ && $ENV{SARCASM});
++$code.=".arch\tarmv8-a+crypto\n.text\n"		if ($flavour =~ /64/);
  $code.=<<___						if ($flavour !~ /64/);
  .arch	armv7-a	// don't confuse not-so-latest binutils with argv8 :-)
  .fpu	neon
-@@ -124,7 +130,7 @@
+@@ -124,7 +124,7 @@
  .globl	${prefix}_set_encrypt_key
  .type	${prefix}_set_encrypt_key,%function
  .align	5
@@ -2197,7 +2174,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl b/sarcastic-openssl
  .Lenc_key:
  ___
  $code.=<<___	if ($flavour =~ /64/);
-@@ -310,7 +316,7 @@
+@@ -310,7 +310,7 @@
  .globl	${prefix}_set_decrypt_key
  .type	${prefix}_set_decrypt_key,%function
  .align	5
@@ -2206,7 +2183,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl b/sarcastic-openssl
  ___
  $code.=<<___	if ($flavour =~ /64/);
  	AARCH64_SIGN_LINK_REGISTER
-@@ -376,7 +382,7 @@
+@@ -376,7 +376,7 @@
  .globl	${prefix}_${dir}crypt
  .type	${prefix}_${dir}crypt,%function
  .align	5
@@ -2215,7 +2192,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl b/sarcastic-openssl
  ___
  $code.=<<___	if ($flavour =~ /64/);
  	AARCH64_VALID_CALL_TARGET
-@@ -462,7 +468,7 @@
+@@ -462,7 +462,7 @@
  .globl	${prefix}_ecb_encrypt
  .type	${prefix}_ecb_encrypt,%function
  .align	5
@@ -2224,7 +2201,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl b/sarcastic-openssl
  ___
  $code.=<<___	if ($flavour =~ /64/);
  	AARCH64_VALID_CALL_TARGET
-@@ -1257,7 +1263,7 @@
+@@ -1257,7 +1257,7 @@
  .globl	${prefix}_cbc_encrypt
  .type	${prefix}_cbc_encrypt,%function
  .align	5
@@ -2233,7 +2210,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl b/sarcastic-openssl
  ___
  $code.=<<___	if ($flavour =~ /64/);
  	AARCH64_VALID_CALL_TARGET
-@@ -1793,7 +1799,7 @@
+@@ -1793,7 +1793,7 @@
  .globl	${prefix}_ctr32_encrypt_blocks_unroll12_eor3
  .type	${prefix}_ctr32_encrypt_blocks_unroll12_eor3,%function
  .align	5
@@ -2242,7 +2219,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl b/sarcastic-openssl
  	AARCH64_VALID_CALL_TARGET
  	// Armv8.3-A PAuth: even though x30 is pushed to stack it is not popped later.
  	stp		x29,x30,[sp,#-80]!
-@@ -2536,7 +2542,7 @@
+@@ -2536,7 +2536,7 @@
  .globl	${prefix}_ctr32_encrypt_blocks
  .type	${prefix}_ctr32_encrypt_blocks,%function
  .align	5
@@ -2251,7 +2228,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl b/sarcastic-openssl
  ___
  $code.=<<___	if ($flavour =~ /64/);
  	AARCH64_VALID_CALL_TARGET
-@@ -3030,7 +3036,7 @@
+@@ -3030,7 +3030,7 @@
  .globl	${prefix}_xts_encrypt
  .type	${prefix}_xts_encrypt,%function
  .align	5
@@ -2260,7 +2237,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl b/sarcastic-openssl
  ___
  $code.=<<___	if ($flavour =~ /64/);
  	AARCH64_VALID_CALL_TARGET
-@@ -3707,7 +3713,7 @@
+@@ -3707,7 +3707,7 @@
  .globl	${prefix}_xts_decrypt
  .type	${prefix}_xts_decrypt,%function
  .align	5
@@ -2269,24 +2246,10 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/aesv8-armx.pl b/sarcastic-openssl
  	AARCH64_VALID_CALL_TARGET
  ___
  $code.=<<___	if ($flavour =~ /64/);
-@@ -4422,9 +4428,11 @@
-
- 		 $arg =~ m/[qv]([0-9]+)[^,]*,\s*[qv]([0-9]+)[^,]*(?:,\s*[qv]([0-9]+)[^,]*(?:,\s*[qv#]([0-9\-]+))?)?/
- 		 &&
--		 sprintf ".inst\t0x%08x\t//%s %s",
-+		 ($ENV{SARCASM}
-+		   ? sprintf "%s\t%s", $mnemonic, $arg
-+		   : sprintf ".inst\t0x%08x\t//%s %s",
- 			$opcode{$mnemonic}|$1|($2<<5)|($3<<16)|(eval($4)<<10),
--			$mnemonic,$arg;
-+			$mnemonic,$arg);
-     }
-
-     foreach(split("\n",$code)) {
 diff --git a/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl b/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl
 --- a/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl
 +++ b/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl
-@@ -21,6 +21,98 @@
+@@ -21,6 +21,191 @@
  *STDOUT=*OUT;
 
  my $code = data();
@@ -2309,83 +2272,176 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl b/sarcastic-openss
 +#     CALL + ret (the armv8-mont delegation shape);
 +#   - the extern AES_* calls gain their C prototypes;
 +#   - the .Lxts_magic data moves to .rodata and its literal-pool reads become
-+#     adrp/add pairs (same-file rodata is collected; literal pools are not
-+#     supported).
-+if ($ENV{SARCASM}) {
-+  my @T = (
-+    [('        b       AES_cbc_encrypt'),
-+     ('        stp     x29, x30, [sp, #-16]!' . "\n" . '        bl      AES_cbc_encrypt      ;! void(ptr,ptr,size_t,ptr,ptr,int)' . "\n" . '        ldp     x29, x30, [sp], #16' . "\n" . '        ret')],
-+    [('        mov     x14, sp' . "\n" . '' . "\n" . '        // allocate the key schedule on the stack' . "\n" . '        add     x17, sp, #96' . "\n" . '        sub     x17, x17, x15, lsl #7       // 128 bytes per inner round key, less 96 bytes' . "\n" . '' . "\n" . '        // populate the key schedule' . "\n" . '        mov     x9, x3                      // pass key' . "\n" . '        mov     x10, x15                    // pass # of rounds' . "\n" . '        mov     sp, x17                     // sp is sp' . "\n" . '        bl      _bsaes_key_convert' . "\n" . '        ldr     q6,  [sp]' . "\n" . '        str     q15, [x17]                  // save last round key' . "\n" . '        eor     v6.16b, v6.16b, v7.16b      // fix up round 0 key (by XORing with 0x63)' . "\n" . '        str     q6, [sp]'),
-+     ('        lsl     x17, x15, #7                // 128 bytes per inner round key' . "\n" . '        sub     x17, x17, #96               // size of bit-sliced key schedule' . "\n" . '        .alloca x17, #16, fil_bsaes_ks_cbc' . "\n" . '        add     x19, fil_bsaes_ks_cbc, x17  // region end (wipe bound)' . "\n" . '        mov     x17, fil_bsaes_ks_cbc       // conversion cursor = region base' . "\n" . '' . "\n" . '        // populate the key schedule' . "\n" . '        mov     x9, x3                      // pass key' . "\n" . '        mov     x10, x15                    // pass # of rounds' . "\n" . '        bl      _bsaes_key_convert' . "\n" . '        ldr     q6,  [fil_bsaes_ks_cbc]' . "\n" . '        str     q15, [x17]                  // save last round key' . "\n" . '        eor     v6.16b, v6.16b, v7.16b      // fix up round 0 key (by XORing with 0x63)' . "\n" . '        str     q6, [fil_bsaes_ks_cbc]')],
-+    [('        mov     x9, sp                      // pass the key'),
-+     ('        mov     x9, fil_bsaes_ks_cbc        // pass the key')],
-+    [('        stp     x1, x4, [sp, #-32]!' . "\n" . '        str     x14, [sp, #16]' . "\n" . '        mov     v8.16b, v15.16b' . "\n" . '        mov     v15.16b, v0.16b' . "\n" . '        mov     x2, x3' . "\n" . '        bl      AES_decrypt' . "\n" . '        ldr     x14, [sp, #16]' . "\n" . '        ldp     x1, x4, [sp], #32' . "\n" . '        ldr     q0, [x1]                    // load result'),
-+     ('        mov     v8.16b, v15.16b' . "\n" . '        mov     v15.16b, v0.16b' . "\n" . '        mov     x2, x3' . "\n" . '        bl      AES_decrypt' . "\n" . '        ldr     q0, [x1]                    // load result')],
-+    [('.Lcbc_dec_bzero:// wipe key schedule [if any]' . "\n" . '        stp     q0, q1, [sp], #32' . "\n" . '        cmp     sp, x14' . "\n" . '        bne     .Lcbc_dec_bzero'),
-+     ('        add     x16, fil_bsaes_ks_cbc, #0   // wipe cursor = region base' . "\n" . '.Lcbc_dec_bzero:// wipe key schedule [if any]' . "\n" . '        stp     q0, q1, [x16], #32' . "\n" . '        cmp     x16, x19' . "\n" . '        bne     .Lcbc_dec_bzero')],
-+    [('        mov     x14, sp' . "\n" . '' . "\n" . '        // allocate the key schedule on the stack' . "\n" . '        add     x17, sp, #96' . "\n" . '        sub     x17, x17, x15, lsl #7       // 128 bytes per inner round key, less 96 bytes' . "\n" . '' . "\n" . '        // populate the key schedule' . "\n" . '        mov     x9, x3                      // pass key' . "\n" . '        mov     x10, x15                    // pass # of rounds' . "\n" . '        mov     sp, x17                     // sp is sp' . "\n" . '        bl      _bsaes_key_convert' . "\n" . '        eor     v7.16b, v7.16b, v15.16b     // fix up last round key' . "\n" . '        str     q7, [x17]                   // save last round key' . "\n" . '' . "\n" . '        ldr     q0, [x4]                    // load counter' . "\n" . '        add     x13, x11, #.LREVM0SR-.LM0_bigendian' . "\n" . '        ldr     q4, [sp]                    // load round0 key'),
-+     ('        lsl     x17, x15, #7                // 128 bytes per inner round key' . "\n" . '        sub     x17, x17, #96               // size of bit-sliced key schedule' . "\n" . '        .alloca x17, #16, fil_bsaes_ks_ctr' . "\n" . '        add     x19, fil_bsaes_ks_ctr, x17  // region end (wipe bound)' . "\n" . '        mov     x17, fil_bsaes_ks_ctr       // conversion cursor = region base' . "\n" . '' . "\n" . '        // populate the key schedule' . "\n" . '        mov     x9, x3                      // pass key' . "\n" . '        mov     x10, x15                    // pass # of rounds' . "\n" . '        bl      _bsaes_key_convert' . "\n" . '        eor     v7.16b, v7.16b, v15.16b     // fix up last round key' . "\n" . '        str     q7, [x17]                   // save last round key' . "\n" . '' . "\n" . '        ldr     q0, [x4]                    // load counter' . "\n" . '        add     x13, x11, #.LREVM0SR-.LM0_bigendian' . "\n" . '        ldr     q4, [fil_bsaes_ks_ctr]      // load round0 key')],
-+    [('        str     q4, [sp]                    // save adjusted round0 key'),
-+     ('        str     q4, [fil_bsaes_ks_ctr]      // save adjusted round0 key')],
-+    [('        add     x9, sp, #0x10               // pass next round key' . "\n" . '        add     v2.4s, v15.4s, v12.4s       // +2' . "\n" . '        ldr     q9, [x13]                   // .LREVM0SR' . "\n" . '        ldr     q8, [sp]                    // load round0 key'),
-+     ('        add     x9, fil_bsaes_ks_ctr, #0x10 // pass next round key' . "\n" . '        add     v2.4s, v15.4s, v12.4s       // +2' . "\n" . '        ldr     q9, [x13]                   // .LREVM0SR' . "\n" . '        ldr     q8, [fil_bsaes_ks_ctr]      // load round0 key')],
-+    [('.Lctr_enc_bzero: // wipe key schedule [if any]' . "\n" . '        stp     q0, q1, [sp], #32' . "\n" . '        cmp     sp, x14' . "\n" . '        bne     .Lctr_enc_bzero'),
-+     ('        add     x16, fil_bsaes_ks_ctr, #0   // wipe cursor = region base' . "\n" . '.Lctr_enc_bzero: // wipe key schedule [if any]' . "\n" . '        stp     q0, q1, [x16], #32' . "\n" . '        cmp     x16, x19' . "\n" . '        bne     .Lctr_enc_bzero')],
-+    [('        str     q1, [sp, #80]               // copy counter value' . "\n" . '' . "\n" . '.Lctr_enc_short_loop:' . "\n" . '        add     x0, sp, #80                 // input counter value' . "\n" . '        add     x1, sp, #64                 // output on the stack' . "\n" . '        mov     x2, x22                     // key' . "\n" . '' . "\n" . '        bl      AES_encrypt' . "\n" . '' . "\n" . '        ldr     q0, [x19], #16              // load input' . "\n" . '        ldr     q1, [sp, #64]               // load encrypted counter' . "\n" . '        add     x23, x23, #1'),
-+     ('        .alloca #32, #16, fil_bsaes_io_ctr' . "\n" . '        str     q1, [fil_bsaes_io_ctr, #16] // copy counter value' . "\n" . '' . "\n" . '.Lctr_enc_short_loop:' . "\n" . '        add     x0, fil_bsaes_io_ctr, #16   // input counter value' . "\n" . '        mov     x1, fil_bsaes_io_ctr        // output on the stack' . "\n" . '        mov     x2, x22                     // key' . "\n" . '' . "\n" . '        bl      AES_encrypt' . "\n" . '' . "\n" . '        ldr     q0, [x19], #16              // load input' . "\n" . '        ldr     q1, [fil_bsaes_io_ctr]      // load encrypted counter' . "\n" . '        add     x23, x23, #1')],
-+    [('        rev     w0, w23' . "\n" . '        str     w0, [sp, #80+12]            // next counter value'),
-+     ('        rev     w0, w23' . "\n" . '        str     w0, [fil_bsaes_io_ctr, #28] // next counter value')],
-+    [('        str     w23, [sp, #80+12]           // next counter value'),
-+     ('        str     w23, [fil_bsaes_io_ctr, #28] // next counter value')],
-+    [('        movi    v0.16b, #0' . "\n" . '        movi    v1.16b, #0' . "\n" . '        stp     q0, q1, [sp, #64]'),
-+     ('        movi    v0.16b, #0' . "\n" . '        movi    v1.16b, #0' . "\n" . '        stp     q0, q1, [fil_bsaes_io_ctr]')],
-+    [('        mov     x19, sp' . "\n" . '        mov     x20, x0' . "\n" . '        mov     x21, x1' . "\n" . '        mov     x22, x2' . "\n" . '        mov     x23, x3' . "\n" . '' . "\n" . '        // generate initial tweak' . "\n" . '        sub     sp, sp, #16' . "\n" . '        mov     x0, x5                      // iv[]' . "\n" . '        mov     x1, sp' . "\n" . '        mov     x2, x4                      // key2' . "\n" . '        bl      AES_encrypt' . "\n" . '        ldr     q11, [sp], #16' . "\n" . '' . "\n" . '        ldr     w1, [x23, #240]             // get # of rounds' . "\n" . '        // allocate the key schedule on the stack' . "\n" . '        add     x17, sp, #96' . "\n" . '        sub     x17, x17, x1, lsl #7        // 128 bytes per inner round key, less 96 bytes' . "\n" . '' . "\n" . '        // populate the key schedule' . "\n" . '        mov     x9, x23                     // pass key' . "\n" . '        mov     x10, x1                     // pass # of rounds' . "\n" . '        mov     sp, x17' . "\n" . '        bl      _bsaes_key_convert'),
-+     ('        .alloca #64, #16, fil_bsaes_twk         // the tweak chain (4x16; upstream x19+16)' . "\n" . '        .alloca #16, #16, fil_bsaes_tweak       // the initial tweak buffer' . "\n" . '        .alloca #16, #16, fil_bsaes_blk         // the short-block scratch (enc_1/steal)' . "\n" . '        mov     x20, x0' . "\n" . '        mov     x21, x1' . "\n" . '        mov     x22, x2' . "\n" . '        mov     x23, x3' . "\n" . '' . "\n" . '        // generate initial tweak' . "\n" . '        mov     x0, x5                      // iv[]' . "\n" . '        mov     x1, fil_bsaes_tweak' . "\n" . '        mov     x2, x4                      // key2' . "\n" . '        bl      AES_encrypt' . "\n" . '        ldr     q11, [fil_bsaes_tweak]' . "\n" . '' . "\n" . '        ldr     w1, [x23, #240]             // get # of rounds' . "\n" . '        lsl     x17, x1, #7                 // 128 bytes per inner round key' . "\n" . '        sub     x17, x17, #96               // size of bit-sliced key schedule' . "\n" . '        .alloca x17, #16, fil_bsaes_ks' . "\n" . '        add     x19, fil_bsaes_ks, x17      // region end (wipe bound)' . "\n" . '' . "\n" . '        // populate the key schedule' . "\n" . '        mov     x9, x23                     // pass key' . "\n" . '        mov     x10, x1                     // pass # of rounds' . "\n" . '        mov     x17, fil_bsaes_ks           // conversion cursor = region base' . "\n" . '        bl      _bsaes_key_convert')],
-+    [('        ldr     q6,  [sp]' . "\n" . '        str     q15, [x17]                  // save last round key' . "\n" . '        eor     v6.16b, v6.16b, v7.16b      // fix up round 0 key (by XORing with 0x63)' . "\n" . '        str     q6, [sp]'),
-+     ('        ldr     q6,  [fil_bsaes_ks]' . "\n" . '        str     q15, [x17]                  // save last round key' . "\n" . '        eor     v6.16b, v6.16b, v7.16b      // fix up round 0 key (by XORing with 0x63)' . "\n" . '        str     q6, [fil_bsaes_ks]')],
-+    [('        mov     x9, sp                      // pass key schedule'),
-+     ('        mov     x9, fil_bsaes_ks            // pass key schedule')],
-+    [('        add     x2, x19, #16'),
-+     ('        add     x2, fil_bsaes_twk, #0')],
-+    [('        add     x0, x19, #16'),
-+     ('        add     x0, fil_bsaes_twk, #0')],
-+    [('        sub     x0, sp, #16' . "\n" . '        sub     x1, sp, #16'),
-+     ('        mov     x0, fil_bsaes_blk' . "\n" . '        mov     x1, fil_bsaes_blk')],
-+    [('        str     q0, [sp, #-16]!'),
-+     ('        str     q0, [fil_bsaes_blk]')],
-+    [('        mov     x0, sp' . "\n" . '        mov     x1, sp'),
-+     ('        mov     x0, fil_bsaes_blk' . "\n" . '        mov     x1, fil_bsaes_blk')],
-+    [('        ldr     q0, [sp], #16'),
-+     ('        ldr     q0, [fil_bsaes_blk]')],
-+    [('        bl      AES_encrypt'),
-+     ('        bl      AES_encrypt      ;! void(ptr,ptr,ptr)')],
-+    [('        bl      AES_decrypt'),
-+     ('        bl      AES_decrypt      ;! void(ptr,ptr,ptr)')],
-+    [('.Lxts_enc_bzero: // wipe key schedule' . "\n" . '        stp     q0, q1, [sp], #32' . "\n" . '        cmp     sp, x19' . "\n" . '        bne     .Lxts_enc_bzero'),
-+     ('        add     x16, fil_bsaes_ks, #0       // wipe cursor = region base' . "\n" . '.Lxts_enc_bzero: // wipe key schedule' . "\n" . '        stp     q0, q1, [x16], #32' . "\n" . '        cmp     x16, x19' . "\n" . '        bne     .Lxts_enc_bzero')],
-+    [('.Lxts_dec_bzero: // wipe key schedule' . "\n" . '        stp     q0, q1, [sp], #32' . "\n" . '        cmp     sp, x19' . "\n" . '        bne     .Lxts_dec_bzero'),
-+     ('        add     x16, fil_bsaes_ks, #0       // wipe cursor = region base' . "\n" . '.Lxts_dec_bzero: // wipe key schedule' . "\n" . '        stp     q0, q1, [x16], #32' . "\n" . '        cmp     x16, x19' . "\n" . '        bne     .Lxts_dec_bzero')],
-+    [('.align  5' . "\n" . '.Lxts_magic:' . "\n" . '.quad   1, 0x87, 0x4000000000000000, 0x4000000000000000'),
-+     ('.section       .rodata' . "\n" . '.align  5' . "\n" . '.Lxts_magic:' . "\n" . '.quad   1, 0x87, 0x4000000000000000, 0x4000000000000000' . "\n" . '.previous')],
-+    [('        ldr     q8, .Lxts_magic'),
-+     ('        adrp    x16, .Lxts_magic' . "\n" . '        add     x16, x16, #:lo12:.Lxts_magic' . "\n" . '        ldr     q8, [x16]')],
-+    [('        ldr     q6, .Lxts_magic+16'),
-+     ('        adrp    x16, .Lxts_magic' . "\n" . '        add     x16, x16, #:lo12:.Lxts_magic' . "\n" . '        ldr     q6, [x16, #16]')],
-+    [('        ldr     q9, .Lxts_magic+16'),
-+     ('        adrp    x16, .Lxts_magic' . "\n" . '        add     x16, x16, #:lo12:.Lxts_magic' . "\n" . '        ldr     q9, [x16, #16]')],
-+  );
-+  for my $t (@T) {
-+    my ($o, $n) = @$t;
-+    my $c = () = $code =~ /\Q$o\E/g;
-+    die "bsaes-armv8.pl: SARCASM substitution found $c (expected >=1) occurrences" if $c == 0;
-+    $code =~ s/\Q$o\E/$n/g;
-+  }
++#     adrp/add pairs (same-file rodata is collected; literal pools are not);
++#   - the AES_* calls inside the constructed regions spell their prototypes
++#     directly (the region text is final, so no later site re-annotates it).
++# the cross-function `b AES_cbc_encrypt` tail branch gains its C prototype (the
++# sarcasm cross-function-jump machinery handles the branch itself)
++my $B_CBC_TAIL = '        b       AES_cbc_encrypt';
++my $S_CBC_TAIL = '        b       AES_cbc_encrypt      ;! void(ptr,ptr,size_t,ptr,ptr,int)';
++# the cbc key-schedule region below sp becomes a GC .alloca region (cursor x17, wipe bound x19)
++my $B_KS_CBC = '        mov     x14, sp' . "\n" . '' . "\n" . '        // allocate the key schedule on the stack' . "\n" . '        add     x17, sp, #96' . "\n" . '        sub     x17, x17, x15, lsl #7       // 128 bytes per inner round key, less 96 bytes' . "\n" . '' . "\n" . '        // populate the key schedule' . "\n" . '        mov     x9, x3                      // pass key' . "\n" . '        mov     x10, x15                    // pass # of rounds' . "\n" . '        mov     sp, x17                     // sp is sp' . "\n" . '        bl      _bsaes_key_convert' . "\n" . '        ldr     q6,  [sp]' . "\n" . '        str     q15, [x17]                  // save last round key' . "\n" . '        eor     v6.16b, v6.16b, v7.16b      // fix up round 0 key (by XORing with 0x63)' . "\n" . '        str     q6, [sp]';
++my $S_KS_CBC = '        lsl     x17, x15, #7                // 128 bytes per inner round key' . "\n" . '        sub     x17, x17, #96               // size of bit-sliced key schedule' . "\n" . '        .alloca x17, #16, fil_bsaes_ks_cbc' . "\n" . '        add     x19, fil_bsaes_ks_cbc, x17  // region end (wipe bound)' . "\n" . '        mov     x17, fil_bsaes_ks_cbc       // conversion cursor = region base' . "\n" . '' . "\n" . '        // populate the key schedule' . "\n" . '        mov     x9, x3                      // pass key' . "\n" . '        mov     x10, x15                    // pass # of rounds' . "\n" . '        bl      _bsaes_key_convert' . "\n" . '        ldr     q6,  [fil_bsaes_ks_cbc]' . "\n" . '        str     q15, [x17]                  // save last round key' . "\n" . '        eor     v6.16b, v6.16b, v7.16b      // fix up round 0 key (by XORing with 0x63)' . "\n" . '        str     q6, [fil_bsaes_ks_cbc]';
++# the cbc conversion's `mov x9, sp // pass the key` reads the region
++my $B_CBC_PASSKEY = '        mov     x9, sp                      // pass the key';
++my $S_CBC_PASSKEY = '        mov     x9, fil_bsaes_ks_cbc        // pass the key';
++# the one-block AES_decrypt park below sp is dropped (the call marshalling spills/reloads the live webs)
++my $B_CBC_DECRYPT_PARK = '        stp     x1, x4, [sp, #-32]!' . "\n" . '        str     x14, [sp, #16]' . "\n" . '        mov     v8.16b, v15.16b' . "\n" . '        mov     v15.16b, v0.16b' . "\n" . '        mov     x2, x3' . "\n" . '        bl      AES_decrypt' . "\n" . '        ldr     x14, [sp, #16]' . "\n" . '        ldp     x1, x4, [sp], #32' . "\n" . '        ldr     q0, [x1]                    // load result';
++my $S_CBC_DECRYPT_PARK = '        mov     v8.16b, v15.16b' . "\n" . '        mov     v15.16b, v0.16b' . "\n" . '        mov     x2, x3' . "\n" . '        bl      AES_decrypt      ;! void(ptr,ptr,ptr)' . "\n" . '        ldr     q0, [x1]                    // load result';
++# the cbc wipe loop walks the region with a register cursor
++my $B_CBC_WIPE = '.Lcbc_dec_bzero:// wipe key schedule [if any]' . "\n" . '        stp     q0, q1, [sp], #32' . "\n" . '        cmp     sp, x14' . "\n" . '        bne     .Lcbc_dec_bzero';
++my $S_CBC_WIPE = '        add     x16, fil_bsaes_ks_cbc, #0   // wipe cursor = region base' . "\n" . '.Lcbc_dec_bzero:// wipe key schedule [if any]' . "\n" . '        stp     q0, q1, [x16], #32' . "\n" . '        cmp     x16, x19' . "\n" . '        bne     .Lcbc_dec_bzero';
++# the ctr key-schedule region below sp becomes a GC .alloca region
++my $B_CTR_KS = '        mov     x14, sp' . "\n" . '' . "\n" . '        // allocate the key schedule on the stack' . "\n" . '        add     x17, sp, #96' . "\n" . '        sub     x17, x17, x15, lsl #7       // 128 bytes per inner round key, less 96 bytes' . "\n" . '' . "\n" . '        // populate the key schedule' . "\n" . '        mov     x9, x3                      // pass key' . "\n" . '        mov     x10, x15                    // pass # of rounds' . "\n" . '        mov     sp, x17                     // sp is sp' . "\n" . '        bl      _bsaes_key_convert' . "\n" . '        eor     v7.16b, v7.16b, v15.16b     // fix up last round key' . "\n" . '        str     q7, [x17]                   // save last round key' . "\n" . '' . "\n" . '        ldr     q0, [x4]                    // load counter' . "\n" . '        add     x13, x11, #.LREVM0SR-.LM0_bigendian' . "\n" . '        ldr     q4, [sp]                    // load round0 key';
++my $S_CTR_KS = '        lsl     x17, x15, #7                // 128 bytes per inner round key' . "\n" . '        sub     x17, x17, #96               // size of bit-sliced key schedule' . "\n" . '        .alloca x17, #16, fil_bsaes_ks_ctr' . "\n" . '        add     x19, fil_bsaes_ks_ctr, x17  // region end (wipe bound)' . "\n" . '        mov     x17, fil_bsaes_ks_ctr       // conversion cursor = region base' . "\n" . '' . "\n" . '        // populate the key schedule' . "\n" . '        mov     x9, x3                      // pass key' . "\n" . '        mov     x10, x15                    // pass # of rounds' . "\n" . '        bl      _bsaes_key_convert' . "\n" . '        eor     v7.16b, v7.16b, v15.16b     // fix up last round key' . "\n" . '        str     q7, [x17]                   // save last round key' . "\n" . '' . "\n" . '        ldr     q0, [x4]                    // load counter' . "\n" . '        add     x13, x11, #.LREVM0SR-.LM0_bigendian' . "\n" . '        ldr     q4, [fil_bsaes_ks_ctr]      // load round0 key';
++# the ctr adjusted-round0-key store reads the region
++my $B_CTR_SAVE0 = '        str     q4, [sp]                    // save adjusted round0 key';
++my $S_CTR_SAVE0 = '        str     q4, [fil_bsaes_ks_ctr]      // save adjusted round0 key';
++# the ctr next-round-key / round0-key loads read the region
++my $B_CTR_NEXTRK = '        add     x9, sp, #0x10               // pass next round key' . "\n" . '        add     v2.4s, v15.4s, v12.4s       // +2' . "\n" . '        ldr     q9, [x13]                   // .LREVM0SR' . "\n" . '        ldr     q8, [sp]                    // load round0 key';
++my $S_CTR_NEXTRK = '        add     x9, fil_bsaes_ks_ctr, #0x10 // pass next round key' . "\n" . '        add     v2.4s, v15.4s, v12.4s       // +2' . "\n" . '        ldr     q9, [x13]                   // .LREVM0SR' . "\n" . '        ldr     q8, [fil_bsaes_ks_ctr]      // load round0 key';
++# the ctr wipe loop walks the region with a register cursor
++my $B_CTR_WIPE = '.Lctr_enc_bzero: // wipe key schedule [if any]' . "\n" . '        stp     q0, q1, [sp], #32' . "\n" . '        cmp     sp, x14' . "\n" . '        bne     .Lctr_enc_bzero';
++my $S_CTR_WIPE = '        add     x16, fil_bsaes_ks_ctr, #0   // wipe cursor = region base' . "\n" . '.Lctr_enc_bzero: // wipe key schedule [if any]' . "\n" . '        stp     q0, q1, [x16], #32' . "\n" . '        cmp     x16, x19' . "\n" . '        bne     .Lctr_enc_bzero';
++# the ctr32 short fallback's counter/output frame slots become a GC .alloca region
++my $B_CTR_SHORT_IO = '        str     q1, [sp, #80]               // copy counter value' . "\n" . '' . "\n" . '.Lctr_enc_short_loop:' . "\n" . '        add     x0, sp, #80                 // input counter value' . "\n" . '        add     x1, sp, #64                 // output on the stack' . "\n" . '        mov     x2, x22                     // key' . "\n" . '' . "\n" . '        bl      AES_encrypt' . "\n" . '' . "\n" . '        ldr     q0, [x19], #16              // load input' . "\n" . '        ldr     q1, [sp, #64]               // load encrypted counter' . "\n" . '        add     x23, x23, #1';
++my $S_CTR_SHORT_IO = '        .alloca #32, #16, fil_bsaes_io_ctr' . "\n" . '        str     q1, [fil_bsaes_io_ctr, #16] // copy counter value' . "\n" . '' . "\n" . '.Lctr_enc_short_loop:' . "\n" . '        add     x0, fil_bsaes_io_ctr, #16   // input counter value' . "\n" . '        mov     x1, fil_bsaes_io_ctr        // output on the stack' . "\n" . '        mov     x2, x22                     // key' . "\n" . '' . "\n" . '        bl      AES_encrypt      ;! void(ptr,ptr,ptr)' . "\n" . '' . "\n" . '        ldr     q0, [x19], #16              // load input' . "\n" . '        ldr     q1, [fil_bsaes_io_ctr]      // load encrypted counter' . "\n" . '        add     x23, x23, #1';
++# the short fallback's next-counter store reads the region
++my $B_CTR_NEXTCTR = '        rev     w0, w23' . "\n" . '        str     w0, [sp, #80+12]            // next counter value';
++my $S_CTR_NEXTCTR = '        rev     w0, w23' . "\n" . '        str     w0, [fil_bsaes_io_ctr, #28] // next counter value';
++# the second spelling of the next-counter store reads the region
++my $B_CTR_NEXTCTR2 = '        str     w23, [sp, #80+12]           // next counter value';
++my $S_CTR_NEXTCTR2 = '        str     w23, [fil_bsaes_io_ctr, #28] // next counter value';
++# the short fallback's zeroed output slots move into the region
++my $B_CTR_ZEROIO = '        movi    v0.16b, #0' . "\n" . '        movi    v1.16b, #0' . "\n" . '        stp     q0, q1, [sp, #64]';
++my $S_CTR_ZEROIO = '        movi    v0.16b, #0' . "\n" . '        movi    v1.16b, #0' . "\n" . '        stp     q0, q1, [fil_bsaes_io_ctr]';
++# the xts entry (parked x19, sp-moving tweak, sp-moving key schedule) becomes .alloca regions + register state
++my $B_XTS_HEAD = '        mov     x19, sp' . "\n" . '        mov     x20, x0' . "\n" . '        mov     x21, x1' . "\n" . '        mov     x22, x2' . "\n" . '        mov     x23, x3' . "\n" . '' . "\n" . '        // generate initial tweak' . "\n" . '        sub     sp, sp, #16' . "\n" . '        mov     x0, x5                      // iv[]' . "\n" . '        mov     x1, sp' . "\n" . '        mov     x2, x4                      // key2' . "\n" . '        bl      AES_encrypt' . "\n" . '        ldr     q11, [sp], #16' . "\n" . '' . "\n" . '        ldr     w1, [x23, #240]             // get # of rounds' . "\n" . '        // allocate the key schedule on the stack' . "\n" . '        add     x17, sp, #96' . "\n" . '        sub     x17, x17, x1, lsl #7        // 128 bytes per inner round key, less 96 bytes' . "\n" . '' . "\n" . '        // populate the key schedule' . "\n" . '        mov     x9, x23                     // pass key' . "\n" . '        mov     x10, x1                     // pass # of rounds' . "\n" . '        mov     sp, x17' . "\n" . '        bl      _bsaes_key_convert';
++my $S_XTS_HEAD = '        .alloca #64, #16, fil_bsaes_twk         // the tweak chain (4x16; upstream x19+16)' . "\n" . '        .alloca #16, #16, fil_bsaes_tweak       // the initial tweak buffer' . "\n" . '        .alloca #16, #16, fil_bsaes_blk         // the short-block scratch (enc_1/steal)' . "\n" . '        mov     x20, x0' . "\n" . '        mov     x21, x1' . "\n" . '        mov     x22, x2' . "\n" . '        mov     x23, x3' . "\n" . '' . "\n" . '        // generate initial tweak' . "\n" . '        mov     x0, x5                      // iv[]' . "\n" . '        mov     x1, fil_bsaes_tweak' . "\n" . '        mov     x2, x4                      // key2' . "\n" . '        bl      AES_encrypt      ;! void(ptr,ptr,ptr)' . "\n" . '        ldr     q11, [fil_bsaes_tweak]' . "\n" . '' . "\n" . '        ldr     w1, [x23, #240]             // get # of rounds' . "\n" . '        lsl     x17, x1, #7                 // 128 bytes per inner round key' . "\n" . '        sub     x17, x17, #96               // size of bit-sliced key schedule' . "\n" . '        .alloca x17, #16, fil_bsaes_ks' . "\n" . '        add     x19, fil_bsaes_ks, x17      // region end (wipe bound)' . "\n" . '' . "\n" . '        // populate the key schedule' . "\n" . '        mov     x9, x23                     // pass key' . "\n" . '        mov     x10, x1                     // pass # of rounds' . "\n" . '        mov     x17, fil_bsaes_ks           // conversion cursor = region base' . "\n" . '        bl      _bsaes_key_convert';
++# the xts key-schedule fixup stores read the region
++my $B_XTS_KS_FIXUP = '        ldr     q6,  [sp]' . "\n" . '        str     q15, [x17]                  // save last round key' . "\n" . '        eor     v6.16b, v6.16b, v7.16b      // fix up round 0 key (by XORing with 0x63)' . "\n" . '        str     q6, [sp]';
++my $S_XTS_KS_FIXUP = '        ldr     q6,  [fil_bsaes_ks]' . "\n" . '        str     q15, [x17]                  // save last round key' . "\n" . '        eor     v6.16b, v6.16b, v7.16b      // fix up round 0 key (by XORing with 0x63)' . "\n" . '        str     q6, [fil_bsaes_ks]';
++# the xts `mov x9, sp // pass key schedule` reads the region
++my $B_XTS_PASSKEY = '        mov     x9, sp                      // pass key schedule';
++my $S_XTS_PASSKEY = '        mov     x9, fil_bsaes_ks            // pass key schedule';
++# the xts tweak-chain second-half pointer becomes the region base
++my $B_XTS_TWK_X2 = '        add     x2, x19, #16';
++my $S_XTS_TWK_X2 = '        add     x2, fil_bsaes_twk, #0';
++# the xts tweak-chain first-half pointer becomes the region base
++my $B_XTS_TWK_X0 = '        add     x0, x19, #16';
++my $S_XTS_TWK_X0 = '        add     x0, fil_bsaes_twk, #0';
++# the short-block scratch below sp (enc_1/steal) becomes a GC .alloca region
++my $B_XTS_BLK_SUB = '        sub     x0, sp, #16' . "\n" . '        sub     x1, sp, #16';
++my $S_XTS_BLK_SUB = '        mov     x0, fil_bsaes_blk' . "\n" . '        mov     x1, fil_bsaes_blk';
++# the short-block store below sp writes the region
++my $B_XTS_BLK_STR = '        str     q0, [sp, #-16]!';
++my $S_XTS_BLK_STR = '        str     q0, [fil_bsaes_blk]';
++# the short-block address pair reads the region
++my $B_XTS_BLK_MOV = '        mov     x0, sp' . "\n" . '        mov     x1, sp';
++my $S_XTS_BLK_MOV = '        mov     x0, fil_bsaes_blk' . "\n" . '        mov     x1, fil_bsaes_blk';
++# the short-block reload reads the region
++my $B_XTS_BLK_LDR = '        ldr     q0, [sp], #16';
++my $S_XTS_BLK_LDR = '        ldr     q0, [fil_bsaes_blk]';
++# the extern AES_encrypt calls gain their C prototypes
++my $B_BL_ENCRYPT = '        bl      AES_encrypt';
++my $S_BL_ENCRYPT = '        bl      AES_encrypt      ;! void(ptr,ptr,ptr)';
++# the extern AES_decrypt calls gain their C prototypes
++my $B_BL_DECRYPT = '        bl      AES_decrypt';
++my $S_BL_DECRYPT = '        bl      AES_decrypt      ;! void(ptr,ptr,ptr)';
++# the xts encrypt wipe loop walks the region with a register cursor
++my $B_XTS_WIPE_ENC = '.Lxts_enc_bzero: // wipe key schedule' . "\n" . '        stp     q0, q1, [sp], #32' . "\n" . '        cmp     sp, x19' . "\n" . '        bne     .Lxts_enc_bzero';
++my $S_XTS_WIPE_ENC = '        add     x16, fil_bsaes_ks, #0       // wipe cursor = region base' . "\n" . '.Lxts_enc_bzero: // wipe key schedule' . "\n" . '        stp     q0, q1, [x16], #32' . "\n" . '        cmp     x16, x19' . "\n" . '        bne     .Lxts_enc_bzero';
++# the xts decrypt wipe loop walks the region with a register cursor
++my $B_XTS_WIPE_DEC = '.Lxts_dec_bzero: // wipe key schedule' . "\n" . '        stp     q0, q1, [sp], #32' . "\n" . '        cmp     sp, x19' . "\n" . '        bne     .Lxts_dec_bzero';
++my $S_XTS_WIPE_DEC = '        add     x16, fil_bsaes_ks, #0       // wipe cursor = region base' . "\n" . '.Lxts_dec_bzero: // wipe key schedule' . "\n" . '        stp     q0, q1, [x16], #32' . "\n" . '        cmp     x16, x19' . "\n" . '        bne     .Lxts_dec_bzero';
++# the .Lxts_magic literal pool moves to .rodata (same-file rodata is collected; literal pools are not)
++my $B_XTS_MAGIC = '.align  5' . "\n" . '.Lxts_magic:' . "\n" . '.quad   1, 0x87, 0x4000000000000000, 0x4000000000000000';
++my $S_XTS_MAGIC = '.section       .rodata' . "\n" . '.align  5' . "\n" . '.Lxts_magic:' . "\n" . '.quad   1, 0x87, 0x4000000000000000, 0x4000000000000000' . "\n" . '.previous';
++# the first .Lxts_magic literal-pool read becomes an adrp/add pair
++my $B_XTS_LDR_Q8 = '        ldr     q8, .Lxts_magic';
++my $S_XTS_LDR_Q8 = '        adrp    x16, .Lxts_magic' . "\n" . '        add     x16, x16, #:lo12:.Lxts_magic' . "\n" . '        ldr     q8, [x16]';
++# the second .Lxts_magic literal-pool read becomes an adrp/add pair
++my $B_XTS_LDR_Q6 = '        ldr     q6, .Lxts_magic+16';
++my $S_XTS_LDR_Q6 = '        adrp    x16, .Lxts_magic' . "\n" . '        add     x16, x16, #:lo12:.Lxts_magic' . "\n" . '        ldr     q6, [x16, #16]';
++# the third .Lxts_magic literal-pool read becomes an adrp/add pair
++my $B_XTS_LDR_Q9 = '        ldr     q9, .Lxts_magic+16';
++my $S_XTS_LDR_Q9 = '        adrp    x16, .Lxts_magic' . "\n" . '        add     x16, x16, #:lo12:.Lxts_magic' . "\n" . '        ldr     q9, [x16, #16]';
++my @SITES = (
++	# [$B_..., $S_..., "description", expected-occurrence-count] -- in
++	# template-application order. The count defaults to 1; anchors that
++	# legitimately occur more than once in the upstream template declare their
++	# count, and the application loop dies when any anchor's fired count
++	# disagrees (template drift detection).
++	[ $B_CBC_TAIL, $S_CBC_TAIL, "the cross-function `b AES_cbc_encrypt` tail branch gains its C prototype" ],
++	[ $B_KS_CBC, $S_KS_CBC, "the cbc key-schedule region below sp becomes a GC .alloca region (cursor x17, wipe bound x19)" ],
++	[ $B_CBC_PASSKEY, $S_CBC_PASSKEY, "the cbc conversion's `mov x9, sp // pass the key` reads the region", 2 ],
++	[ $B_CBC_DECRYPT_PARK, $S_CBC_DECRYPT_PARK, "the one-block AES_decrypt park below sp is dropped (the call marshalling spills/reloads the live webs)" ],
++	[ $B_CBC_WIPE, $S_CBC_WIPE, "the cbc wipe loop walks the region with a register cursor" ],
++	[ $B_CTR_KS, $S_CTR_KS, "the ctr key-schedule region below sp becomes a GC .alloca region" ],
++	[ $B_CTR_SAVE0, $S_CTR_SAVE0, "the ctr adjusted-round0-key store reads the region" ],
++	[ $B_CTR_NEXTRK, $S_CTR_NEXTRK, "the ctr next-round-key / round0-key loads read the region" ],
++	[ $B_CTR_WIPE, $S_CTR_WIPE, "the ctr wipe loop walks the region with a register cursor" ],
++	[ $B_CTR_SHORT_IO, $S_CTR_SHORT_IO, "the ctr32 short fallback's counter/output frame slots become a GC .alloca region" ],
++	[ $B_CTR_NEXTCTR, $S_CTR_NEXTCTR, "the short fallback's next-counter store reads the region" ],
++	[ $B_CTR_NEXTCTR2, $S_CTR_NEXTCTR2, "the second spelling of the next-counter store reads the region" ],
++	[ $B_CTR_ZEROIO, $S_CTR_ZEROIO, "the short fallback's zeroed output slots move into the region" ],
++	[ $B_XTS_HEAD, $S_XTS_HEAD, "the xts entry (parked x19, sp-moving tweak, sp-moving key schedule) becomes .alloca regions + register state", 2 ],
++	[ $B_XTS_KS_FIXUP, $S_XTS_KS_FIXUP, "the xts key-schedule fixup stores read the region" ],
++	[ $B_XTS_PASSKEY, $S_XTS_PASSKEY, "the xts `mov x9, sp // pass key schedule` reads the region", 14 ],
++	[ $B_XTS_TWK_X2, $S_XTS_TWK_X2, "the xts tweak-chain second-half pointer becomes the region base", 2 ],
++	[ $B_XTS_TWK_X0, $S_XTS_TWK_X0, "the xts tweak-chain first-half pointer becomes the region base", 16 ],
++	[ $B_XTS_BLK_SUB, $S_XTS_BLK_SUB, "the short-block scratch below sp (enc_1/steal) becomes a GC .alloca region", 2 ],
++	[ $B_XTS_BLK_STR, $S_XTS_BLK_STR, "the short-block store below sp writes the region", 5 ],
++	[ $B_XTS_BLK_MOV, $S_XTS_BLK_MOV, "the short-block address pair reads the region", 3 ],
++	[ $B_XTS_BLK_LDR, $S_XTS_BLK_LDR, "the short-block reload reads the region", 5 ],
++	[ $B_BL_ENCRYPT, $S_BL_ENCRYPT, "the extern AES_encrypt calls gain their C prototypes", 2 ],
++	[ $B_BL_DECRYPT, $S_BL_DECRYPT, "the extern AES_decrypt calls gain their C prototypes", 3 ],
++	[ $B_XTS_WIPE_ENC, $S_XTS_WIPE_ENC, "the xts encrypt wipe loop walks the region with a register cursor" ],
++	[ $B_XTS_WIPE_DEC, $S_XTS_WIPE_DEC, "the xts decrypt wipe loop walks the region with a register cursor" ],
++	[ $B_XTS_MAGIC, $S_XTS_MAGIC, "the .Lxts_magic literal pool moves to .rodata (same-file rodata is collected; literal pools are not)" ],
++	[ $B_XTS_LDR_Q8, $S_XTS_LDR_Q8, "the first .Lxts_magic literal-pool read becomes an adrp/add pair", 5 ],
++	[ $B_XTS_LDR_Q6, $S_XTS_LDR_Q6, "the second .Lxts_magic literal-pool read becomes an adrp/add pair", 2 ],
++	[ $B_XTS_LDR_Q9, $S_XTS_LDR_Q9, "the third .Lxts_magic literal-pool read becomes an adrp/add pair", 2 ],
++);
++
++my ($out, $rest) = ('', $code);
++my %FIRED;
++while (length $rest) {
++	# earliest-starting site anchor in the remaining template
++	my ($bi, $best);
++	for my $s (@SITES) {
++		my $p = index($rest, $s->[0]);
++		if ($p >= 0 && (!defined $bi || $p < $bi)) { $bi = $p; $best = $s; }
++	}
++	if (!defined $best) {
++		# no site anchor occurs anywhere further: the tail is unchanged text
++		$out .= $rest;
++		last;
++	}
++	$out .= substr($rest, 0, $bi);
++	$out .= $ENV{SARCASM} ? $best->[1] : $best->[0];
++	$rest = substr($rest, $bi + length($best->[0]));
++	++$FIRED{$best->[2]};
 +}
++# Each anchor must fire EXACTLY its declared number of times (default 1; the
++# cbc `pass the key` spelling legitimately occurs twice -- the 8-block loop
++# and the short tail both pass the converted key schedule). The earliest-first
++# loop re-scans the remaining template after every replacement, so template
++# drift that changes ANY anchor's occurrence count would otherwise be silently
++# consumed (a drifted second occurrence gets the same replacement as the first,
++# or an anchor stops matching at all). Both are hard errors here.
++for my $s (@SITES) {
++	my $expected = $s->[3] // 1;
++	my $fired = $FIRED{$s->[2]} // 0;
++	die "bsaes-armv8.pl: template anchor '$s->[2]' fired $fired times, expected $expected"
++		unless $fired == $expected;
++}
++$code = $out;
 +
  print $code;
 
  close STDOUT or die "error closing STDOUT: $!"; # enforce flush
-@@ -1025,7 +1117,7 @@
+@@ -1025,7 +1210,7 @@
  //   Output plaintext filled in
  //   Initialisation vector overwritten with last quadword of ciphertext
  //   No output registers, usual AAPCS64 register preservation
@@ -2394,7 +2450,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl b/sarcastic-openss
          AARCH64_VALID_CALL_TARGET
          cmp     x2, #128
          bhs     .Lcbc_do_bsaes
-@@ -1113,6 +1205,7 @@
+@@ -1113,6 +1298,7 @@
          blo     .Lcbc_dec_one
          ldr     q1, [x0], #16
          mov     x9, sp                      // pass the key
@@ -2402,7 +2458,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl b/sarcastic-openss
          mov     x10, x15
          beq     .Lcbc_dec_two
          ldr     q2, [x0], #16
-@@ -1278,7 +1371,7 @@
+@@ -1278,7 +1464,7 @@
  // On exit:
  //   Output text filled in
  //   No output registers, usual AAPCS64 register preservation
@@ -2411,7 +2467,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl b/sarcastic-openss
          AARCH64_VALID_CALL_TARGET
          cmp     x2, #8                      // use plain AES for
          blo     .Lctr_enc_short             // small sizes
-@@ -1484,7 +1577,7 @@
+@@ -1484,7 +1670,7 @@
  // On exit:
  //   Output ciphertext filled in
  //   No output registers, usual AAPCS64 register preservation
@@ -2420,7 +2476,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/bsaes-armv8.pl b/sarcastic-openss
          AARCH64_VALID_CALL_TARGET
          // Stack layout:
          // sp ->
-@@ -1930,7 +2023,7 @@
+@@ -1930,7 +2116,7 @@
  // On exit:
  //   Output plaintext filled in
  //   No output registers, usual AAPCS64 register preservation
@@ -3729,7 +3785,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/vpaes-armv8.pl b/sarcastic-openss
  	AARCH64_SIGN_LINK_REGISTER
  	stp	x29,x30,[sp,#-16]!
  	add	x29,sp,#0
-@@ -1128,11 +1128,39 @@
+@@ -1128,7 +1128,7 @@
  .globl	vpaes_cbc_encrypt
  .type	vpaes_cbc_encrypt,%function
  .align	4
@@ -3737,51 +3793,20 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/vpaes-armv8.pl b/sarcastic-openss
 +vpaes_cbc_encrypt:			;! void(ptr,ptr,size_t,ptr,ptr,int)
  	AARCH64_SIGN_LINK_REGISTER
  	cbz	$len, .Lcbc_abort
-+___
-+# SARCASM: the upstream dispatch tail-branches (b.eq vpaes_cbc_decrypt) into the
-+# same-file signatured function - a cross-function branch, which the sarcasm
-+# assembler cannot model yet (tailcall.luau is the x86_64 machine code today;
-+# the arm64 port is a later round). Same semantics with modeled pieces: invert
-+# the branch, CALL vpaes_cbc_decrypt with its signature (full Fil-C CC
-+# marshalling from the untouched argument webs x0-x5), then return to OUR caller
-+# through the frame-saved link register. The callee is void-returning, consumes
-+# no dispatcher results, and the branch is the last thing before the dispatcher
-+# epilogue, so caller-visible behavior is identical to the tail branch (the
-+# arm64 shape of the sha512-armv8.pl dispatcher delegation). The callee reads
-+# x0-ivec at entry exactly as the dispatcher entry unpack left them, so the
-+# callsite signature is the shared prototype. The default build keeps upstream
-+# verbatim.
-+$code.=<<___ if ($ENV{SARCASM});
  	cmp	w5, #0			// check direction
-+	b.ne	.Lsarc_cbc_enc
-+	stp	x29,x30,[sp,#-16]!
-+	add	x29,sp,#0
-+	bl	vpaes_cbc_decrypt	;! void(ptr,ptr,size_t,ptr,ptr,int)
-+	ldp	x29,x30,[sp],#16
-+	AARCH64_VALIDATE_LINK_REGISTER
-+	ret
-+.Lsarc_cbc_enc:
-+___
-+$code.=<<___ if (!$ENV{SARCASM});
-+	cmp	w5, #0			// check direction
- 	b.eq	vpaes_cbc_decrypt
-+___
-+$code.=<<___;
-
- 	stp	x29,x30,[sp,#-16]!
- 	add	x29,sp,#0
-@@ -1163,7 +1191,9 @@
+@@ -1163,7 +1163,10 @@
 
  .type	vpaes_cbc_decrypt,%function
  .align	4
 -vpaes_cbc_decrypt:
-+// entered by vpaes_cbc_encrypt's b.eq (tail-call shape; shares the
-+// vpaes_cbc_encrypt prototype)
++// entered by vpaes_cbc_encrypt's b.eq dispatch tail-branch: the sarcasm
++// tailcall B1 pass converts it to an annotated call + shared-epilogue return
++// using the shared prototype below.
 +vpaes_cbc_decrypt:			;! void(ptr,ptr,size_t,ptr,ptr,int)
  	// Not adding AARCH64_SIGN_LINK_REGISTER here because vpaes_cbc_decrypt is jumped to
  	// only from vpaes_cbc_encrypt which has already signed the return address.
  	stp	x29,x30,[sp,#-16]!
-@@ -1216,7 +1246,7 @@
+@@ -1216,7 +1219,7 @@
  .globl	vpaes_ecb_encrypt
  .type	vpaes_ecb_encrypt,%function
  .align	4
@@ -3790,7 +3815,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/vpaes-armv8.pl b/sarcastic-openss
  	AARCH64_SIGN_LINK_REGISTER
  	stp	x29,x30,[sp,#-16]!
  	add	x29,sp,#0
-@@ -1258,7 +1288,7 @@
+@@ -1258,7 +1261,7 @@
  .globl	vpaes_ecb_decrypt
  .type	vpaes_ecb_decrypt,%function
  .align	4
@@ -3850,25 +3875,7 @@ diff --git a/sarcastic-openssl4/crypto/aes/asm/vpaes-x86_64.pl b/sarcastic-opens
 diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto/arm64cpuid.pl
 --- a/sarcastic-openssl4/crypto/arm64cpuid.pl
 +++ b/sarcastic-openssl4/crypto/arm64cpuid.pl
-@@ -25,12 +25,24 @@
- #include "arm_arch.h"
-
- .text
--.arch	armv8-a+crypto
-+___
-+# SARCASM: the crypto-extension mnemonics emitted below (sm4e/sha512su0/eor3)
-+# are hand-encoded as .inst words in the default build, which bypasses the
-+# assembler's feature gating; sarcasm passes real mnemonics through to gas, so
-+# the extensions must be named. GNU as gates the SM3 instructions behind the
-+# sm4 extension (they share one feature bit). Only under SARCASM: the default
-+# build keeps upstream's .inst spellings verbatim.
-+if ($ENV{SARCASM}) {
-+  $code.=".arch\tarmv8-a+crypto+sm4+sha3\n";
-+} else {
-+  $code.=".arch\tarmv8-a+crypto\n";
-+}
-+$code.=<<___;
-
+@@ -30,7 +30,7 @@
  .align	5
  .globl	_armv7_neon_probe
  .type	_armv7_neon_probe,%function
@@ -3877,7 +3884,7 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  	AARCH64_VALID_CALL_TARGET
  	orr	v15.16b, v15.16b, v15.16b
  	ret
-@@ -38,7 +50,7 @@
+@@ -38,7 +38,7 @@
 
  .globl	_armv7_tick
  .type	_armv7_tick,%function
@@ -3886,7 +3893,7 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  	AARCH64_VALID_CALL_TARGET
  #ifdef	__APPLE__
  	mrs	x0, CNTPCT_EL0
-@@ -50,7 +62,7 @@
+@@ -50,7 +50,7 @@
 
  .globl	_armv8_aes_probe
  .type	_armv8_aes_probe,%function
@@ -3895,7 +3902,7 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  	AARCH64_VALID_CALL_TARGET
  	aese	v0.16b, v0.16b
  	ret
-@@ -58,7 +70,7 @@
+@@ -58,7 +58,7 @@
 
  .globl	_armv8_sha1_probe
  .type	_armv8_sha1_probe,%function
@@ -3904,7 +3911,7 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  	AARCH64_VALID_CALL_TARGET
  	sha1h	s0, s0
  	ret
-@@ -66,7 +78,7 @@
+@@ -66,7 +66,7 @@
 
  .globl	_armv8_sha256_probe
  .type	_armv8_sha256_probe,%function
@@ -3913,7 +3920,7 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  	AARCH64_VALID_CALL_TARGET
  	sha256su0	v0.4s, v0.4s
  	ret
-@@ -74,7 +86,7 @@
+@@ -74,7 +74,7 @@
 
  .globl	_armv8_pmull_probe
  .type	_armv8_pmull_probe,%function
@@ -3922,69 +3929,40 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  	AARCH64_VALID_CALL_TARGET
  	pmull	v0.1q, v0.1d, v0.1d
  	ret
-@@ -82,31 +94,63 @@
+@@ -82,7 +82,7 @@
 
  .globl	_armv8_sm4_probe
  .type	_armv8_sm4_probe,%function
 -_armv8_sm4_probe:
 +_armv8_sm4_probe:			;! void()
  	AARCH64_VALID_CALL_TARGET
--	.inst	0xcec08400	// sm4e	v0.4s, v0.4s
-+___
-+# SARCASM: emit the real SM4 mnemonic (see the .arch note above); the default
-+# build keeps upstream's .inst spelling verbatim.
-+if ($ENV{SARCASM}) {
-+  $code.="\tsm4e\tv0.4s, v0.4s\n";
-+} else {
-+  $code.="\t.inst\t0xcec08400\t// sm4e\tv0.4s, v0.4s\n";
-+}
-+$code.=<<___;
+ 	.inst	0xcec08400	// sm4e	v0.4s, v0.4s
  	ret
- .size	_armv8_sm4_probe,.-_armv8_sm4_probe
+@@ -90,7 +90,7 @@
 
  .globl	_armv8_sha512_probe
  .type	_armv8_sha512_probe,%function
 -_armv8_sha512_probe:
 +_armv8_sha512_probe:			;! void()
  	AARCH64_VALID_CALL_TARGET
--	.inst	0xcec08000	// sha512su0	v0.2d,v0.2d
-+___
-+# SARCASM: emit the real SHA512 mnemonic (see the .arch note above); the
-+# default build keeps upstream's .inst spelling verbatim.
-+if ($ENV{SARCASM}) {
-+  $code.="\tsha512su0\tv0.2d, v0.2d\n";
-+} else {
-+  $code.="\t.inst\t0xcec08000\t// sha512su0\tv0.2d,v0.2d\n";
-+}
-+$code.=<<___;
+ 	.inst	0xcec08000	// sha512su0	v0.2d,v0.2d
  	ret
- .size	_armv8_sha512_probe,.-_armv8_sha512_probe
+@@ -98,15 +98,21 @@
 
  .globl	_armv8_eor3_probe
  .type	_armv8_eor3_probe,%function
 -_armv8_eor3_probe:
 +_armv8_eor3_probe:			;! void()
  	AARCH64_VALID_CALL_TARGET
--	.inst	0xce010800	// eor3	v0.16b, v0.16b, v1.16b, v2.16b
-+___
-+# SARCASM: emit the real SHA3 mnemonic (see the .arch note above); the default
-+# build keeps upstream's .inst spelling verbatim.
-+if ($ENV{SARCASM}) {
-+  $code.="\teor3\tv0.16b, v0.16b, v1.16b, v2.16b\n";
-+} else {
-+  $code.="\t.inst\t0xce010800\t// eor3\tv0.16b, v0.16b, v1.16b, v2.16b\n";
-+}
-+$code.=<<___;
+ 	.inst	0xce010800	// eor3	v0.16b, v0.16b, v1.16b, v2.16b
  	ret
  .size	_armv8_eor3_probe,.-_armv8_eor3_probe
 
 +___
-+# SVE path exclusion (sanctioned): the SVE probe bodies below are SVE vector
-+# code, which sarcasm cannot model (SVE vector state is not representable).
-+# Under SARCASM the Fil-C build never advertises the SVE/SVE2 feature bits
-+# (see crypto/armcap.c's __FILC__ gate), so these probes are never called and
-+# are not emitted at all; the non-SARCASM build keeps them verbatim.
-+if (!$ENV{SARCASM}) {
++# The SVE/SVE2 probe bodies (and the vector-length helper) emit under both
++# builds: the sarcasm .inst decoder accepts the eor z0.d / xar z0.d z-ops and
++# the cntb x0 scalar form (arm64_dotinst's SVE groups), so the Fil-C build
++# probes and advertises the SVE feature bits exactly like every other build.
 +$code.=<<___;
  .globl	_armv8_sve_probe
  .type	_armv8_sve_probe,%function
@@ -3993,7 +3971,7 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  	AARCH64_VALID_CALL_TARGET
  	.inst	0x04a03000	// eor z0.d,z0.d,z0.d
  	ret
-@@ -114,7 +158,7 @@
+@@ -114,7 +120,7 @@
 
  .globl	_armv8_sve2_probe
  .type	_armv8_sve2_probe,%function
@@ -4002,7 +3980,7 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  	AARCH64_VALID_CALL_TARGET
  	.inst	0x04e03400	// xar z0.d,z0.d,z0.d
  	ret
-@@ -122,15 +166,17 @@
+@@ -122,15 +128,16 @@
 
  .globl	_armv8_sve_get_vl_bytes
  .type	_armv8_sve_get_vl_bytes,%function
@@ -4014,7 +3992,6 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  .size	_armv8_sve_get_vl_bytes,.-_armv8_sve_get_vl_bytes
 -
 +___
-+}
 +$code.=<<___;
  .globl	_armv8_cpuid_probe
  .type	_armv8_cpuid_probe,%function
@@ -4023,26 +4000,16 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  	AARCH64_VALID_CALL_TARGET
  	mrs	x0, midr_el1
  	ret
-@@ -138,16 +184,24 @@
+@@ -138,7 +145,7 @@
 
  .globl	_armv8_sm3_probe
  .type	_armv8_sm3_probe,%function
 -_armv8_sm3_probe:
 +_armv8_sm3_probe:			;! void()
  	AARCH64_VALID_CALL_TARGET
--	.inst	0xce63c004	// sm3partw1 v4.4s, v0.4s, v3.4s
-+___
-+# SARCASM: emit the real SM3 mnemonic (see the .arch note above); the default
-+# build keeps upstream's .inst spelling verbatim.
-+if ($ENV{SARCASM}) {
-+  $code.="\tsm3partw1\tv4.4s, v0.4s, v3.4s\n";
-+} else {
-+  $code.="\t.inst\t0xce63c004\t// sm3partw1 v4.4s, v0.4s, v3.4s\n";
-+}
-+$code.=<<___;
+ 	.inst	0xce63c004	// sm3partw1 v4.4s, v0.4s, v3.4s
  	ret
- .size	_armv8_sm3_probe,.-_armv8_sm3_probe
-
+@@ -147,7 +154,7 @@
  .globl	OPENSSL_cleanse
  .type	OPENSSL_cleanse,%function
  .align	5
@@ -4051,7 +4018,7 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  	AARCH64_VALID_CALL_TARGET
  	cbz	x1,.Lret	// len==0?
  	cmp	x1,#15
-@@ -179,12 +233,29 @@
+@@ -179,12 +186,29 @@
  .globl	CRYPTO_memcmp
  .type	CRYPTO_memcmp,%function
  .align	4
@@ -4082,7 +4049,7 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  	ldp	x8,x9,[x0]
  	ldp	x10,x11,[x1]
  	eor	x8,x8,x10
-@@ -212,7 +283,7 @@
+@@ -212,7 +236,7 @@
 
  .globl	_armv8_rng_probe
  .type	_armv8_rng_probe,%function
@@ -4091,7 +4058,7 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
  	AARCH64_VALID_CALL_TARGET
  	mrs	x0, s3_3_c2_c4_0	// rndr
  	mrs	x0, s3_3_c2_c4_1	// rndrrs
-@@ -232,7 +303,7 @@
+@@ -232,7 +256,7 @@
  .globl	OPENSSL_${rdop}_asm
  .type	OPENSSL_${rdop}_asm,%function
  .align	4
@@ -4103,23 +4070,30 @@ diff --git a/sarcastic-openssl4/crypto/arm64cpuid.pl b/sarcastic-openssl4/crypto
 diff --git a/sarcastic-openssl4/crypto/armcap.c b/sarcastic-openssl4/crypto/armcap.c
 --- a/sarcastic-openssl4/crypto/armcap.c
 +++ b/sarcastic-openssl4/crypto/armcap.c
-@@ -347,11 +347,26 @@
+@@ -347,11 +347,33 @@
  #endif
      }
  #ifdef __aarch64__
 +#if !defined(__FILC__)
 +    /*
-+     * SVE path exclusion (sanctioned): the Fil-C/sarcasm build (this tree is
-+     * only built by build_sarcastic_openssl4.sh with Fil-C clang, which
-+     * defines __FILC__) never advertises the SVE/SVE2 feature bits. The SVE
-+     * code paths (chacha-armv8-sve.S, poly1305-armv9-sve2.S and the SVE
-+     * probes in arm64cpuid.pl) cannot be modeled by the sarcasm assembler
-+     * (SVE vector state is not representable), so they are not built there;
-+     * see the SARCASM gates in crypto/chacha/build.info,
-+     * crypto/poly1305/build.info and crypto/arm64cpuid.pl. SVE ChaCha20 and
-+     * SVE2 Poly1305 are constant-time-equivalent to the NEON paths that
-+     * remain (this is a path exclusion, NOT a C fallback: the assembly paths
-+     * still run, just the NEON ones).
++     * SVE/SVE2 path exclusion (re-gated after runtime verification): the
++     * Fil-C/sarcasm build (this tree is only built by
++     * build_sarcastic_openssl4.sh with Fil-C clang, which defines __FILC__)
++     * does not advertise the SVE/SVE2 feature bits yet. The SVE code paths
++     * (chacha-armv8-sve.S, poly1305-armv9-sve2.S and the SVE probes in
++     * arm64cpuid.pl) are assembled by the sarcasm assembler, but forcing the
++     * bits on this machine (aarch64, VL=128) and running the real dispatchers
++     * reproduced WRONG CIPHERTEXT (ChaCha20_ctr32_sve: 15/27 RFC 7539
++     * VALUE_MISMATCHes in evpciph_chacha.txt; ~996k/1M bytes differing from
++     * the scalar path on a 1MB direct call), WRONG MACs and a filc panic
++     * (poly1305-armv9-sve2.S), and a filc panic on the NEON Poly1305 path
++     * (poly1305-armv8.S) — see filc/tests/sarcasm-dispatch-arm/main.c. The
++     * removal of this gate was requested per feedback and had to be reverted
++     * until those miscompiles are root-caused and fixed; see
++     * projects/sarcasm/DESIGN.md ("SVE/SVE2 status"). SVE ChaCha20 and SVE2
++     * Poly1305 are constant-time-equivalent to the NEON paths that remain
++     * (this is a path exclusion, NOT a C fallback: the assembly paths still
++     * run, just the NEON ones).
 +     */
      if (getauxval(OSSL_HWCAP) & OSSL_HWCAP_SVE)
          OPENSSL_armcap_P |= ARMV8_SVE;
@@ -4130,34 +4104,38 @@ diff --git a/sarcastic-openssl4/crypto/armcap.c b/sarcastic-openssl4/crypto/armc
 
      if (getauxval(OSSL_HWCAP2) & OSSL_HWCAP2_RNG)
          OPENSSL_armcap_P |= ARMV8_RNG;
-@@ -395,8 +410,10 @@
+@@ -395,8 +417,12 @@
  #endif
      }
  #ifdef __aarch64__
 +# if !defined(__FILC__)
++    /* SVE/SVE2 path exclusion (re-gated after runtime verification): see the
++     * getauxval gate above; the sarcasm-built probes also stay out. */
      OPENSSL_armcap_P |= arm_probe_for(_armv8_sve_probe, ARMV8_SVE);
      OPENSSL_armcap_P |= arm_probe_for(_armv8_sve2_probe, ARMV9_SVE2);
 +# endif
      OPENSSL_armcap_P |= arm_probe_for(_armv8_rng_probe, ARMV8_RNG);
  #endif
 
-@@ -460,6 +477,11 @@
+@@ -460,6 +486,13 @@
              || MIDR_IS_CPU_MODEL(OPENSSL_arm_midr, ARM_CPU_IMP_NVIDIA, NVIDIA_CPU_PART_OLYMPUS)))
          OPENSSL_armcap_P |= ARMV8_HAVE_SHA3_AND_WORTH_USING;
 
 +#if !defined(__FILC__)
-+    /* SVE path exclusion (sanctioned): see the ARMV8_SVE/ARMV9_SVE2 gate
-+     * above; without the SVE2 bit the SVE2 Poly1305 path is never selected
-+     * and the SVE vector-length probe (not built under sarcasm) is never
-+     * called. */
++    /*
++     * The SVE2-Poly1305 gate (re-gated after runtime verification): with the
++     * SVE2 bit set, probe the vector length. Without the SVE2 bit (always in
++     * the Fil-C build — see the gates above) this probe never runs and the
++     * SVE2 Poly1305 path is never selected; see the getauxval gate's comment.
++     */
      if (OPENSSL_armcap_P & ARMV9_SVE2) {
          uint64_t vl_bytes = _armv8_sve_get_vl_bytes();
 
-@@ -471,6 +493,7 @@
+@@ -471,6 +504,7 @@
              OPENSSL_armcap_P |= ARMV9_SVE2_POLY1305;
          }
      }
-+#endif
++#endif /* !__FILC__ */
  #endif
  }
  #endif /* _WIN32, __ARM_MAX_ARCH__ >= 7 */
@@ -4226,46 +4204,27 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	AARCH64_SIGN_LINK_REGISTER
  .Lbn_mul_mont:
  	tst	$num,#3
-@@ -86,17 +112,91 @@
+@@ -86,17 +112,43 @@
  	b.le	.Lscalar_impl
  #ifndef	__KERNEL__
  #ifndef	__AARCH64EB__
+-	adrp	x17,OPENSSL_armv8_rsa_neonized
 +___
-+if ($ENV{SARCASM}) {
-+  # SARCASM: `global ptr` materializes the extern global's flight pointer by
-+  # calling its getter (pizlonated_OPENSSL_armv8_rsa_neonized; x0=myth, x1=0 ->
-+  # x0=intval, x1=lower), seeding the adrp's destination web as a pointer; the
-+  # matching [x17, #:lo12:...] load below rides that pointer as an ordinary
-+  # checked access. The upstream dispatcher tail-branch (cbnz
-+  # bn_mul8x_mont_neon) is a cross-function branch the sarcasm assembler cannot
-+  # model yet (tailcall.luau is the x86_64 machine code today; the arm64 port
-+  # is a later round). Same semantics with modeled pieces: invert the branch,
-+  # CALL bn_mul8x_mont_neon with its signature (full Fil-C CC marshalling from
-+  # the untouched argument webs rp..num), then return to OUR caller through the
-+  # frame-saved link register; the callee is int-returning in x0 and consumes
-+  # no dispatcher results, so the caller-visible behavior is identical to the
-+  # tail branch (the arm64 shape of the sha512-armv8.pl delegation). The
-+  # default build keeps upstream verbatim.
-+  $code.=<<___;
-+	adrp	x17,OPENSSL_armv8_rsa_neonized	;! global ptr
-+	ldr	w17,[x17,#:lo12:OPENSSL_armv8_rsa_neonized]
-+	cbz	w17,.Lscalar_impl
-+	sub	sp, sp, #48
-+	str	x3, [sp, #0]			// np
-+	str	x4, [sp, #8]			// n0
-+	str	x5, [sp, #16]			// num
-+	bl	bn_mul8x_mont_neon		;! int(ptr,ptr,ptr,ptr,ptr,int)
-+	add	sp, sp, #48
-+	AARCH64_VALIDATE_LINK_REGISTER
-+	ret
-+___
-+} else {
++# SARCASM: `global ptr` materializes the extern global's flight pointer by
++# calling its getter (pizlonated_OPENSSL_armv8_rsa_neonized; x0=myth, x1=0 ->
++# x0=intval, x1=lower), seeding the adrp's destination web as a pointer; the
++# matching [x17, #:lo12:...] load below rides that pointer as an ordinary
++# checked access. The upstream dispatcher tail-branch (cbnz
++# bn_mul8x_mont_neon) is an entry-shape branch to a signatured same-file
++# function, which the shipped tailcall B1 pass converts (annotated call whose
++# argument words past the six fast-CC registers marshal from the jumper's own
++# incoming argument slots, then the shared-epilogue return), so the upstream
++# shape is kept verbatim in BOTH builds.
 +$code.=<<___;
- 	adrp	x17,OPENSSL_armv8_rsa_neonized
++	adrp	x17,OPENSSL_armv8_rsa_neonized	;! global ptr
  	ldr	w17,[x17,#:lo12:OPENSSL_armv8_rsa_neonized]
  	cbnz	w17, bn_mul8x_mont_neon
 +___
-+}
 +$code.=<<___;
  #endif
  #endif
@@ -4273,43 +4232,15 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
 +___
 +# SARCASM: the upstream .Lscalar_impl dispatch tail-branches (b.eq
 +# __bn_sqr8x_mont / b.eq __bn_mul4x_mont) into the same-file signatured
-+# variant bodies - cross-function branches the sarcasm assembler cannot model
-+# yet. Same semantics with modeled pieces: invert each branch, CALL the variant
-+# with its signature (full Fil-C CC marshalling from the untouched argument
-+# webs), and return to OUR caller through the frame-saved link register. The
-+# variants are int-returning in x0 and consume no dispatcher results; the
-+# scalar .Lmul_mont fall-through semantics are preserved by the inverted
-+# branches. The default build keeps upstream verbatim.
-+$code.=<<___ if ($ENV{SARCASM});
++# variant bodies are entry-shape branches to signatured functions, which the
++# shipped tailcall B1 pass converts (annotated calls whose stack arguments
++# marshal from the jumper's own incoming argument slots, then the
++# shared-epilogue return); the scalar .Lmul_mont fall-through semantics are
++# preserved by the conditional via blocks. The upstream shape is kept verbatim
++# in BOTH builds.
++$code.=<<___;
  .Lscalar_impl:
  	tst	$num,#7
-+	b.ne	.Lsarc_try4x
-+	// Sarcasm: the callee's fast CC takes 11 argument words (5 pointers = iv+lower
-+	// each, plus the count) - the words past the 6 CC registers travel on the stack.
-+	// The marshal sources them from the body's own outgoing band, so materialize
-+	// np.riv / n0.riv / num there (the pointer lowers ride the marshal's capability
-+	// path, which re-reads them from their GC root slots).
-+	sub	sp, sp, #48
-+	str	x3, [sp, #0]			// np
-+	str	x4, [sp, #8]			// n0
-+	str	x5, [sp, #16]			// num
-+	bl	__bn_sqr8x_mont			;! int(ptr,ptr,ptr,ptr,ptr,int)
-+	add	sp, sp, #48
-+	ret
-+.Lsarc_try4x:
-+	tst	$num,#3
-+	b.ne	.Lmul_mont
-+	sub	sp, sp, #48
-+	str	x3, [sp, #0]			// np
-+	str	x4, [sp, #8]			// n0
-+	str	x5, [sp, #16]			// num
-+	bl	__bn_mul4x_mont			;! int(ptr,ptr,ptr,ptr,ptr,int)
-+	add	sp, sp, #48
-+	ret
-+___
-+$code.=<<___ if (!$ENV{SARCASM});
-+.Lscalar_impl:
-+	tst	$num,#7
  	b.eq	__bn_sqr8x_mont
  	tst	$num,#3
  	b.eq	__bn_mul4x_mont
@@ -4318,7 +4249,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
 
  .Lmul_mont:
  	stp	x29,x30,[sp,#-64]!
-@@ -106,12 +206,36 @@
+@@ -106,12 +158,36 @@
  	stp	x23,x24,[sp,#48]
 
  	ldr	$m0,[$bp],#8		// bp[0]
@@ -4355,7 +4286,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
 
  	mul	$lo0,$hi0,$m0		// ap[0]*bp[0]
  	sub	$j,$num,#16		// j=num-2
-@@ -120,7 +244,11 @@
+@@ -120,7 +196,11 @@
  	umulh	$ahi,$aj,$m0
 
  	mul	$m1,$lo0,$n0		// "tp[0]"*n0
@@ -4367,7 +4298,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
 
  	// (*)	mul	$lo1,$hi1,$m1	// np[0]*m1
  	umulh	$hi1,$hi1,$m1
-@@ -178,8 +306,8 @@
+@@ -178,8 +258,8 @@
  .Louter:
  	ldr	$m0,[$bp],#8		// bp[i]
  	ldp	$hi0,$aj,[$ap],#16
@@ -4378,7 +4309,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
 
  	mul	$lo0,$hi0,$m0		// ap[0]*bp[i]
  	sub	$j,$num,#16		// j=num-2
-@@ -250,8 +378,8 @@
+@@ -250,8 +330,8 @@
  	// if it is, subtract the modulus. But comparison implies
  	// subtraction. So we subtract modulus, see if it borrowed,
  	// and conditionally copy original value.
@@ -4389,7 +4320,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	ldr	$nj,[$np],#8		// np[0]
  	subs	$j,$num,#8		// j=num-1 and clear borrow
  	mov	$ap,$rp
-@@ -267,8 +395,8 @@
+@@ -267,8 +347,8 @@
  	sbcs	$ovf,$ovf,xzr		// did it borrow?
  	str	$aj,[$ap],#8		// rp[num-1]
 
@@ -4400,7 +4331,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	ldr	$aj,[$rp],#8		// rp[0]
  	sub	$num,$num,#8		// num--
  	nop
-@@ -312,10 +440,54 @@
+@@ -312,10 +392,54 @@
  $code.=<<___;
  .type	bn_mul8x_mont_neon,%function
  .align	5
@@ -4456,7 +4387,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	mov	x16,sp
  	stp	d8,d9,[sp,#16]
  	stp	d10,d11,[sp,#32]
-@@ -342,6 +514,9 @@
+@@ -342,6 +466,9 @@
  	eor	@ACC[7].16b,@ACC[7].16b,@ACC[7].16b
 
  .LNEON_8n_init:
@@ -4466,7 +4397,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	st1	{@ACC[0].2d,@ACC[1].2d},[$toutptr],#32
  	subs	$inner,$inner,#8
  	st1	{@ACC[2].2d,@ACC[3].2d},[$toutptr],#32
-@@ -349,9 +524,9 @@
+@@ -349,9 +476,9 @@
  	st1	{@ACC[6].2d,@ACC[7].2d},[$toutptr],#32
  	bne	.LNEON_8n_init
 
@@ -4478,7 +4409,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	ldr	$sM0,[$n0],#4
  	mov	$outer,$num
  	b	.LNEON_8n_outer
-@@ -360,7 +535,7 @@
+@@ -360,7 +487,7 @@
  .LNEON_8n_outer:
  	ldr	$sBi,[$bptr],#4   // *b++
  	uxtl	$Bi.4s,$Bi.4h
@@ -4487,7 +4418,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	ld1	{$N0.4s,$N1.4s},[$nptr],#32
 
  	umlal	@ACC[0].2d,$Bi.2s,$A0.s[0]
-@@ -373,7 +548,7 @@
+@@ -373,7 +500,7 @@
  	umlal	@ACC[4].2d,$Bi.2s,$A1.s[0]
  	mul	$Ni.2s,$Ni.2s,$M0.2s
  	umlal	@ACC[5].2d,$Bi.2s,$A1.s[1]
@@ -4496,7 +4427,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	umlal	@ACC[6].2d,$Bi.2s,$A1.s[2]
  	uxtl	$Ni.4s,$Ni.4h
  	umlal	@ACC[7].2d,$Bi.2s,$A1.s[3]
-@@ -418,7 +593,7 @@
+@@ -418,7 +545,7 @@
  ___
  }
  $code.=<<___;
@@ -4505,7 +4436,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	umlal	@ACC[0].2d,$Ni.2s,$N0.s[0]
  	ld1	{$A0.4s,$A1.4s},[$aptr],#32
  	umlal	@ACC[1].2d,$Ni.2s,$N0.s[1]
-@@ -437,7 +612,7 @@
+@@ -437,7 +564,7 @@
  	umlal	@ACC[7].2d,$Ni.2s,$N1.s[3]
  	add	@ACC[1].2d,@ACC[1].2d,@ACC[0].2d
  	st1	{$Ni.2s},[$bnptr],#8	// put aside smashed m[8*i+$i]
@@ -4514,7 +4445,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  ___
  	push(@ACC,shift(@ACC));
  $code.=<<___;
-@@ -497,11 +672,11 @@
+@@ -497,11 +624,11 @@
  	sub	$aptr,$aptr,$num,lsl#2	// rewind
  .LInner_after_rewind$i:
  	umlal	@ACC[0].2d,$Ni.2s,$N0.s[0]
@@ -4528,7 +4459,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	umlal	@ACC[3].2d,$Ni.2s,$N0.s[3]
  	umlal	@ACC[4].2d,$Ni.2s,$N1.s[0]
  	umlal	@ACC[5].2d,$Ni.2s,$N1.s[1]
-@@ -513,7 +688,7 @@
+@@ -513,7 +640,7 @@
  ___
  	push(@ACC,shift(@ACC));
  $code.=<<___;
@@ -4537,7 +4468,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	st1	{@ACC[0].2d,@ACC[1].2d},[$toutptr],#32
  	eor	$N0.16b,$N0.16b,$N0.16b	// $N0
  	st1	{@ACC[2].2d,@ACC[3].2d},[$toutptr],#32
-@@ -532,16 +707,21 @@
+@@ -532,16 +659,21 @@
  	b	.LNEON_8n_outer
 
  .LInner_8n_jump_2steps:
@@ -4564,7 +4495,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	zip1	@ACC[0].4h,$Temp.4h,@ACC[0].4h
  	ins	$temp.d[1],$zero.d[0]
 
-@@ -587,8 +767,8 @@
+@@ -587,8 +719,8 @@
 
  	st1	{$temp.s}[0], [$toutptr],#4	// top-most bit
  	sub	$nptr,$nptr,$num,lsl#2		// rewind $nptr
@@ -4575,7 +4506,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
 
  .LNEON_sub:
  	ldp	w4,w5,[$aptr],#8
-@@ -605,11 +785,11 @@
+@@ -605,11 +737,11 @@
  	cbnz	x17,.LNEON_sub
 
  	ldr	w10, [$aptr]		// load top-most bit
@@ -4589,7 +4520,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	sub	$rptr,$rptr,x11		// rewind $rptr
  	mov	$nptr,$bptr		// second 3/4th of frame
  	sbcs	w10,w10,wzr		// result is carry flag
-@@ -649,7 +829,11 @@
+@@ -649,7 +781,11 @@
  	stp	w10,w11,[$rptr],#8
  	cbnz	x17,.LNEON_copy_n_zap
 
@@ -4601,30 +4532,20 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	ldp	d14,d15,[sp,#64]
  	ldp	d12,d13,[sp,#48]
  	ldp	d10,d11,[sp,#32]
-@@ -674,10 +858,29 @@
+@@ -674,10 +810,19 @@
  $code.=<<___;
  .type	__bn_sqr8x_mont,%function
  .align	5
 -__bn_sqr8x_mont:
 +__bn_sqr8x_mont:			;! int(ptr,ptr,ptr,ptr,ptr,int)
 +___
-+# SARCASM: the upstream ap!=bp tail-branch (b.ne __bn_mul4x_mont) is a
-+# cross-function branch; same modeled pieces: invert the branch, CALL
-+# __bn_mul4x_mont with its signature (full Fil-C CC marshalling from the
-+# untouched argument webs), and return its x0 result through the frame-saved
-+# link register. The default build keeps upstream verbatim.
-+$code.=<<___ if ($ENV{SARCASM});
++# SARCASM: the upstream ap!=bp tail-branch (b.ne __bn_mul4x_mont) is an
++# entry-shape branch to a signatured same-file function, which the shipped
++# tailcall B1 pass converts (annotated call whose stack arguments marshal from
++# the jumper's own incoming argument slots, then the shared-epilogue return),
++# so the upstream shape is kept verbatim in BOTH builds.
++$code.=<<___;
  	cmp	$ap,$bp
-+	b.eq	.Lsqr8x_mont
-+	stp	x29,x30,[sp,#-16]!
-+	bl	__bn_mul4x_mont		;! int(ptr,ptr,ptr,ptr,ptr,int)
-+	ldp	x29,x30,[sp],#16
-+	AARCH64_VALIDATE_LINK_REGISTER
-+	ret
-+.Lsqr8x_mont:
-+___
-+$code.=<<___ if (!$ENV{SARCASM});
-+	cmp	$ap,$bp
  	b.ne	__bn_mul4x_mont
  .Lsqr8x_mont:
 +___
@@ -4632,7 +4553,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	// Not adding AARCH64_SIGN_LINK_REGISTER here because __bn_sqr8x_mont is jumped to
  	// only from bn_mul_mont which has already signed the return address.
  	stp	x29,x30,[sp,#-128]!
-@@ -694,10 +897,36 @@
+@@ -694,10 +839,36 @@
  	ldp	$a4,$a5,[$ap,#8*4]
  	ldp	$a6,$a7,[$ap,#8*6]
 
@@ -4669,7 +4590,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	sub	$cnt,$num,#8*8
  	b	.Lsqr8x_zero_start
 
-@@ -725,7 +954,7 @@
+@@ -725,7 +896,7 @@
  	mov	$acc5,xzr
  	mov	$acc6,xzr
  	mov	$acc7,xzr
@@ -4678,7 +4599,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	str	$n0,[x29,#112]		// offload n0
 
  	// Multiply everything but a[i]*a[i]
-@@ -1031,10 +1260,10 @@
+@@ -1031,10 +1202,10 @@
  .Lsqr8x_outer_break:
  	// Now multiply above result by 2 and add a[n-1]*a[n-1]|...|a[0]*a[0]
  	ldp	$a1,$a3,[$t0,#8*0]	// recall that $t0 is &a[0]
@@ -4691,7 +4612,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
 
  	stp	$acc0,$acc1,[$tp,#8*0]
  	mul	$acc0,$a1,$a1
-@@ -1043,7 +1272,7 @@
+@@ -1043,7 +1214,7 @@
  	stp	$acc4,$acc5,[$tp,#8*4]
  	mul	$a2,$a3,$a3
  	stp	$acc6,$acc7,[$tp,#8*6]
@@ -4700,7 +4621,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	umulh	$a3,$a3,$a3
  	adds	$acc1,$a1,$t1,lsl#1
  	extr	$t1,$t2,$t1,#63
-@@ -1105,7 +1334,7 @@
+@@ -1105,7 +1276,7 @@
  	extr	$t3,$t0,$t3,#63
  	adcs	$acc4,$a4,$t3
  	extr	$t0,$t1,$t0,#63
@@ -4709,7 +4630,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	adcs	$acc5,$a5,$t0
  	extr	$t1,$t2,$t1,#63
  	 ldp	$a0,$a1,[$np,#8*0]
-@@ -1119,14 +1348,14 @@
+@@ -1119,14 +1290,14 @@
  	mul	$na0,$n0,$acc0		// t[0]*n0
  	ldp	$a6,$a7,[$np,#8*6]
  	add	$np_end,$np,$num
@@ -4728,7 +4649,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	mov	$cnt,#8
 
  .Lsqr8x_reduction:
-@@ -1289,7 +1518,27 @@
+@@ -1289,7 +1460,27 @@
  	ldp	$acc2,$acc3,[$rp,#8*2]
  	stp	$acc4,$acc5,[$tp,#8*4]
  	ldp	$acc4,$acc5,[$rp,#8*4]
@@ -4756,7 +4677,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	stp	$acc6,$acc7,[$tp,#8*6]
  	mov	$tp,$rp			// slide the window
  	ldp	$acc6,$acc7,[$rp,#8*6]
-@@ -1335,8 +1584,8 @@
+@@ -1335,8 +1526,8 @@
  	cbnz	$cnt,.Lsqr8x_sub
 
  	sbcs	$t2,$acc2,$a2
@@ -4767,7 +4688,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	 ldp	$a0,$a1,[$ap_end,#8*0]
  	sbcs	$t3,$acc3,$a3
  	stp	$t0,$t1,[$rp,#8*0]
-@@ -1394,21 +1643,21 @@
+@@ -1394,21 +1585,21 @@
  	subs	$a0,$acc0,$a0
  	ldr	$ap,[x29,#96]		// pull rp
  	sbcs	$a1,$acc1,$a1
@@ -4797,7 +4718,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
 
  	// $a0-7 hold result-modulus
  	csel	$a0,$acc0,$a0,lo
-@@ -1457,7 +1706,7 @@
+@@ -1457,7 +1648,7 @@
  $code.=<<___;
  .type	__bn_mul4x_mont,%function
  .align	5
@@ -4806,7 +4727,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	// Not adding AARCH64_SIGN_LINK_REGISTER here because __bn_mul4x_mont is jumped to
  	// only from bn_mul_mont (or __bn_sqr8x_mont from bn_mul_mont) which has already signed the return address.
  	stp	x29,x30,[sp,#-128]!
-@@ -1468,10 +1717,31 @@
+@@ -1468,10 +1659,31 @@
  	stp	x25,x26,[sp,#64]
  	stp	x27,x28,[sp,#80]
 
@@ -4838,7 +4759,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
 
  	add	$t0,$bp,$num
  	add	$ap_end,$ap,$num
-@@ -1490,7 +1760,7 @@
+@@ -1490,7 +1702,7 @@
  	adds	$np,$np,#8*4		// clear carry bit
  	mov	$carry,xzr
  	mov	$cnt,#0
@@ -4847,7 +4768,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
 
  .Loop_mul4x_1st_reduction:
  	mul	$t0,$a0,$bi		// lo(a[0..3]*b[0])
-@@ -1544,7 +1814,7 @@
+@@ -1544,7 +1756,7 @@
  	ldp	$a0,$a1,[$ap,#8*0]	// a[4..7]
  	ldp	$a2,$a3,[$ap,#8*2]
  	add	$ap,$ap,#8*4
@@ -4856,7 +4777,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	ldp	$m0,$m1,[$np,#8*0]	// n[4..7]
  	ldp	$m2,$m3,[$np,#8*2]
  	add	$np,$np,#8*4
-@@ -1585,7 +1855,7 @@
+@@ -1585,7 +1797,7 @@
  	adcs	$acc4,$acc4,$carry
  	umulh	$t3,$m3,$mi
  	adc	$carry,xzr,xzr
@@ -4865,7 +4786,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	str	$acc0,[$tp],#8		// result!!!
  	adds	$acc0,$acc1,$t0
  	sub	$t0,$ap_end,$ap		// done yet?
-@@ -1616,12 +1886,12 @@
+@@ -1616,12 +1828,12 @@
  	add	$ap,$t1,#8*4
 
  	stp	$acc0,$acc1,[$tp,#8*0]	// result!!!
@@ -4881,7 +4802,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	ldp	$m2,$m3,[$np,#8*2]
  	adds	$np,$np,#8*4		// clear carry bit
  	mov	$carry,xzr
-@@ -1685,7 +1955,7 @@
+@@ -1685,7 +1897,7 @@
  	adcs	$acc3,$acc3,$t3
  	//adc	$carry,$carry,xzr
 
@@ -4890,7 +4811,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	ldp	$m0,$m1,[$np,#8*0]	// n[4..7]
  	ldp	$m2,$m3,[$np,#8*2]
  	add	$np,$np,#8*4
-@@ -1726,7 +1996,7 @@
+@@ -1726,7 +1938,7 @@
  	adcs	$acc3,$acc3,$t3
  	umulh	$t3,$m3,$mi
  	adcs	$acc4,$acc4,$carry
@@ -4899,7 +4820,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	adc	$carry,xzr,xzr
  	str	$acc0,[$tp],#8		// result!!!
  	adds	$acc0,$acc1,$t0
-@@ -1766,11 +2036,11 @@
+@@ -1766,11 +1978,11 @@
  	adcs	$acc2,$acc2,xzr
  	stp	$acc0,$acc1,[$tp,#8*0]	// result!!!
  	adcs	$acc3,$acc3,xzr
@@ -4913,7 +4834,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	ldp	$m0,$m1,[$t1,#8*0]	// n[0..3]
  	ldp	$m2,$m3,[$t1,#8*2]
  	add	$np,$t1,#8*4
-@@ -1781,7 +2051,7 @@
+@@ -1781,7 +1993,7 @@
  	ldp	$a2,$a3,[$ap,#8*2]
  	adds	$ap,$ap,#8*4		// clear carry bit
  	mov	$carry,xzr
@@ -4922,7 +4843,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	b	.Loop_mul4x_reduction
 
  .align	4
-@@ -1793,7 +2063,7 @@
+@@ -1793,7 +2005,7 @@
  	mov	$rp,$t2
  	mov	$ap_end,$t2		// $rp copy
  	subs	$t0,$acc0,$m0
@@ -4931,7 +4852,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	sbcs	$t1,$acc1,$m1
  	sub	$cnt,$num,#8*4
 
-@@ -1815,8 +2085,8 @@
+@@ -1815,8 +2027,8 @@
  	cbnz	$cnt,.Lmul4x_sub
 
  	sbcs	$t2,$acc2,$m2
@@ -4942,7 +4863,7 @@ diff --git a/sarcastic-openssl4/crypto/bn/asm/armv8-mont.pl b/sarcastic-openssl4
  	 ldp	$a0,$a1,[$ap_end,#8*0]
  	sbcs	$t3,$acc3,$m3
  	stp	$t0,$t1,[$rp,#8*0]
-@@ -1868,13 +2138,13 @@
+@@ -1868,13 +2080,13 @@
  	subs	$a0,$acc0,$m0
  	ldr	x30,[x29,#8]		// pull return address
  	sbcs	$a1,$acc1,$m1
@@ -8737,6 +8658,25 @@ diff --git a/sarcastic-openssl4/crypto/camellia/asm/cmll-x86_64.pl b/sarcastic-o
  .Lcbc_abort:
  	ret
  .cfi_endproc
+diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8-sve.pl b/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8-sve.pl
+--- a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8-sve.pl
++++ b/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8-sve.pl
+@@ -748,13 +748,13 @@
+ .globl	ChaCha20_ctr32_sve
+ .type	ChaCha20_ctr32_sve,%function
+ .align	5
+-ChaCha20_ctr32_sve:
++ChaCha20_ctr32_sve:	;!	void(ptr,ptr,size_t,ptr,ptr)
+ 	AARCH64_VALID_CALL_TARGET
+ 	cntw	$veclen, ALL, MUL #1
+ 	cmp	$len,$veclen,lsl #6
+ 	b.lt	.Lreturn
+ 	mov	$sve2flag,0
+-	adrp	$tmp,OPENSSL_armcap_P
++	adrp	$tmp,OPENSSL_armcap_P	;! global ptr
+ 	ldr	$tmpw,[$tmp,#:lo12:OPENSSL_armcap_P]
+ 	tst	$tmpw,#ARMV9_SVE2
+ 	b.eq	1f
 diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl
 --- a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl
 +++ b/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl
@@ -8759,7 +8699,16 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  my @x=map("x$_",(5..17,19..21));
  my @d=map("x$_",(22..28,30));
 
-@@ -156,17 +168,83 @@
+@@ -136,8 +148,6 @@
+ #ifndef	__KERNEL__
+ .extern	OPENSSL_armcap_P
+ .hidden	OPENSSL_armcap_P
+-
+-.extern ChaCha20_ctr32_sve
+ #endif
+
+ .rodata
+@@ -156,17 +166,86 @@
  .globl	ChaCha20_ctr32_dflt
  .type	ChaCha20_ctr32_dflt,%function
  .align	5
@@ -8778,11 +8727,10 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
 +  # calling its getter (pizlonated_OPENSSL_armcap_P; x0=myth, x1=0 -> x0=intval,
 +  # x1=lower), seeding the adrp's destination web as a pointer; the matching
 +  # [x17, #:lo12:OPENSSL_armcap_P] load below rides that pointer as an ordinary
-+  # checked access. The dispatcher's b.ne .LChaCha20_neon (a cross-function
-+  # branch into the entry-adjacent alias of ChaCha20_neon) is the file's next
-+  # wall — the crossFunctionJumps arm64 port is a later round, and the scalar
-+  # tail's `add x4,sp,x2` dynamic stack address is the wall after that; this
-+  # annotation alone advances the first error past the armcap materialization.
++  # checked access. The dispatcher's b.ne .LChaCha20_neon delegation below
++  # (a call-shaped shim, not an upstream branch) keeps the armcap materialization
++  # and the NEON dispatch in one modeled block; the scalar tail's `add x4,sp,x2`
++  # dynamic stack address remains its own wall.
 +  # The default build keeps upstream verbatim.
 +  $code.=<<___;
 +	adrp	x17,OPENSSL_armcap_P	;! global ptr
@@ -8801,15 +8749,19 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  #endif
 +___
 +# SARCASM: the upstream dispatcher tail-branch (b.ne .LChaCha20_neon) into the
-+# entry-adjacent alias of ChaCha20_neon is a cross-function branch the sarcasm
-+# assembler cannot model yet (tailcall.luau is the x86_64 machine code today;
-+# the arm64 port is a later round). Same semantics with modeled pieces: invert
-+# the branch, CALL ChaCha20_neon with its signature (full Fil-C CC marshalling
++# entry-adjacent alias of ChaCha20_neon is an entry-shape branch to a
++# signatured function — the branch shape the shipped tailcall B1 pass converts
++# on the sibling files (vpaes/sha512/sha1/ghashv8/poly1305/armv8-mont dispatches
++# all run the upstream branches now). This dispatcher keeps its modeled-shim
++# treatment because the NEON record path needs the misaligned-buffer routing
++# (the alignment hunks below) and the delegation call is part of the same
++# shim block: invert the branch, route misaligned in/out buffers to the scalar
++# path, and CALL ChaCha20_neon with its signature (full Fil-C CC marshalling
 +# from the untouched argument webs x0-ctr), then return to OUR caller through
 +# the frame-saved link register. Both bodies are void(ptr,ptr,size_t,ptr,ptr)
 +# and consume no dispatcher results, so caller-visible behavior is identical to
-+# the tail branch (the arm64 shape of the sha512-armv8.pl delegation). The
-+# default build keeps upstream verbatim in the branch above.
++# the tail branch. The default build keeps upstream verbatim in the branch
++# above.
 +$code.=<<___ if ($ENV{SARCASM});
 +.Lcheck_neon:
 +___
@@ -8844,7 +8796,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
 
  .Lshort:
  	stp	x29,x30,[sp,#-96]!
-@@ -179,7 +257,7 @@
+@@ -179,7 +258,7 @@
  	stp	x23,x24,[sp,#48]
  	stp	x25,x26,[sp,#64]
  	stp	x27,x28,[sp,#80]
@@ -8853,7 +8805,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
 
  	ldp	@d[0],@d[1],[@x[0]]		// load sigma
  	ldp	@d[2],@d[3],[$key]		// load key
-@@ -243,6 +321,33 @@
+@@ -243,6 +322,33 @@
 
  	add	@x[0],@x[0],@x[1],lsl#32	// pack
  	add	@x[2],@x[2],@x[3],lsl#32
@@ -8887,7 +8839,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  	ldp	@x[1],@x[3],[$inp,#0]		// load input
  	add	@x[4],@x[4],@x[5],lsl#32
  	add	@x[6],@x[6],@x[7],lsl#32
-@@ -254,6 +359,9 @@
+@@ -254,6 +360,9 @@
  	add	@x[14],@x[14],@x[15],lsl#32
  	ldp	@x[13],@x[15],[$inp,#48]
  	add	$inp,$inp,#64
@@ -8897,7 +8849,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  #ifdef	__AARCH64EB__
  	rev	@x[0],@x[0]
  	rev	@x[2],@x[2]
-@@ -273,17 +381,41 @@
+@@ -273,17 +382,41 @@
  	eor	@x[12],@x[12],@x[13]
  	eor	@x[14],@x[14],@x[15]
 
@@ -8940,7 +8892,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  	ldp	x21,x22,[x29,#32]
  	ldp	x23,x24,[x29,#48]
  	ldp	x25,x26,[x29,#64]
-@@ -300,7 +432,7 @@
+@@ -300,7 +433,7 @@
  	sub	$out,$out,#1
  	add	$inp,$inp,$len
  	add	$out,$out,$len
@@ -8949,7 +8901,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  	neg	$len,$len
 
  	add	@x[0],@x[0],@x[1],lsl#32	// pack
-@@ -321,10 +453,10 @@
+@@ -321,10 +454,10 @@
  	rev	@x[12],@x[12]
  	rev	@x[14],@x[14]
  #endif
@@ -8964,7 +8916,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
 
  .Loop_tail:
  	ldrb	w10,[$inp,$len]
-@@ -334,13 +466,13 @@
+@@ -334,13 +467,13 @@
  	strb	w10,[$out,$len]
  	cbnz	$len,.Loop_tail
 
@@ -8983,7 +8935,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  	ldp	x21,x22,[x29,#32]
  	ldp	x23,x24,[x29,#48]
  	ldp	x25,x26,[x29,#64]
-@@ -353,14 +485,80 @@
+@@ -353,14 +486,89 @@
  .globl	ChaCha20_ctr32
  .type	ChaCha20_ctr32,%function
  .align	5
@@ -9018,18 +8970,27 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  	ldr	w17,[x17,#:lo12:OPENSSL_armcap_P]
 +___
 +}
-+# SVE path exclusion (sanctioned): the SVE dispatch below branches to
-+# ChaCha20_ctr32_sve in chacha-armv8-sve.pl, whose SVE code sarcasm cannot
-+# model (SVE vector state is not representable). Under SARCASM the Fil-C build
-+# never advertises ARMV8_SVE (see crypto/armcap.c's __FILC__ gate) and the SVE
-+# file is not built, so this dispatcher goes straight to the NEON dispatch;
-+# the non-SARCASM build keeps upstream's SVE dispatch verbatim. SVE ChaCha20
-+# is constant-time-equivalent to the NEON path that remains.
++# SVE path exclusion (re-gated after runtime verification): the SVE dispatch
++# below branches to ChaCha20_ctr32_sve in chacha-armv8-sve.pl, whose SVE code
++# assembles under sarcasm but MISCOMPILES at runtime: forcing ARMV8_SVE on
++# this machine (aarch64, VL=128) and running the real dispatcher reproduced
++# wrong ciphertext and fail-closed panics (see crypto/armcap.c's __FILC__ gate
++# and filc/tests/sarcasm-dispatch-arm). The removal of this exclusion was
++# requested per feedback and had to be reverted until the miscompile is
++# root-caused and fixed; see projects/sarcasm/DESIGN.md ("SVE/SVE2 status").
++# Under SARCASM the Fil-C build never advertises ARMV8_SVE and the SVE file is
++# not built, so this dispatcher goes straight to the NEON dispatch; the
++# non-SARCASM build keeps upstream's SVE dispatch verbatim. SVE ChaCha20 is
++# constant-time-equivalent to the NEON path that remains.
 +if ($ENV{SARCASM}) {
 +  # SARCASM: this dispatcher's upstream body branches into ChaCha20_ctr32_dflt
 +  # mid-body (b .Lcheck_neon / b .Lshort, plus cbz .Labort) to share the sibling
-+  # frame - cross-function branches the sarcasm assembler cannot model yet.
-+  # Same semantics with modeled pieces: a len==0 abort returning through the
++  # frame — mid-body shared-tail joins, which stay arm64-unmodelable (the
++  # tailcall B1 pass converts only entry-shape branches to signatured entries;
++  # the mid-body region cloning and its frame-coordinate bands are x86_64
++  # machinery, and an arm64 branch to another function's mid-body label keeps
++  # the cross-function-branch rejection). Same semantics with modeled pieces:
++  # a len==0 abort returning through the
 +  # frame-saved link register (mirrors the upstream .Labort shape), the armcap
 +  # check, and entry-level CALLS of the two siblings with their signatures
 +  # (full Fil-C CC marshalling from the untouched argument webs x0-ctr; the
@@ -9065,7 +9026,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  	tst	w17,#ARMV8_SVE
  	b.eq	.Lcheck_neon
  	stp	x29,x30,[sp,#-16]!
-@@ -383,6 +581,9 @@
+@@ -383,6 +591,9 @@
  	ret
  #endif
  	b	.Lshort
@@ -9075,7 +9036,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  .size	ChaCha20_ctr32,.-ChaCha20_ctr32
  ___
 
-@@ -470,7 +671,7 @@
+@@ -470,7 +681,7 @@
  #endif
  .type	ChaCha20_neon,%function
  .align	5
@@ -9084,7 +9045,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  	AARCH64_SIGN_LINK_REGISTER
  .LChaCha20_neon:
  	stp	x29,x30,[sp,#-96]!
-@@ -483,10 +684,30 @@
+@@ -483,10 +694,30 @@
  	stp	x23,x24,[sp,#48]
  	stp	x25,x26,[sp,#64]
  	stp	x27,x28,[sp,#80]
@@ -9115,7 +9076,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
 
  	ldp	@d[0],@d[1],[@x[0]]		// load sigma
  	ld1	{@K[0]},[@x[0]],#16
-@@ -495,7 +716,7 @@
+@@ -495,7 +726,7 @@
  	ld1	{@K[1],@K[2]},[$key]
  	ldp	@d[6],@d[7],[$ctr]		// load counter
  	ld1	{@K[3]},[$ctr]
@@ -9124,7 +9085,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  	ld1	{$CTR,$ROT24},[@x[0]]
  #ifdef	__AARCH64EB__
  	rev64	@K[0],@K[0]
-@@ -698,10 +919,10 @@
+@@ -698,10 +929,10 @@
 
  	b.hi	.Loop_outer_neon
 
@@ -9137,7 +9098,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  	ldp	x21,x22,[x29,#32]
  	ldp	x23,x24,[x29,#48]
  	ldp	x25,x26,[x29,#64]
-@@ -713,9 +934,26 @@
+@@ -713,9 +944,26 @@
  .align	4
  .Ltail_neon:
  	add	$len,$len,#320
@@ -9165,7 +9126,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
 
  	add	@x[0],@x[0],@x[1],lsl#32	// pack
  	add	@x[2],@x[2],@x[3],lsl#32
-@@ -809,13 +1047,56 @@
+@@ -809,13 +1057,56 @@
  	add	$xd0,$xd3,@K[3]
  	sub	$len,$len,#64
 
@@ -9224,7 +9185,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  	neg	$len,$len
 
  .Loop_tail_neon:
-@@ -826,14 +1107,14 @@
+@@ -826,14 +1117,14 @@
  	strb	w10,[$out,$len]
  	cbnz	$len,.Loop_tail_neon
 
@@ -9244,7 +9205,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  	ldp	x21,x22,[x29,#32]
  	ldp	x23,x24,[x29,#48]
  	ldp	x25,x26,[x29,#64]
-@@ -880,10 +1161,16 @@
+@@ -880,10 +1171,16 @@
  	);
  }
 
@@ -9262,7 +9223,7 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-armv8.pl b/sarcastic-op
  	AARCH64_SIGN_LINK_REGISTER
  	stp	x29,x30,[sp,#-96]!
  	add	x29,sp,#0
-@@ -1313,6 +1600,7 @@
+@@ -1313,6 +1610,7 @@
  	ret
  .size	ChaCha20_512_neon,.-ChaCha20_512_neon
  ___
@@ -9532,17 +9493,19 @@ diff --git a/sarcastic-openssl4/crypto/chacha/asm/chacha-x86_64.pl b/sarcastic-o
 diff --git a/sarcastic-openssl4/crypto/chacha/build.info b/sarcastic-openssl4/crypto/chacha/build.info
 --- a/sarcastic-openssl4/crypto/chacha/build.info
 +++ b/sarcastic-openssl4/crypto/chacha/build.info
-@@ -10,7 +10,13 @@
+@@ -10,7 +10,15 @@
    $CHACHAASM_s390x=chacha-s390x.S
 
    $CHACHAASM_armv4=chacha-armv4.S
 -  $CHACHAASM_aarch64=chacha-armv8.S chacha-armv8-sve.S
-+  # SVE path exclusion (sanctioned): chacha-armv8-sve.pl's SVE code cannot be
-+  # modeled by sarcasm (SVE vector state is not representable), and under
-+  # SARCASM the Fil-C build never advertises ARMV8_SVE (see crypto/armcap.c's
-+  # __FILC__ gate), so the SVE file is not built and chacha-armv8.pl's
-+  # dispatcher does not reference it. SVE ChaCha20 is constant-time-equivalent
-+  # to the NEON path that remains; the non-SARCASM build keeps it.
++  # SVE path exclusion (re-gated after runtime verification): chacha-armv8-sve.pl's
++  # SVE code assembles under sarcasm, but forcing ARMV8_SVE on this machine
++  # (aarch64, VL=128) and running the real dispatcher reproduced wrong
++  # ciphertext and fail-closed panics (see crypto/armcap.c's __FILC__ gate and
++  # filc/tests/sarcasm-dispatch-arm), so under SARCASM the SVE file is not
++  # built and chacha-armv8.pl's dispatcher does not reference it. SVE ChaCha20
++  # is constant-time-equivalent to the NEON path that remains; the non-SARCASM
++  # build keeps it.
 +  $CHACHAASM_aarch64=chacha-armv8.S{- $ENV{SARCASM} ? "" : " chacha-armv8-sve.S" -}
 
    $CHACHAASM_loongarch64=chacha-loongarch64.S
@@ -13180,7 +13143,7 @@ diff --git a/sarcastic-openssl4/crypto/modes/asm/ghashv8-armx.pl b/sarcastic-ope
  ___
  $code.=<<___	if ($flavour =~ /64/);
  	AARCH64_VALID_CALL_TARGET
-@@ -364,13 +366,36 @@
+@@ -364,8 +366,15 @@
  .global	gcm_ghash_v8
  .type	gcm_ghash_v8,%function
  .align	4
@@ -13189,37 +13152,15 @@ diff --git a/sarcastic-openssl4/crypto/modes/asm/ghashv8-armx.pl b/sarcastic-ope
 +//                    size_t len) (include/crypto/aes_platform.h)
 +gcm_ghash_v8:				;! void(ptr,ptr,ptr,size_t)
  ___
--$code.=<<___	if ($flavour =~ /64/);
-+$code.=<<___	if ($flavour =~ /64/ && !$ENV{SARCASM});
++# SARCASM: the upstream dispatch tail-branch (b.hs .Lgcm_ghash_v8_4x) into the
++# entry-adjacent alias of gcm_ghash_v8_4x is an entry-shape branch to a
++# signatured function, which the shipped tailcall B1 pass converts (call +
++# shared-epilogue return), so the upstream shape is kept verbatim in BOTH
++# builds.
+ $code.=<<___	if ($flavour =~ /64/);
  	AARCH64_VALID_CALL_TARGET
  	cmp		$len,#64
- 	b.hs		.Lgcm_ghash_v8_4x
- ___
-+# SARCASM: the upstream dispatch tail-branches (b.hs .Lgcm_ghash_v8_4x) into the
-+# entry-adjacent alias of gcm_ghash_v8_4x — a cross-function branch, which the
-+# sarcasm assembler cannot model yet (tailcall.luau is the x86_64 machine code
-+# today; the arm64 port is a later round). Same semantics with modeled pieces:
-+# invert the branch, CALL gcm_ghash_v8_4x with its signature (full Fil-C CC
-+# marshalling from the untouched argument webs x0-x3), then return to OUR caller
-+# through the frame-saved link register. Both bodies are frameless leafs that
-+# return void and consume no results, so caller-visible behavior is identical to
-+# the tail branch (the arm64 shape of the sha512-armv8.pl dispatcher delegation).
-+# The default build keeps upstream verbatim in the if-branch above.
-+$code.=<<___	if ($flavour =~ /64/ && $ENV{SARCASM});
-+	AARCH64_VALID_CALL_TARGET
-+	cmp		$len,#64
-+	b.lo		.Lsarc_1x
-+	stp		x29,x30,[sp,#-16]!
-+	add		x29,sp,#0
-+	bl		gcm_ghash_v8_4x		;! void(ptr,ptr,ptr,size_t)
-+	ldp		x29,x30,[sp],#16
-+	ret
-+.Lsarc_1x:
-+___
- $code.=<<___		if ($flavour !~ /64/);
- 	vstmdb		sp!,{d8-d15}		@ 32-bit ABI says so
- ___
-@@ -526,7 +551,9 @@
+@@ -526,7 +535,9 @@
  $code.=<<___;
  .type	gcm_ghash_v8_4x,%function
  .align	4
@@ -13475,8 +13416,12 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
  $code.=<<___;
  #include "arm_arch.h"
 
-@@ -73,7 +97,8 @@
+@@ -69,11 +93,10 @@
+ .globl	poly1305_emit
+ .hidden	poly1305_emit
 
+-.extern poly1305_blocks_sve2
+-
  .type	poly1305_init,%function
  .align	5
 -poly1305_init:
@@ -13485,7 +13430,7 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
  	AARCH64_VALID_CALL_TARGET
  	cmp	$inp,xzr
  	stp	xzr,xzr,[$ctx]		// zero hash value
-@@ -82,10 +107,12 @@
+@@ -82,10 +105,12 @@
  	csel	x0,xzr,x0,eq
  	b.eq	.Lno_key
 
@@ -13500,55 +13445,79 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
  	mov	$s1,#0xfffffffc0fffffff
  	movk	$s1,#0x0fff,lsl#48
  #ifdef	__AARCH64EB__
-@@ -99,6 +126,24 @@
+@@ -97,8 +122,39 @@
+ 	and	$r1,$r1,$s1		// &=0ffffffc0ffffffc
+ 	stp	$r0,$r1,[$ctx,#32]	// save key value
 
++___
++if (!$ENV{SARCASM}) {
++  $code.=<<___;
  	tst	w17,#ARMV7_NEON
 
 +___
++}
 +if ($ENV{SARCASM}) {
 +  # SARCASM: the function-pointer address formations become `#! funcref`
 +  # pairs (the adrp carries the annotation; the flight pointer materializes
 +  # through the function-object symbol and the pair's add is rewritten to
 +  # match). The default build keeps upstream verbatim.
++  #
++  # NEON path exclusion (re-gated after runtime verification): the NEON
++  # Poly1305 body assembles under sarcasm but MISCOMPUTES at runtime —
++  # forcing ARMV7_NEON and running the real EVP MAC dispatcher reproduced
++  # wrong MACs (4/27 TAG_VALUE_MISMATCHes in evpmac_poly1305.txt; the
++  # round-3 SVE2-override flag-save also corrupted the stored NEON function
++  # pointer into a filc panic — see filc/tests/sarcasm-dispatch-arm). The
++  # removal of this exclusion was requested per feedback and had to be
++  # reverted until the miscompile is root-caused and fixed; see
++  # projects/sarcasm/DESIGN.md ("SVE/SVE2 status"). The generic (scalar)
++  # Poly1305 assembly path is constant-time-equivalent to the NEON path.
++  # Only the generic pointers are materialized below and no csel runs; the
++  # default build keeps upstream verbatim.
 +  $code.=<<___;
 +	adrp	$d0,poly1305_blocks		;! funcref
 +	add	$d0,$d0,#:lo12:.Lpoly1305_blocks
-+	adrp	$r0,poly1305_blocks_neon	;! funcref
-+	add	$r0,$r0,#:lo12:.Lpoly1305_blocks_neon
 +	adrp	$d1,poly1305_emit		;! funcref
 +	add	$d1,$d1,#:lo12:.Lpoly1305_emit
-+	adrp	$r1,poly1305_emit_neon		;! funcref
-+	add	$r1,$r1,#:lo12:.Lpoly1305_emit_neon
 +___
 +} else {
 +  $code.=<<___;
  	adrp	$d0,poly1305_blocks
  	add	$d0,$d0,#:lo12:.Lpoly1305_blocks
  	adrp	$r0,poly1305_blocks_neon
-@@ -107,9 +152,22 @@
+@@ -107,9 +163,31 @@
  	add	$d1,$d1,#:lo12:.Lpoly1305_emit
  	adrp	$r1,poly1305_emit_neon
  	add	$r1,$r1,#:lo12:.Lpoly1305_emit_neon
 +___
 +}
 +$code.=<<___;
++___
++if (!$ENV{SARCASM}) {
++  $code.=<<___;
 
  	csel	$d0,$d0,$r0,eq
  	csel	$d1,$d1,$r1,eq
 +___
-+# SVE path exclusion (sanctioned): the override below swaps in the SVE2
-+# poly1305_blocks_sve2 from poly1305-armv9-sve2.pl, whose SVE code sarcasm
-+# cannot model (SVE vector state is not representable). Under SARCASM the
-+# Fil-C build never advertises ARMV9_SVE2_POLY1305 (see crypto/armcap.c's
-+# __FILC__ gate) and the SVE file is not built, so poly1305_init returns the
-+# NEON/generic pointers; the non-SARCASM build keeps upstream's override
++}
++# SVE path exclusion (re-gated after runtime verification): the override below
++# swaps in the SVE2 poly1305_blocks_sve2 from poly1305-armv9-sve2.pl, whose SVE
++# code assembles under sarcasm but MISCOMPILES at runtime: forcing
++# ARMV9_SVE2_POLY1305 on this machine (aarch64, VL=128) and running the real
++# dispatcher reproduced wrong MACs and a filc panic (see crypto/armcap.c's
++# __FILC__ gate and filc/tests/sarcasm-dispatch-arm). The removal of this
++# exclusion was requested per feedback and had to be reverted until the
++# miscompile is root-caused and fixed; see projects/sarcasm/DESIGN.md
++# ("SVE/SVE2 status"). Under SARCASM the Fil-C build never advertises
++# ARMV9_SVE2_POLY1305 and the SVE file is not built, so poly1305_init returns
++# the generic pointers; the non-SARCASM build keeps upstream's override
 +# verbatim. SVE2 Poly1305 is constant-time-equivalent to the NEON path.
 +if (!$ENV{SARCASM}) {
 +  $code.=<<___;
 
  	tst	w17, #ARMV9_SVE2_POLY1305
 
-@@ -117,11 +175,28 @@
+@@ -117,11 +195,28 @@
  	add	$r0,$r0,#:lo12:poly1305_blocks_sve2
 
  	csel	$d0,$d0,$r0,eq
@@ -13577,7 +13546,7 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
  #endif
 
  	mov	x0,#1
-@@ -131,7 +206,9 @@
+@@ -131,7 +226,9 @@
 
  .type	poly1305_blocks,%function
  .align	5
@@ -13588,7 +13557,7 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
  .Lpoly1305_blocks:
  	// The symbol .Lpoly1305_blocks is not a .globl symbol
  	// but a pointer to it is returned by poly1305_init
-@@ -147,7 +224,9 @@
+@@ -147,7 +244,9 @@
 
  .align	5
  .Loop:
@@ -13599,7 +13568,7 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
  	sub	$len,$len,#16
  #ifdef	__AARCH64EB__
  	rev	$t0,$t0
-@@ -199,14 +278,17 @@
+@@ -199,14 +298,17 @@
 
  .type	poly1305_emit,%function
  .align	5
@@ -13619,7 +13588,7 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
 
  	adds	$d0,$h0,#5		// compare to modulus
  	adcs	$d1,$h1,xzr
-@@ -227,7 +309,24 @@
+@@ -227,7 +329,24 @@
  	rev	$h0,$h0			// flip output bytes
  	rev	$h1,$h1
  #endif
@@ -13644,7 +13613,7 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
 
  	ret
  .size	poly1305_emit,.-poly1305_emit
-@@ -309,7 +408,7 @@
+@@ -309,7 +428,7 @@
 
  .type	poly1305_blocks_neon,%function
  .align	5
@@ -13653,48 +13622,23 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
  .Lpoly1305_blocks_neon:
  	// The symbol .Lpoly1305_blocks_neon is not a .globl symbol
  	// but a pointer to it is returned by poly1305_init
-@@ -317,8 +416,40 @@
+@@ -317,6 +436,15 @@
  	ldr	$is_base2_26,[$ctx,#24]
  	cmp	$len,#128
  	b.hs	.Lblocks_neon
 +___
-+if ($ENV{SARCASM}) {
-+  # SARCASM: the cross-function dispatch tail-branch (cbz to the scalar
-+  # poly1305_blocks) is not modeled; the same semantics as an inverted branch
-+  # into a full-CC CALL of the scalar body with its signature, returning
-+  # through the frame-saved link register (the armv8-mont delegation shape).
-+  # The default build keeps upstream verbatim.  NOTE: upstream's dispatch
-+  # falls into .Lblocks_neon when $is_base2_26 is set (the NEON body handles
-+  # BOTH state representations; only the base-2^64 state may take the scalar
-+  # body) — the shim must preserve that, or a NEON-path state (stored base
-+  # 2^26 with the flag set) would be consumed by the scalar body as base 2^64.
-+  $code.=<<___;
-+	cbz	$is_base2_26,.Lsarc_to_scalar
-+	b	.Lblocks_neon
-+___
-+} else {
-+  $code.=<<___;
++# SARCASM: the cross-function dispatch tail-branch (cbz to the scalar
++# poly1305_blocks) is an entry-shape branch to a signatured same-file
++# function, which the shipped tailcall B1 pass converts (conditional via
++# block, annotated call, shared-epilogue return). NOTE: upstream's dispatch
++# falls into .Lblocks_neon when $is_base2_26 is set (the NEON body handles
++# BOTH state representations; only the base-2^64 state may take the scalar
++# body) — the conditional conversion preserves exactly that split.
++$code.=<<___;
  	cbz	$is_base2_26,.Lpoly1305_blocks
-+___
-+}
-+$code.=<<___;
 
-+___
-+if ($ENV{SARCASM}) {
-+  $code.=<<___;
-+.Lsarc_to_scalar:
-+	stp	x29,x30,[sp,#-16]!
-+	bl	poly1305_blocks		;! void(ptr,ptr,size_t,unsigned)
-+	ldp	x29,x30,[sp],#16
-+	AARCH64_VALIDATE_LINK_REGISTER
-+	ret
-+___
-+}
-+$code.=<<___;
  .Lblocks_neon:
- 	AARCH64_SIGN_LINK_REGISTER
- 	stp	x29,x30,[sp,#-80]!
-@@ -347,7 +478,9 @@
+@@ -347,7 +475,9 @@
  	adds	$h1,$h1,x14,lsl#40
  	adc	$d2,$h2,xzr		// can be partially reduced...
 
@@ -13705,7 +13649,7 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
  	sub	$len,$len,#16
  	add	$s1,$r1,$r1,lsr#2	// s1 = r1 + (r1 >> 2)
 
-@@ -401,7 +534,9 @@
+@@ -401,7 +531,9 @@
  	tst	$len,#31
  	b.eq	.Linit_neon
 
@@ -13716,7 +13660,7 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
  	sub	$len,$len,#16
  	add	$s1,$r1,$r1,lsr#2	// s1 = r1 + (r1 >> 2)
  #ifdef	__AARCH64EB__
-@@ -485,8 +620,10 @@
+@@ -485,8 +617,10 @@
  	fmov	${H4},x14
 
  .Ldo_neon:
@@ -13729,7 +13673,7 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
 
  	lsl	$padbit,$padbit,#24
  	add	x15,$ctx,#48
-@@ -520,8 +657,10 @@
+@@ -520,8 +654,10 @@
  	fmov	$IN23_3,x10
  	fmov	$IN23_4,x12
 
@@ -13742,35 +13686,39 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
 
  	ld1	{$R0,$R1,$S1,$R2},[x15],#64
  	ld1	{$S2,$R3,$S3,$R4},[x15],#64
-@@ -584,9 +723,10 @@
+@@ -584,9 +720,13 @@
  	csel	$in2,$zeros,$in2,lo
  	umull	$ACC3,$IN23_0,${R3}[2]
  	umull	$ACC2,$IN23_0,${R2}[2]
 -	 ldp	x8,x12,[$in2],#16	// inp[2:3] (or zero)
--	umull	$ACC1,$IN23_0,${R1}[2]
--	 ldp	x9,x13,[$in2],#48
 +___
 + $code.=sarc_input_ldp("x8","x12",$in2,16);	# inp[2:3] (or zero)
++ $code.=<<___;
+ 	umull	$ACC1,$IN23_0,${R1}[2]
+-	 ldp	x9,x13,[$in2],#48
++___
 + $code.=sarc_input_ldp("x9","x13",$in2,48);
 + $code.=<<___;
  	umull	$ACC0,$IN23_0,${R0}[2]
  #ifdef	__AARCH64EB__
  	 rev	x8,x8
-@@ -647,9 +787,10 @@
+@@ -647,9 +787,13 @@
  	add	$IN01_0,$IN01_0,$H0
  	 fmov	$IN23_4,x12
  	umlal	$ACC3,$IN01_2,${R1}[0]
 -	 ldp	x8,x12,[$inp],#16	// inp[0:1]
--	umlal	$ACC0,$IN01_2,${S3}[0]
--	 ldp	x9,x13,[$inp],#48
 +___
 + $code.=sarc_input_ldp("x8","x12",$inp,16);	# inp[0:1]
++ $code.=<<___;
+ 	umlal	$ACC0,$IN01_2,${S3}[0]
+-	 ldp	x9,x13,[$inp],#48
++___
 + $code.=sarc_input_ldp("x9","x13",$inp,48);
 + $code.=<<___;
  	umlal	$ACC4,$IN01_2,${R2}[0]
  	umlal	$ACC1,$IN01_2,${S4}[0]
  	umlal	$ACC2,$IN01_2,${R0}[0]
-@@ -898,13 +1039,34 @@
+@@ -898,13 +1042,25 @@
 
  .type	poly1305_emit_neon,%function
  .align	5
@@ -13782,31 +13730,22 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
  	AARCH64_VALID_CALL_TARGET
  	ldr	$is_base2_26,[$ctx,#24]
 +___
-+if ($ENV{SARCASM}) {
-+  # SARCASM: the cross-function dispatch tail-branch (cbz to the scalar
-+  # poly1305_emit) becomes an inverted branch into a full-CC CALL + ret (the
-+  # armv8-mont delegation shape).  The shim label sits AFTER the NEON emit
-+  # body: upstream's dispatch enters the NEON emit body when $is_base2_26 is
-+  # set (the NEON emit reads the base-2^26 state the NEON blocks path stored)
-+  # and only takes the scalar poly1305_emit for a base-2^64 state — placing
-+  # the shim between the dispatch and the body left the NEON emit unreachable
-+  # and fed the scalar emit a base-2^26 state.  The default build keeps
-+  # upstream verbatim.
-+  $code.=<<___;
-+	cbz	$is_base2_26,.Lsarc_to_emit
-+
-+.Lblocks_neon_emit:
-+___
-+} else {
-+  $code.=<<___;
++# SARCASM: the cross-function dispatch tail-branch (cbz to the scalar
++# poly1305_emit) is an entry-shape branch to a signatured same-file function,
++# which the shipped tailcall B1 pass converts (conditional via block,
++# annotated call, shared-epilogue return). Upstream's dispatch enters the NEON
++# emit body when $is_base2_26 is set (the NEON emit reads the base-2^26 state
++# the NEON blocks path stored) and only takes the scalar poly1305_emit for a
++# base-2^64 state — the conditional conversion preserves exactly that split,
++# and the fall-through still reaches the NEON emit body below.
++$code.=<<___;
  	cbz	$is_base2_26,poly1305_emit
 +___
-+}
 +$code.=<<___;
 
  	ldp	w10,w11,[$ctx]		// load hash value base 2^26
  	ldp	w12,w13,[$ctx,#8]
-@@ -919,7 +1081,9 @@
+@@ -919,7 +1075,9 @@
  	adds	$h1,$h1,x14,lsl#40
  	adc	$h2,$h2,xzr		// can be partially reduced...
 
@@ -13817,7 +13756,7 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
 
  	and	$d0,$h2,#-4		// ... so reduce
  	add	$d0,$d0,$h2,lsr#2
-@@ -947,9 +1111,36 @@
+@@ -947,9 +1105,26 @@
  	rev	$h0,$h0			// flip output bytes
  	rev	$h1,$h1
  #endif
@@ -13840,20 +13779,117 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv8.pl b/sarcasti
 
  	ret
 +___
-+if ($ENV{SARCASM}) {
-+  $code.=<<___;
-+.Lsarc_to_emit:
-+	stp	x29,x30,[sp,#-16]!
-+	bl	poly1305_emit		;! void(ptr,ptr,ptr)
-+	ldp	x29,x30,[sp],#16
-+	AARCH64_VALIDATE_LINK_REGISTER
-+	ret
-+___
-+}
 +$code.=<<___;
  .size	poly1305_emit_neon,.-poly1305_emit_neon
 
  .rodata
+diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv9-sve2.pl b/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv9-sve2.pl
+--- a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv9-sve2.pl
++++ b/sarcastic-openssl4/crypto/poly1305/asm/poly1305-armv9-sve2.pl
+@@ -307,10 +307,23 @@
+ .hidden	poly1305_blocks_sve2
+ .type	poly1305_blocks_sve2,%function
+ .align	5
+-poly1305_blocks_sve2:
++poly1305_blocks_sve2:	;!	void(ptr,ptr,size_t,unsigned)
+ .Lpoly1305_blocks_sve2:
+ 	AARCH64_VALID_CALL_TARGET
+ 	ldr	$is_base2_26,[$ctx,#24]
++___
++# Fil-C/sarcasm: the upstream scratch pair below pushes/pops [sp,#-16]! /
++# [sp],#16 mid-body -- a sp-moving frame shape sarcasm cannot model outside
++# the callee-saved prologue/epilogue forms. Under SARCASM the pair rides a
++# modeled .alloca region instead (same 16 bytes, same order, sp untouched);
++# the default build keeps upstream verbatim. The .alloca runs at entry so the
++# region exists on every path that reaches either push.
++if ($ENV{SARCASM}) {
++$code.=<<___;
++	.alloca	#16,#16,fil_sve2bk	// scratch pair base -> pseudo register; sp untouched
++___
++}
++$code.=<<___;
+ 	// Estimate vector width and branch to scalar if input too short
+ 	cntd	$vl					// vector width in 64-bit lanes (vl)
+ 	lsl	$vl0,$vl,#4				// vl * 16 (bytes per vector input blocks) 
+@@ -345,7 +358,17 @@
+ 	and	$vl4,$len,$vl0			// $len % (vl * 16) -> scalar remainder
+ 	cbz	$vl4,.Leven_sve2		// If no scalar "head", proceed to VLA
+ 	add	$vl3,$inp,$vl4			// Pointer to the start of the VLA data
++___
++if ($ENV{SARCASM}) {
++$code.=<<___;
++	stp	$vl2,$vl3,[fil_sve2bk]	// Backup VLA length and ptr
++___
++} else {
++$code.=<<___;
+ 	stp	$vl2,$vl3,[sp,#-16]!	// Backup VLA length and ptr
++___
++}
++$code.=<<___;
+ 	mov	$len,$vl4				// So that scalar part knows it's length
+
+ 	add	$h0,x10,x11,lsl#26		// base 2^26 -> base 2^64
+@@ -367,8 +390,18 @@
+ 	stp	$h0,$h1,[$ctx]			// store hash value base 2^64
+ 	str	$h2,[$ctx,#16]
+
+-	bl	poly1305_blocks			// Calculate the scalar "head"
++	bl	poly1305_blocks			;! void(ptr,ptr,size_t,unsigned)	// Calculate the scalar "head"
++___
++if ($ENV{SARCASM}) {
++$code.=<<___;
++	ldp	$len,$inp,[fil_sve2bk]	// Recover updated length and input ptr
++___
++} else {
++$code.=<<___;
+ 	ldp	$len,$inp,[sp],#16		// Recover updated length and input ptr
++___
++}
++$code.=<<___;
+ 	ldr	x30,[sp,#8]
+
+ 	cbz	$padbit,.Lzero_padbit_sve2	// hash already stored in poly1305_blocks
+@@ -403,10 +436,30 @@
+ 	and	$vl4,$len,$vl0			// $len % (vl * 16) -> scalar remainder
+ 	cbz	$vl4,.Linit_sve2		// If no scalar "head", proceed to VLA
+ 	add	$vl3,$inp,$vl4			// Pointer to the start of the VLA data
++___
++if ($ENV{SARCASM}) {
++$code.=<<___;
++	stp	$vl2,$vl3,[fil_sve2bk]	// Backup VLA length and ptr
++___
++} else {
++$code.=<<___;
+ 	stp	$vl2,$vl3,[sp,#-16]!	// Backup VLA length and ptr
++___
++}
++$code.=<<___;
+ 	mov	$len,$vl4				// So that scalar part knows it's length
+-	bl	poly1305_blocks			// Calculate the scalar "head"
++	bl	poly1305_blocks			;! void(ptr,ptr,size_t,unsigned)	// Calculate the scalar "head"
++___
++if ($ENV{SARCASM}) {
++$code.=<<___;
++	ldp	$len,$inp,[fil_sve2bk]	// Recover updated length and input ptr
++___
++} else {
++$code.=<<___;
+ 	ldp	$len,$inp,[sp],#16		// Recover updated length and input ptr
++___
++}
++$code.=<<___;
+
+ .Linit_sve2:
+ 	// Calculating and storing r-powers (powers of a key).
+@@ -1064,7 +1117,7 @@
+ 	ret
+
+ .Lshort_blocks:
+-	b	poly1305_blocks
++	b	poly1305_blocks			;! void(ptr,ptr,size_t,unsigned)	// tail-call the scalar path
+
+ .size	poly1305_blocks_sve2,.-poly1305_blocks_sve2
+ ___
 diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-x86_64.pl b/sarcastic-openssl4/crypto/poly1305/asm/poly1305-x86_64.pl
 --- a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-x86_64.pl
 +++ b/sarcastic-openssl4/crypto/poly1305/asm/poly1305-x86_64.pl
@@ -14140,18 +14176,19 @@ diff --git a/sarcastic-openssl4/crypto/poly1305/asm/poly1305-x86_64.pl b/sarcast
 diff --git a/sarcastic-openssl4/crypto/poly1305/build.info b/sarcastic-openssl4/crypto/poly1305/build.info
 --- a/sarcastic-openssl4/crypto/poly1305/build.info
 +++ b/sarcastic-openssl4/crypto/poly1305/build.info
-@@ -14,7 +14,14 @@
+@@ -14,7 +14,15 @@
    $POLY1305ASM_s390x=poly1305-s390x.S
 
    $POLY1305ASM_armv4=poly1305-armv4.S
 -  $POLY1305ASM_aarch64=poly1305-armv8.S poly1305-armv9-sve2.S
-+  # SVE path exclusion (sanctioned): poly1305-armv9-sve2.pl's SVE code cannot
-+  # be modeled by sarcasm (SVE vector state is not representable), and under
-+  # SARCASM the Fil-C build never advertises ARMV9_SVE2_POLY1305 (see
-+  # crypto/armcap.c's __FILC__ gate), so the SVE file is not built and
-+  # poly1305-armv8.pl's poly1305_init does not reference it. SVE2 Poly1305 is
-+  # constant-time-equivalent to the NEON path that remains; the non-SARCASM
-+  # build keeps it.
++  # SVE path exclusion (re-gated after runtime verification): poly1305-armv9-sve2.pl's
++  # SVE code assembles under sarcasm, but forcing ARMV9_SVE2_POLY1305 on this
++  # machine (aarch64, VL=128) and running the real dispatcher reproduced wrong
++  # MACs and a filc panic (see crypto/armcap.c's __FILC__ gate and
++  # filc/tests/sarcasm-dispatch-arm), so under SARCASM the SVE2 file is not
++  # built and poly1305-armv8.pl's poly1305_init does not reference it. SVE2
++  # Poly1305 is constant-time-equivalent to the NEON path that remains; the
++  # non-SARCASM build keeps it.
 +  $POLY1305ASM_aarch64=poly1305-armv8.S{- $ENV{SARCASM} ? "" : " poly1305-armv9-sve2.S" -}
 
    $POLY1305ASM_ppc32=poly1305_ppc.c poly1305-ppc.s poly1305-ppcfp.s
@@ -14432,24 +14469,16 @@ diff --git a/sarcastic-openssl4/crypto/rc4/asm/rc4-x86_64.pl b/sarcastic-openssl
 diff --git a/sarcastic-openssl4/crypto/sha/asm/keccak1600-armv8.pl b/sarcastic-openssl4/crypto/sha/asm/keccak1600-armv8.pl
 --- a/sarcastic-openssl4/crypto/sha/asm/keccak1600-armv8.pl
 +++ b/sarcastic-openssl4/crypto/sha/asm/keccak1600-armv8.pl
-@@ -81,6 +81,16 @@
+@@ -81,6 +81,8 @@
 
  $code.=<<___;
  #include "arm_arch.h"
 +___
-+# SARCASM: the SHA3-extension mnemonics emitted below (eor3/rax1/xar/bcax) are
-+# hand-encoded as .inst words in the default build, which bypasses the
-+# assembler's feature gating; sarcasm passes real mnemonics through to gas, so
-+# the extensions must be named. Only under SARCASM: the default build keeps
-+# upstream's .inst spellings verbatim.
-+if ($ENV{SARCASM}) {
-+  $code.=".arch\tarmv8-a+crypto+sha3\n";
-+}
 +$code.=<<___;
 
  .rodata
 
-@@ -366,7 +376,9 @@
+@@ -366,7 +368,9 @@
  .globl	SHA3_absorb
  .type	SHA3_absorb,%function
  .align	5
@@ -14460,7 +14489,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/keccak1600-armv8.pl b/sarcastic-o
  	AARCH64_SIGN_LINK_REGISTER
  	stp	x29,x30,[sp,#-128]!
  	add	x29,sp,#0
-@@ -475,7 +487,9 @@
+@@ -475,7 +479,9 @@
  .globl	SHA3_squeeze
  .type	SHA3_squeeze,%function
  .align	5
@@ -14471,7 +14500,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/keccak1600-armv8.pl b/sarcastic-o
  	AARCH64_SIGN_LINK_REGISTER
  	stp	x29,x30,[sp,#-48]!
  	add	x29,sp,#0
-@@ -706,7 +720,9 @@
+@@ -706,7 +712,9 @@
  .globl	SHA3_absorb_cext
  .type	SHA3_absorb_cext,%function
  .align	5
@@ -14482,7 +14511,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/keccak1600-armv8.pl b/sarcastic-o
  	AARCH64_SIGN_LINK_REGISTER
  	stp	x29,x30,[sp,#-80]!
  	add	x29,sp,#0
-@@ -790,7 +806,10 @@
+@@ -790,7 +798,10 @@
  .globl	SHA3_squeeze_cext
  .type	SHA3_squeeze_cext,%function
  .align	5
@@ -14494,29 +14523,13 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/keccak1600-armv8.pl b/sarcastic-o
  	AARCH64_SIGN_LINK_REGISTER
  	stp	x29,x30,[sp,#-16]!
  	add	x29,sp,#0
-@@ -864,8 +883,25 @@
+@@ -864,8 +875,9 @@
  	my ($mnemonic,$arg)=@_;
 
  	$arg =~ m/[qv]([0-9]+)[^,]*,\s*[qv]([0-9]+)[^,]*(?:,\s*[qv]([0-9]+)[^,]*(?:,\s*[qv#]([0-9\-]+))?)?/
 -	&&
 -	sprintf ".inst\t0x%08x\t//%s %s",
 +	  or return;
-+
-+	if ($ENV{SARCASM}) {
-+	  # SARCASM: emit the real mnemonics in the spelling GNU as accepts
-+	  # instead of hand-encoded .inst words. eor3/bcax pass their .16b
-+	  # vector arguments straight through; rax1/xar want .2d operands (gas
-+	  # rejects the .16b forms) and xar's immediate is an expression, so it
-+	  # is re-emitted evaluated. Any trailing comment after the operand
-+	  # list is preserved.
-+	  my $tail = $';
-+	  return sprintf "rax1\tv%d.2d, v%d.2d, v%d.2d%s", $1, $2, $3, $tail
-+	      if ($mnemonic eq "rax1");
-+	  return sprintf "xar\tv%d.2d, v%d.2d, v%d.2d, #%d%s",
-+			 $1, $2, $3, eval($4), $tail
-+	      if ($mnemonic eq "xar");
-+	  return sprintf "%s\t%s", $mnemonic, $arg;
-+	}
 +
 +	return sprintf ".inst\t0x%08x\t//%s %s",
  			$opcode{$mnemonic}|$1|($2<<5)|($3<<16)|(eval($4)<<10),
@@ -14577,24 +14590,16 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/keccak1600-x86_64.pl b/sarcastic-
 diff --git a/sarcastic-openssl4/crypto/sha/asm/sha1-armv8.pl b/sarcastic-openssl4/crypto/sha/asm/sha1-armv8.pl
 --- a/sarcastic-openssl4/crypto/sha/asm/sha1-armv8.pl
 +++ b/sarcastic-openssl4/crypto/sha/asm/sha1-armv8.pl
-@@ -176,6 +176,16 @@
+@@ -176,6 +176,8 @@
 
  $code.=<<___;
  #include "arm_arch.h"
 +___
-+# SARCASM: the crypto-extension mnemonics emitted below (sha1c/sha1p/sha1su0/
-+# ...) are hand-encoded as .inst words in the default build, which bypasses the
-+# assembler's feature gating; sarcasm passes real mnemonics through to gas, so
-+# the crypto extension must be named. Only under SARCASM: the default build
-+# keeps upstream's .inst spellings verbatim.
-+if ($ENV{SARCASM}) {
-+  $code.=".arch\tarmv8-a+crypto\n";
-+}
 +$code.=<<___;
  #ifndef	__KERNEL__
  .extern OPENSSL_armcap_P
  .hidden OPENSSL_armcap_P
-@@ -186,8 +196,50 @@
+@@ -186,9 +188,22 @@
  .globl	sha1_block_data_order
  .type	sha1_block_data_order,%function
  .align	6
@@ -14603,60 +14608,32 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha1-armv8.pl b/sarcastic-openssl
 +// (crypto/sha/sha_local.h)
 +sha1_block_data_order:			;! void(ptr,ptr,size_t)
  	AARCH64_VALID_CALL_TARGET
+-	adrp	x16,OPENSSL_armcap_P
 +___
-+if ($ENV{SARCASM}) {
-+  # SARCASM: `global ptr` materializes the extern global's flight pointer by
-+  # calling its getter (pizlonated_OPENSSL_armcap_P; x0=myth, x1=0 -> x0=intval,
-+  # x1=lower), seeding the adrp's destination web as a pointer; the matching
-+  # [x16, #:lo12:OPENSSL_armcap_P] load below rides that pointer as an ordinary
-+  # checked access. And the upstream dispatcher tail-branch (b.ne .Lv8_entry)
-+  # into the entry-adjacent alias of sha1_block_armv8 is a cross-function branch
-+  # the sarcasm assembler cannot model yet (tailcall.luau is the x86_64 machine
-+  # code today; the arm64 port is a later round) — same semantics with modeled
-+  # pieces: invert the branch, CALL sha1_block_armv8 with its signature (full
-+  # Fil-C CC marshalling from the untouched argument webs), then return to OUR
-+  # caller through the frame-saved link register. The v8 body is
-+  # void(ptr,ptr,size_t) and processes the whole input, so the caller-visible
-+  # behavior is identical to the tail branch (the arm64 shape of the x86_64
-+  # avx2 delegation in sha512-x86_64.pl). The default build keeps upstream
-+  # verbatim in the else branch below.
-+  $code.=<<___;
-+	adrp	x16,OPENSSL_armcap_P	;! global ptr
-+	ldr	w16,[x16,#:lo12:OPENSSL_armcap_P]
-+	tst	w16,#ARMV8_SHA1
-+	b.eq	.Lsarc_scalar
-+	stp	x29,x30,[sp,#-16]!
-+	add	x29,sp,#0
-+	bl	sha1_block_armv8	;! void(ptr,ptr,size_t)
-+	ldp	x29,x30,[sp],#16
-+	ret
-+.Lsarc_scalar:
-+
-+	// Armv8.3-A PAuth: even though x30 is pushed to stack it is not popped later.
-+	stp	x29,x30,[sp,#-96]!
-+	add	x29,sp,#0
-+	stp	x19,x20,[sp,#16]
-+	stp	x21,x22,[sp,#32]
-+	stp	x23,x24,[sp,#48]
-+	stp	x25,x26,[sp,#64]
-+	stp	x27,x28,[sp,#80]
-+___
-+} else {
++# SARCASM: `global ptr` materializes the extern global's flight pointer by
++# calling its getter (pizlonated_OPENSSL_armcap_P; x0=myth, x1=0 -> x0=intval,
++# x1=lower), seeding the adrp's destination web as a pointer; the matching
++# [x16, #:lo12:OPENSSL_armcap_P] load below rides that pointer as an ordinary
++# checked access. The upstream dispatcher tail-branch (b.ne .Lv8_entry) into
++# the entry-adjacent alias of sha1_block_armv8 is an entry-shape branch to a
++# signatured function, which the shipped tailcall B1 pass converts (call +
++# shared-epilogue return), so the upstream shape is kept verbatim in BOTH
++# builds.
 +$code.=<<___;
- 	adrp	x16,OPENSSL_armcap_P
++	adrp	x16,OPENSSL_armcap_P	;! global ptr
  	ldr	w16,[x16,#:lo12:OPENSSL_armcap_P]
  	tst	w16,#ARMV8_SHA1
-@@ -201,6 +253,9 @@
+ 	b.ne	.Lv8_entry
+@@ -201,6 +216,8 @@
  	stp	x23,x24,[sp,#48]
  	stp	x25,x26,[sp,#64]
  	stp	x27,x28,[sp,#80]
 +___
-+}
 +$code.=<<___;
 
  	ldp	$A,$B,[$ctx]
  	ldp	$C,$D,[$ctx,#8]
-@@ -253,7 +308,8 @@
+@@ -253,7 +270,8 @@
  $code.=<<___;
  .type	sha1_block_armv8,%function
  .align	6
@@ -14666,28 +14643,13 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha1-armv8.pl b/sarcastic-openssl
  .Lv8_entry:
  	// Armv8.3-A PAuth: even though x30 is pushed to stack it is not popped later.
  	stp	x29,x30,[sp,#-16]!
-@@ -343,8 +399,24 @@
+@@ -343,8 +361,9 @@
  	my ($mnemonic,$arg)=@_;
 
  	$arg =~ m/[qv]([0-9]+)[^,]*,\s*[qv]([0-9]+)[^,]*(?:,\s*[qv]([0-9]+))?/o
 -	&&
 -	sprintf ".inst\t0x%08x\t//%s %s",
 +	  or return;
-+
-+	if ($ENV{SARCASM}) {
-+	  # SARCASM: emit the real mnemonics in the spelling GNU as accepts
-+	  # instead of hand-encoded .inst words. sha1h takes scalars; the
-+	  # sha1c/p/m 3-reg forms spell the first two operands with qN/sN
-+	  # scalars and the third with a vN.4s vector; sha1su0/su1 want .4s
-+	  # vectors throughout.
-+	  return sprintf "sha1h\ts%d, s%d", $1, $2
-+	      if ($mnemonic eq "sha1h");
-+	  return sprintf "sha1su0\tv%d.4s, v%d.4s, v%d.4s", $1, $2, $3
-+	      if ($mnemonic eq "sha1su0");
-+	  return sprintf "sha1su1\tv%d.4s, v%d.4s", $1, $2
-+	      if ($mnemonic eq "sha1su1");
-+	  return sprintf "%s\tQ%d, s%d, v%d.4s", $mnemonic, $1, $2, $3;
-+	}
 +
 +	return sprintf ".inst\t0x%08x\t//%s %s",
  			$opcode{$mnemonic}|$1|($2<<5)|($3<<16),
@@ -14986,30 +14948,22 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha256-mb-x86_64.pl b/sarcastic-o
 diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl
 --- a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl
 +++ b/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl
-@@ -191,6 +191,22 @@
+@@ -191,6 +191,14 @@
 
  $code.=<<___;
  #include "arm_arch.h"
 +___
-+# SARCASM: the crypto-extension mnemonics emitted below (sha256h/sha256su0/
-+# sha512h/...) are hand-encoded as .inst words in the default build, which
-+# bypasses the assembler's feature gating; sarcasm passes real mnemonics
-+# through to gas, so the extensions must be named. Fil-C's assembler (the
-+# pizfix-installed binutils 2.47 `as`) gates sha512 behind +sha3: there
-+# .arch armv8-a+crypto covers only aes/pmull/sha1/sha256, and there is no
-+# +sha512 extension name (the BITS=256 output never uses sha512*, but naming
-+# +sha3 is harmless there and keeps the single .arch emission shared). The
-+# system gas 2.42 covers sha512 under +crypto and accepts +sha3 as a no-op
-+# there, so +crypto+sha3 assembles with either assembler. Only under SARCASM:
-+# the default build keeps upstream's .inst spellings verbatim.
-+if ($ENV{SARCASM}) {
-+  $code.=".arch\tarmv8-a+crypto+sha3\n";
-+}
++# The crypto-extension mnemonics emitted below (sha256h/sha256su0/sha512h/...)
++# are hand-encoded as upstream's .inst words in BOTH builds: the sarcasm .inst
++# decoder accepts the 0x4E/0x5E SHA256 space and the 0xCE SHA512 space (see
++# projects/sarcasm/sarcasm/arm64_dotinst.luau), so no `.arch` feature naming
++# and no mnemonic spellings are needed — the same treatment as the other
++# crypto-extension perlasm files.
 +$code.=<<___;
  #ifndef	__KERNEL__
  .extern	OPENSSL_armcap_P
  .hidden	OPENSSL_armcap_P
-@@ -201,12 +217,72 @@
+@@ -201,10 +209,27 @@
  .globl	$func
  .type	$func,%function
  .align	6
@@ -15019,79 +14973,27 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
 +$func:					;! void(ptr,ptr,size_t)
  	AARCH64_VALID_CALL_TARGET
  #ifndef	__KERNEL__
+-	adrp	x16,OPENSSL_armcap_P
 +___
-+if ($ENV{SARCASM}) {
-+  $code.=<<___;
++# SARCASM: `global ptr` materializes the extern global's flight pointer by
++# calling its getter (pizlonated_OPENSSL_armcap_P; x0=myth, x1=0 -> x0=intval,
++# x1=lower), seeding the adrp's destination web as a pointer; the matching
++# [x16, #:lo12:OPENSSL_armcap_P] load below rides that pointer as an ordinary
++# checked access. The upstream dispatcher tail-branches (b.ne .Lv8_entry /
++# .Lneon_entry) into the entry-adjacent aliases of the ISA-variant bodies are
++# entry-shape branches to signatured functions, which the shipped tailcall B1
++# pass converts (call + shared-epilogue return), so the upstream shape is kept
++# verbatim in BOTH builds. The NEON body is separately not modelable in its own
++# right (it addresses a sp-relative scratch block with `mov x17,sp`), so under
++# sarcasm it delegates wholesale to the SHA-extension body below (see the
++# sha256_block_neon hunk); the wholesale delegation — not the dispatcher — is
++# what keeps the NEON path safe.
++$code.=<<___;
 +	adrp	x16,OPENSSL_armcap_P	;! global ptr
-+	ldr	w16,[x16,#:lo12:OPENSSL_armcap_P]
-+___
-+} else {
-+  $code.=<<___;
- 	adrp	x16,OPENSSL_armcap_P
  	ldr	w16,[x16,#:lo12:OPENSSL_armcap_P]
  ___
-+}
-+if ($ENV{SARCASM}) {
-+  # SARCASM: the upstream dispatcher tail-branches (b.ne .Lv8_entry / .Lneon_entry)
-+  # into the entry-adjacent aliases of the ISA-variant bodies — cross-function
-+  # branches, which the sarcasm assembler cannot model yet (tailcall.luau is the
-+  # x86_64 machine code today; the arm64 port is a later round). Same semantics
-+  # with modeled pieces: invert each branch, CALL the variant body with its
-+  # signature (full Fil-C CC marshalling from the untouched argument webs), then
-+  # return to OUR caller through the frame-saved link register. Every variant
-+  # body is void(ptr,ptr,size_t) and processes the whole input, so the
-+  # caller-visible behavior is identical to the tail branch. (This is the arm64
-+  # shape of the x86_64 avx2 delegation in sha512-x86_64.pl.) The NEON body is
-+  # additionally not modelable in its own right (it addresses a sp-relative
-+  # scratch block with `mov x17,sp`), so under sarcasm it delegates wholesale to
-+  # the SHA-extension body below; NEON hardware runs the extension code
-+  # correctly, and machines without the extension never take this path (the
-+  # armcap bit gates it).
-+  my $v8name = $SZ==4 ? "sha256_block_armv8" : "sha512_block_armv8";
-+  if ($SZ==4) {
-+    $code.=<<___;
-+	tst	w16,#ARMV8_SHA256
-+	b.eq	.Lsarc_neonchk
-+	stp	x29,x30,[sp,#-16]!
-+	add	x29,sp,#0
-+	bl	sha256_block_armv8	;! void(ptr,ptr,size_t)
-+	ldp	x29,x30,[sp],#16
-+	ret
-+.Lsarc_neonchk:
-+	tst	w16,#ARMV7_NEON
-+	b.eq	.Lsarc_scalar
-+	stp	x29,x30,[sp,#-16]!
-+	add	x29,sp,#0
-+	bl	sha256_block_neon	;! void(ptr,ptr,size_t)
-+	ldp	x29,x30,[sp],#16
-+	ret
-+.Lsarc_scalar:
-+___
-+  } else {
-+    $code.=<<___;
-+	tst	w16,#ARMV8_SHA512
-+	b.eq	.Lsarc_scalar
-+	stp	x29,x30,[sp,#-16]!
-+	add	x29,sp,#0
-+	bl	$v8name		;! void(ptr,ptr,size_t)
-+	ldp	x29,x30,[sp],#16
-+	ret
-+.Lsarc_scalar:
-+___
-+  }
-+} else {
  $code.=<<___	if ($SZ==4);
- 	tst	w16,#ARMV8_SHA256
- 	b.ne	.Lv8_entry
-@@ -217,6 +293,7 @@
- 	tst	w16,#ARMV8_SHA512
- 	b.ne	.Lv8_entry
- ___
-+}
- $code.=<<___;
- #endif
- 	AARCH64_SIGN_LINK_REGISTER
-@@ -374,7 +451,8 @@
+@@ -374,7 +399,8 @@
  #ifndef	__KERNEL__
  .type	sha256_block_armv8,%function
  .align	6
@@ -15101,7 +15003,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
  .Lv8_entry:
  	// Armv8.3-A PAuth: even though x30 is pushed to stack it is not popped later.
  	stp		x29,x30,[sp,#-16]!
-@@ -639,9 +717,31 @@
+@@ -639,9 +665,31 @@
  #endif
  .type	sha256_block_neon,%function
  .align	4
@@ -15134,7 +15036,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
  	// Armv8.3-A PAuth: even though x30 is pushed to stack it is not popped later
  	stp	x29, x30, [sp, #-16]!
  	mov	x29, sp
-@@ -738,6 +838,7 @@
+@@ -738,6 +786,7 @@
  .size	sha256_block_neon,.-sha256_block_neon
  ___
  }
@@ -15142,7 +15044,7 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
 
  if ($SZ==8) {
  my $Ktbl="x3";
-@@ -752,7 +853,8 @@
+@@ -752,7 +801,8 @@
  #ifndef	__KERNEL__
  .type	sha512_block_armv8,%function
  .align	6
@@ -15152,49 +15054,25 @@ diff --git a/sarcastic-openssl4/crypto/sha/asm/sha512-armv8.pl b/sarcastic-opens
  .Lv8_entry:
  	// Armv8.3-A PAuth: even though x30 is pushed to stack it is not popped later
  	stp		x29,x30,[sp,#-16]!
-@@ -851,8 +953,21 @@
+@@ -851,8 +901,9 @@
  	my ($mnemonic,$arg)=@_;
 
  	$arg =~ m/[qv]([0-9]+)[^,]*,\s*[qv]([0-9]+)[^,]*(?:,\s*[qv]([0-9]+))?/o
 -	&&
 -	sprintf ".inst\t0x%08x\t//%s %s",
 +	  or return;
-+
-+	if ($ENV{SARCASM}) {
-+	  # SARCASM: emit the real mnemonics in the spelling GNU as accepts
-+	  # instead of hand-encoded .inst words. The 3-reg "h" forms spell the
-+	  # first two operands with qN scalars and the third with a vN.4s
-+	  # vector; su0/su1 want .4s vectors throughout.
-+	  return sprintf "sha256su0\tv%d.4s, v%d.4s", $1, $2
-+	      if ($mnemonic eq "sha256su0");
-+	  return sprintf "sha256su1\tv%d.4s, v%d.4s, v%d.4s", $1, $2, $3
-+	      if ($mnemonic eq "sha256su1");
-+	  return sprintf "%s\tQ%d, Q%d, v%d.4s", $mnemonic, $1, $2, $3;
-+	}
 +
 +	return sprintf ".inst\t0x%08x\t//%s %s",
  			$opcode{$mnemonic}|$1|($2<<5)|($3<<16),
  			$mnemonic,$arg;
      }
-@@ -866,8 +981,21 @@
+@@ -866,8 +917,9 @@
  	my ($mnemonic,$arg)=@_;
 
  	$arg =~ m/[qv]([0-9]+)[^,]*,\s*[qv]([0-9]+)[^,]*(?:,\s*[qv]([0-9]+))?/o
 -	&&
 -	sprintf ".inst\t0x%08x\t//%s %s",
 +	  or return;
-+
-+	if ($ENV{SARCASM}) {
-+	  # SARCASM: emit the real mnemonics in the spelling GNU as accepts
-+	  # instead of hand-encoded .inst words. The 3-reg "h" forms spell the
-+	  # first two operands with qN scalars and the third with a vN.2d
-+	  # vector; su0/su1 want .2d vectors throughout.
-+	  return sprintf "sha512su0\tv%d.2d, v%d.2d", $1, $2
-+	      if ($mnemonic eq "sha512su0");
-+	  return sprintf "sha512su1\tv%d.2d, v%d.2d, v%d.2d", $1, $2, $3
-+	      if ($mnemonic eq "sha512su1");
-+	  return sprintf "%s\tQ%d, Q%d, v%d.2d", $mnemonic, $1, $2, $3;
-+	}
 +
 +	return sprintf ".inst\t0x%08x\t//%s %s",
  			$opcode{$mnemonic}|$1|($2<<5)|($3<<16),
@@ -15335,25 +15213,16 @@ diff --git a/sarcastic-openssl4/crypto/sha/sha512.c b/sarcastic-openssl4/crypto/
 diff --git a/sarcastic-openssl4/crypto/sm3/asm/sm3-armv8.pl b/sarcastic-openssl4/crypto/sm3/asm/sm3-armv8.pl
 --- a/sarcastic-openssl4/crypto/sm3/asm/sm3-armv8.pl
 +++ b/sarcastic-openssl4/crypto/sm3/asm/sm3-armv8.pl
-@@ -110,6 +110,17 @@
+@@ -110,6 +110,8 @@
 
  $code=<<___;
  #include "arm_arch.h"
 +___
-+# SARCASM: the SM3-extension mnemonics emitted below (sm3ss1/sm3tt1a/...) are
-+# hand-encoded as .inst words in the default build, which bypasses the
-+# assembler's feature gating; sarcasm passes real mnemonics through to gas, so
-+# the extensions must be named. GNU as gates the SM3 instructions behind the
-+# sm4 extension (they share one feature bit). Only under SARCASM: the default
-+# build keeps upstream's .inst spellings verbatim.
-+if ($ENV{SARCASM}) {
-+  $code.=".arch\tarmv8-a+crypto+sm4\n";
-+}
 +$code.=<<___;
  .text
  ___
 
-@@ -128,7 +139,7 @@
+@@ -128,7 +130,7 @@
  .globl	ossl_hwsm3_block_data_order
  .type	ossl_hwsm3_block_data_order,%function
  .align	5
@@ -15362,48 +15231,36 @@ diff --git a/sarcastic-openssl4/crypto/sm3/asm/sm3-armv8.pl b/sarcastic-openssl4
  	AARCH64_VALID_CALL_TARGET
  	// load state
  	ld1     {$state1.4s-$state2.4s}, [$pstate]
-@@ -258,9 +269,11 @@
+@@ -258,7 +260,8 @@
 
  	$arg=~ m/[qv](\d+)[^,]*,\s*[qv](\d+)[^,]*,\s*[qv](\d+)/o
  	&&
 -	sprintf ".inst\t0x%08x\t//%s %s",
-+	($ENV{SARCASM}
-+	  ? sprintf "%s\t%s", $mnemonic, $arg
-+	  : sprintf ".inst\t0x%08x\t//%s %s",
++	
++sprintf ".inst\t0x%08x\t//%s %s",
  			$sm3partopcode{$mnemonic}|$1|($2<<5)|($3<<16),
--			$mnemonic,$arg;
-+			$mnemonic,$arg);
+ 			$mnemonic,$arg;
  }
-
- sub unsm3ss1 {
-@@ -268,9 +281,11 @@
+@@ -268,7 +271,8 @@
 
  	$arg=~ m/[qv](\d+)[^,]*,\s*[qv](\d+)[^,]*,\s*[qv](\d+)[^,]*,\s*[qv](\d+)/o
  	&&
 -	sprintf ".inst\t0x%08x\t//%s %s",
-+	($ENV{SARCASM}
-+	  ? sprintf "%s\t%s", $mnemonic, $arg
-+	  : sprintf ".inst\t0x%08x\t//%s %s",
++	
++sprintf ".inst\t0x%08x\t//%s %s",
  			$sm3ss1opcode{$mnemonic}|$1|($2<<5)|($3<<16)|($4<<10),
--			$mnemonic,$arg;
-+			$mnemonic,$arg);
+ 			$mnemonic,$arg;
  }
-
- sub unsm3tt {
-@@ -278,9 +293,11 @@
+@@ -278,7 +282,8 @@
 
  	$arg=~ m/[qv](\d+)[^,]*,\s*[qv](\d+)[^,]*,\s*[qv](\d+)[^,]*\[([0-3])\]/o
  	&&
 -	sprintf ".inst\t0x%08x\t//%s %s",
-+	($ENV{SARCASM}
-+	  ? sprintf "%s\t%s", $mnemonic, $arg
-+	  : sprintf ".inst\t0x%08x\t//%s %s",
++	
++sprintf ".inst\t0x%08x\t//%s %s",
  			$sm3ttopcode{$mnemonic}|$1|($2<<5)|($3<<16)|($4<<12),
--			$mnemonic,$arg;
-+			$mnemonic,$arg);
+ 			$mnemonic,$arg;
  }
-
- open SELF,$0;
 diff --git a/sarcastic-openssl4/crypto/sm3/asm/sm3-x86_64.pl b/sarcastic-openssl4/crypto/sm3/asm/sm3-x86_64.pl
 --- a/sarcastic-openssl4/crypto/sm3/asm/sm3-x86_64.pl
 +++ b/sarcastic-openssl4/crypto/sm3/asm/sm3-x86_64.pl
@@ -15428,23 +15285,7 @@ diff --git a/sarcastic-openssl4/crypto/sm3/asm/sm3-x86_64.pl b/sarcastic-openssl
 diff --git a/sarcastic-openssl4/crypto/sm4/asm/sm4-armv8.pl b/sarcastic-openssl4/crypto/sm4/asm/sm4-armv8.pl
 --- a/sarcastic-openssl4/crypto/sm4/asm/sm4-armv8.pl
 +++ b/sarcastic-openssl4/crypto/sm4/asm/sm4-armv8.pl
-@@ -117,6 +117,15 @@
- ___
-
- {{{
-+# SARCASM: the SM4/SM3-extension mnemonics emitted below (sm4e/sm4ekey) are
-+# hand-encoded as .inst words in the default build, which bypasses the
-+# assembler's feature gating; sarcasm passes real mnemonics through to gas, so
-+# the extensions must be named. GNU as gates the SM3 instructions behind the
-+# sm4 extension (they share one feature bit). Only under SARCASM: the default
-+# build keeps upstream's .inst spellings verbatim.
-+if ($ENV{SARCASM}) {
-+  $code.=".arch\tarmv8-a+crypto+sm4\n";
-+}
- $code.=<<___;
-
- .rodata
-@@ -150,7 +159,9 @@
+@@ -150,7 +150,9 @@
  .globl	${prefix}_set_encrypt_key
  .type	${prefix}_set_encrypt_key,%function
  .align	5
@@ -15455,7 +15296,7 @@ diff --git a/sarcastic-openssl4/crypto/sm4/asm/sm4-armv8.pl b/sarcastic-openssl4
  	AARCH64_VALID_CALL_TARGET
  	ld1	{$key0.4s},[$key]
  	adrp	$tmp,.Lfk
-@@ -189,7 +200,8 @@
+@@ -189,7 +191,8 @@
  .globl	${prefix}_set_decrypt_key
  .type	${prefix}_set_decrypt_key,%function
  .align	5
@@ -15465,7 +15306,7 @@ diff --git a/sarcastic-openssl4/crypto/sm4/asm/sm4-armv8.pl b/sarcastic-openssl4
  	AARCH64_VALID_CALL_TARGET
  	ld1	{$key0.4s},[$key]
  	adrp	$tmp,.Lfk
-@@ -243,7 +255,9 @@
+@@ -243,7 +246,9 @@
  .globl	${prefix}_${dir}crypt
  .type	${prefix}_${dir}crypt,%function
  .align	5
@@ -15476,7 +15317,7 @@ diff --git a/sarcastic-openssl4/crypto/sm4/asm/sm4-armv8.pl b/sarcastic-openssl4
  	AARCH64_VALID_CALL_TARGET
  	ld1	{$data.4s},[$inp]
  	ld1	{@rks[0].4s,@rks[1].4s,@rks[2].4s,@rks[3].4s},[$rk],64
-@@ -271,7 +285,9 @@
+@@ -271,7 +276,9 @@
  .globl	${prefix}_ecb_encrypt
  .type	${prefix}_ecb_encrypt,%function
  .align	5
@@ -15487,7 +15328,7 @@ diff --git a/sarcastic-openssl4/crypto/sm4/asm/sm4-armv8.pl b/sarcastic-openssl4
  	AARCH64_VALID_CALL_TARGET
  	ld1	{@rks[0].4s,@rks[1].4s,@rks[2].4s,@rks[3].4s},[$rk],#64
  	ld1	{@rks[4].4s,@rks[5].4s,@rks[6].4s,@rks[7].4s},[$rk]
-@@ -353,7 +369,10 @@
+@@ -353,7 +360,10 @@
  .globl	${prefix}_cbc_encrypt
  .type	${prefix}_cbc_encrypt,%function
  .align	5
@@ -15499,7 +15340,7 @@ diff --git a/sarcastic-openssl4/crypto/sm4/asm/sm4-armv8.pl b/sarcastic-openssl4
  	AARCH64_VALID_CALL_TARGET
  	stp	d8,d9,[sp, #-16]!
 
-@@ -506,7 +525,11 @@
+@@ -506,7 +516,11 @@
  .globl	${prefix}_ctr32_encrypt_blocks
  .type	${prefix}_ctr32_encrypt_blocks,%function
  .align	5
@@ -15511,20 +15352,6 @@ diff --git a/sarcastic-openssl4/crypto/sm4/asm/sm4-armv8.pl b/sarcastic-openssl4
 +${prefix}_ctr32_encrypt_blocks:		;! void(ptr,ptr,size_t,ptr,ptr)
  	AARCH64_VALID_CALL_TARGET
  	stp	d8,d9,[sp, #-16]!
-
-@@ -622,9 +645,11 @@
-
-         $arg =~ m/[qv]([0-9]+)[^,]*,\s*[qv]([0-9]+)[^,]*(?:,\s*[qv]([0-9]+))?/o
-         &&
--        sprintf ".inst\t0x%08x\t//%s %s",
-+        ($ENV{SARCASM}
-+          ? sprintf "%s\t%s", $mnemonic, $arg
-+          : sprintf ".inst\t0x%08x\t//%s %s",
-                         $opcode{$mnemonic}|$1|($2<<5)|($3<<16),
--                        $mnemonic,$arg;
-+                        $mnemonic,$arg);
-     }
- }
 
 diff --git a/sarcastic-openssl4/crypto/sm4/asm/sm4-x86_64.pl b/sarcastic-openssl4/crypto/sm4/asm/sm4-x86_64.pl
 --- a/sarcastic-openssl4/crypto/sm4/asm/sm4-x86_64.pl

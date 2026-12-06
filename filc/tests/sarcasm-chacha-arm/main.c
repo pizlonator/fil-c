@@ -1,8 +1,10 @@
 /* ChaCha20_ctr32 through sarcasm with the RFC 8439 test vectors. The
    dispatcher's upstream tail branches (b .Lcheck_neon / b .Lshort into the
-   sibling's body, and b.ne .LChaCha20_neon) are cross-function branches the
-   sarcasm arm64 cannot model; the patched perlasm turns them into full-CC
-   CALLS of ChaCha20_ctr32_dflt / ChaCha20_neon, and the 512-unrolled body is
+   sibling's body, and b.ne .LChaCha20_neon) stay modeled-shim CALLS:
+   the b.Lcheck_neon/b.Lshort joins target the sibling's MID-BODY labels (B2
+   shared-tail joins stay arm64-unmodelable), and the NEON delegation rides
+   the same shim block as the misaligned-buffer routing the NEON record path
+   needs. The 512-unrolled body is
    not emitted (the 1x NEON loop is the same constant-time construction). The
    keystream block 1 below is the RFC 8439 section 2.3.2 published block, the
    RFC 8439 section 2.5.2 encryption uses the same key/nonce/counter with the
