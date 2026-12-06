@@ -1,0 +1,168 @@
+URL: https://github.com/linux-audit/audit-userspace/archive/refs/tags/v4.2.2.tar.gz 3e189907a2a59757db3e2213341e8ca24d6d8e13d2cffd39160683b7439dc333
+Origname: audit-userspace-4.2.2
+Name: audit-userspace
+
+    audit-userspace 4.2.2 with the Fil-C port (tests relying on ld --wrap or symbol interposition disabled; rebased from 4.2.1 via projeny rebase). The URL is a repository snapshot (GitHub tag archive) because upstream publishes no release assets; the build runs autoreconf -f --install anyway.
+diff --git a/audit-userspace/audisp/plugins/ids/Makefile.am b/audit-userspace/audisp/plugins/ids/Makefile.am
+--- a/audit-userspace/audisp/plugins/ids/Makefile.am
++++ b/audit-userspace/audisp/plugins/ids/Makefile.am
+@@ -29,8 +29,7 @@
+ plugin_confdir=$(prog_confdir)/plugins.d
+ plugin_conf = audisp-ids.conf
+ sbin_PROGRAMS = audisp-ids
+-check_PROGRAMS = test-model-bad-event test-nvpair test-origin test-reactions \
+-	test-ids-config test-model-behavior
++check_PROGRAMS = test-model-bad-event test-nvpair test-origin test-model-behavior
+ TESTS = $(check_PROGRAMS)
+ noinst_HEADERS = account.h avl.h ids_config.h ids.h \
+ 	address.h model_bad_event.h model_behavior.h nvpair.h origin.h \
+@@ -68,23 +67,6 @@
+ if HAVE_ASAN
+ test_origin_CFLAGS += ${ASAN_FLAGS}
+ test_origin_LDFLAGS = ${ASAN_FLAGS}
+-endif
+-
+-test_reactions_SOURCES = test-reactions.c address.c reactions.c
+-test_reactions_CFLAGS = -D_GNU_SOURCE ${WFLAGS}
+-test_reactions_LDFLAGS = -Wl,--wrap=fork -Wl,--wrap=execve
+-if HAVE_ASAN
+-test_reactions_CFLAGS += ${ASAN_FLAGS}
+-test_reactions_LDFLAGS += ${ASAN_FLAGS}
+-endif
+-
+-test_ids_config_SOURCES = test-ids-config.c
+-test_ids_config_CFLAGS = -D_GNU_SOURCE ${WFLAGS}
+-test_ids_config_LDFLAGS = -Wl,--wrap=open -Wl,--wrap=fstat
+-test_ids_config_LDADD = ${top_builddir}/common/libaucommon.la
+-if HAVE_ASAN
+-test_ids_config_CFLAGS += ${ASAN_FLAGS}
+-test_ids_config_LDFLAGS += ${ASAN_FLAGS}
+ endif
+
+ audisp_ids_DEPENDENCIES = ${top_builddir}/lib/libaudit.la ${top_builddir}/auparse/libauparse.la ${top_builddir}/common/libaucommon.la ${top_builddir}/auplugin/libauplugin.la
+diff --git a/audit-userspace/auparse/test/Makefile.am b/audit-userspace/auparse/test/Makefile.am
+--- a/audit-userspace/auparse/test/Makefile.am
++++ b/audit-userspace/auparse/test/Makefile.am
+@@ -41,10 +41,8 @@
+
+ if BUILD_STATIC
+ STATIC_LINK = -static
+-noinst_PROGRAMS += databuf_test lru_cache_test uid_name_wrap_test \
+-	append_oom_test
+-TESTS += databuf_test lru_cache_test uid_name_wrap_test \
+-	append_oom_test
++noinst_PROGRAMS += databuf_test lru_cache_test uid_name_wrap_test
++TESTS += databuf_test lru_cache_test uid_name_wrap_test
+ endif
+
+ lookup_test_SOURCES = lookup_test.c
+@@ -90,12 +88,6 @@
+ 	${top_builddir}/lib/libaudit.la ${top_builddir}/common/libaucommon.la
+ uid_name_wrap_test_DEPENDENCIES = ${top_builddir}/auparse/libauparse.la ${top_builddir}/lib/libaudit.la ${top_builddir}/common/libaucommon.la
+
+-# Linker wrapping makes the record-node allocation failure deterministic.
+-append_oom_test_SOURCES = append_oom_test.c
+-append_oom_test_LDFLAGS = ${STATIC_LINK} -Wl,--wrap=malloc
+-append_oom_test_LDADD = ${top_builddir}/auparse/libauparse.la \
+-	${top_builddir}/lib/libaudit.la ${top_builddir}/common/libaucommon.la
+-append_oom_test_DEPENDENCIES = ${top_builddir}/auparse/libauparse.la ${top_builddir}/lib/libaudit.la ${top_builddir}/common/libaucommon.la
+ endif
+
+ drop_srcdir = sed 's,$(srcdir)/test,test,'
+diff --git a/audit-userspace/lib/test/Makefile.am b/audit-userspace/lib/test/Makefile.am
+--- a/audit-userspace/lib/test/Makefile.am
++++ b/audit-userspace/lib/test/Makefile.am
+@@ -26,13 +26,8 @@
+ AM_CFLAGS += ${ASAN_FLAGS}
+ AM_LDFLAGS += ${ASAN_FLAGS}
+ endif
+-check_PROGRAMS = lookup_test audit_logging_test
++check_PROGRAMS = lookup_test
+ TESTS = $(check_PROGRAMS)
+
+ lookup_test_LDADD = ${top_builddir}/lib/libaudit.la
+ lookup_test_DEPENDENCIES = ${top_builddir}/lib/libaudit.la
+-
+-audit_logging_test_LDADD = ${top_builddir}/lib/libaudit.la \
+-	${top_builddir}/common/libaucommon.la
+-audit_logging_test_DEPENDENCIES = ${top_builddir}/lib/libaudit.la \
+-	${top_builddir}/common/libaucommon.la
+diff --git a/audit-userspace/src/test/Makefile.am b/audit-userspace/src/test/Makefile.am
+--- a/audit-userspace/src/test/Makefile.am
++++ b/audit-userspace/src/test/Makefile.am
+@@ -26,7 +26,7 @@
+ AM_CFLAGS += ${ASAN_FLAGS}
+ AM_LDFLAGS += ${ASAN_FLAGS}
+ endif
+-check_PROGRAMS = ilist_test slist_test format_event_test \
++check_PROGRAMS = ilist_test slist_test \
+ 	auditd_config_alloc_test ausearch_checkpt_test auditd_dispatch_test \
+ 	ilist_alloc_test auditd_config_manager_test auditd_log_test \
+ 	auditd_reconfigure_test \
+@@ -45,22 +45,6 @@
+ lol_alloc_test_SOURCES = lol_alloc_test.c
+ slist_test_LDADD = ${top_builddir}/src/ausearch-string.o
+ slist_test_DEPENDENCIES = ${top_builddir}/src/ausearch-string.o
+-format_event_test_CFLAGS = ${AM_CFLAGS} -D_REENTRANT -fno-strict-aliasing \
+-	-I${top_srcdir}/common -I${top_srcdir}/auparse \
+-	-I${top_srcdir}/audisp -I${top_srcdir}/src/libev
+-format_event_test_SOURCES = format_event_test.c \
+-	${top_srcdir}/src/auditd-children.c \
+-	${top_srcdir}/src/auditd-event.c \
+-	${top_srcdir}/src/auditd-log.c \
+-	${top_srcdir}/src/auditd-reconfigure.c \
+-	${top_srcdir}/src/auditd-config.c \
+-	${top_srcdir}/src/auditd-sendmail.c \
+-	${top_srcdir}/src/auditd-dispatch.c
+-format_event_test_LDADD = ${top_builddir}/lib/libaudit.la \
+-	${top_builddir}/auparse/libauparse.la \
+-	${top_builddir}/audisp/libdisp.la \
+-	${top_builddir}/src/libev/libev.la \
+-	${top_builddir}/common/libaucommon.la -lpthread -lm $(gss_libs) $(LIBWRAP_LIBS)
+ auditd_config_alloc_test_SOURCES = auditd_config_alloc_test.c
+ auditd_config_alloc_test_CFLAGS = -D_GNU_SOURCE -Wno-pointer-sign ${WFLAGS} \
+ 	-fno-strict-aliasing -I${top_srcdir}/common -I${top_srcdir}/src
+@@ -99,20 +83,3 @@
+ 	${top_builddir}/auparse/libauparse.la \
+ 	${top_builddir}/common/libaucommon.la
+ delete_all_alloc_test_SOURCES = delete_all_alloc_test.c
+-if ENABLE_LISTENER
+-format_event_test_SOURCES += \
+-        ${top_srcdir}/src/auditd-listen.c
+-format_event_test_CFLAGS += -DAUDITD_LISTEN_TEST
+-format_event_test_LDFLAGS = ${AM_LDFLAGS} -Wl,--wrap=bind \
+-	-Wl,--wrap=socket -Wl,--wrap=listen \
+-	-Wl,--wrap=getaddrinfo -Wl,--wrap=freeaddrinfo
+-if ENABLE_TLS
+-format_event_test_CFLAGS += -I${top_srcdir}/autls $(OPENSSL_CFLAGS)
+-format_event_test_CFLAGS += -DAUDITD_EXE=\"$(sbindir)/auditd\"
+-format_event_test_LDADD += ${top_builddir}/autls/libautls.la
+-
+-# Direct src/test builds bypass the top-level SUBDIRS ordering.
+-${top_builddir}/autls/libautls.la:
+-	$(MAKE) $(AM_MAKEFLAGS) -C ${top_builddir}/autls libautls.la
+-endif
+-endif
+diff --git a/audit-userspace/tools/aulastlog/Makefile.am b/audit-userspace/tools/aulastlog/Makefile.am
+--- a/audit-userspace/tools/aulastlog/Makefile.am
++++ b/audit-userspace/tools/aulastlog/Makefile.am
+@@ -26,19 +26,9 @@
+ AM_CPPFLAGS = -I${top_srcdir} -I${top_srcdir}/auparse
+ AM_CFLAGS = -D_GNU_SOURCE ${WFLAGS}
+ bin_PROGRAMS = aulastlog
+-check_PROGRAMS = aulastlog_test
+-TESTS = aulastlog_test.sh
+ noinst_HEADERS = aulastlog-llist.h
+ man_MANS = aulastlog.8
+
+ aulastlog_SOURCES = aulastlog.c aulastlog-llist.c
+ aulastlog_LDADD = ${top_builddir}/auparse/libauparse.la
+ aulastlog_DEPENDENCIES = ${top_builddir}/auparse/libauparse.la
+-
+-aulastlog_test_SOURCES = aulastlog.c aulastlog-llist.c aulastlog-test.c
+-aulastlog_test_LDADD = ${top_builddir}/auparse/libauparse.la
+-aulastlog_test_DEPENDENCIES = ${top_builddir}/auparse/libauparse.la
+-aulastlog_test_LDFLAGS = \
+-	-Wl,--wrap=auparse_get_timestamp \
+-	-Wl,--wrap=auparse_find_field \
+-	-Wl,--wrap=auparse_get_field_int
