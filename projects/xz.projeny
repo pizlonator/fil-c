@@ -1,8 +1,8 @@
-Archive: xz-5.8.4.tar.xz
-Origname: xz-5.8.4
+URL: https://github.com/tukaani-project/xz/releases/download/v5.8.5/xz-5.8.5.tar.xz fceb582d40cab2576ef27e90280bd2481d3cc4e68098c2d0e50ca728d904b39a
+Origname: xz-5.8.5
 Name: xz
 
-    xz 5.8.4 with the Fil-C port.
+    xz 5.8.5 with the Fil-C port.
 diff --git a/xz/src/liblzma/Makefile.am b/xz/src/liblzma/Makefile.am
 --- a/xz/src/liblzma/Makefile.am
 +++ b/xz/src/liblzma/Makefile.am
@@ -20,7 +20,7 @@ diff --git a/xz/src/liblzma/Makefile.am b/xz/src/liblzma/Makefile.am
 +	-XCClinker --version-script=$(top_srcdir)/src/liblzma/liblzma_linux.map
  endif
 
- liblzma_la_SOURCES += ../common/tuklib_physmem.c
+ liblzma_la_SOURCES += \
 diff --git a/xz/src/liblzma/Makefile.in b/xz/src/liblzma/Makefile.in
 --- a/xz/src/liblzma/Makefile.in
 +++ b/xz/src/liblzma/Makefile.in
