@@ -12,7 +12,11 @@
 
 #include "llvm/Transforms/Instrumentation/FilPizlonator.h"
 
+#include <llvm/Analysis/BlockFrequencyInfo.h>
+#include <llvm/Analysis/BranchProbabilityInfo.h>
 #include <llvm/Analysis/CFG.h>
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/Analysis/PostDominators.h>
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/Comdat.h>
 #include <llvm/IR/DebugInfo.h>
@@ -1385,6 +1389,14 @@ struct FrameEntry {
   FrameEntry() = default;
 
   FrameEntry(FrameEntryKind FEK, size_t Index): FEK(FEK), Index(Index) { }
+
+  bool operator==(const FrameEntry& Other) const {
+    return FEK == Other.FEK && Index == Other.Index;
+  }
+
+  bool operator!=(const FrameEntry& Other) const {
+    return !(*this == Other);
+  }
 };
 
 raw_ostream& operator<<(raw_ostream& OS, const FrameEntry& FE) {
@@ -1564,6 +1576,16 @@ static int inferSizeFromSuffix(char suffix) {
 enum class ExitAllowedMode {
   NotAllowed,
   Allowed
+};
+
+struct Upsilon {
+  PHINode* Phi { nullptr };
+  Value* V { nullptr };
+  BasicBlock* BB { nullptr };
+
+  Upsilon() = default;
+
+  Upsilon(PHINode* Phi, Value* V, BasicBlock* BB): Phi(Phi), V(V), BB(BB) { }
 };
 
 class Pizlonator {
@@ -3102,7 +3124,11 @@ class Pizlonator {
             Defined = LM.AI;
           }
         } else if (Live.count(I)) {
-          Live.erase(I);
+          if (isa<PHINode>(I)) {
+            // Phis are live all the way to the very top of the block. This way, Phis interfere with
+            // one another.
+          } else
+            Live.erase(I);
           Defined = I;
         } else if (pointerKindDirect(I) == PointerKind::Escaping)
           Dead.insert(I);
@@ -3125,6 +3151,10 @@ class Pizlonator {
         if (LifetimeMarker LM = analyzeLifetimeMarker(I)) {
           if (LM.LMK == LifetimeMarkerKind::End)
             Live.insert(LM.AI);
+        } else if (isa<PHINode>(I)) {
+          // All of the Phis a the top of a block cause their incoming values to be live in the
+          // predecessors. Those incoming values are not made live in this block (though they could
+          // still be live for other reasons).
         } else {
           for (Value* V : I->operand_values()) {
             if (Value* LV = LiveCast(V))
@@ -3133,7 +3163,7 @@ class Pizlonator {
         }
       }
     }
-
+    
     // The arguments interfere with one another.
     for (Argument& A1 : OldF->args()) {
       size_t NumA1Ptrs = countPtrs(A1.getType());
@@ -3164,26 +3194,123 @@ class Pizlonator {
       }
     }
 
-    // Make this deterministic by having a known order in which we process stuff.
-    std::vector<ValuePtr> Order;
-    for (Argument& A : OldF->args()) {
-      for (size_t PtrIndex = countPtrs(A.getType()); PtrIndex--;)
-        Order.push_back(ValuePtr(&A, PtrIndex));
+    if (verbose) {
+      errs() << "Interference before coalescing:\n";
+      for (auto& Pair : Interference) {
+        errs() << "Interference of " << Pair.first << ":\n";
+        for (ValuePtr V : Pair.second)
+          errs() << "    " << V << "\n";
+      }
     }
+
+    // Find all of the real instructions we have to worry about.
+    std::vector<Instruction*> RealInsts;
     for (BasicBlock* BB : Blocks) {
       for (Instruction& I : *BB) {
         Value* UP = underlyingPtr(&I).P;
         if (UP != &I || Dead.count(&I)) {
           for (size_t PtrIndex = countPtrs(I.getType()); PtrIndex--;)
             FrameIndexMap[ValuePtr(&I, PtrIndex)] = FrameEntry(FrameEntryKind::Ignored, 0);
-        } else {
-          for (size_t PtrIndex = countPtrsForValue(&I); PtrIndex--;)
-            Order.push_back(ValuePtr(&I, PtrIndex));
+        } else
+          RealInsts.push_back(&I);
+      }
+    }
+
+    // Find all of the Upsilons and try to coalesce them.
+    DominatorTree DT(*NewF);
+    LoopInfo LI(DT);
+    PostDominatorTree PDT(*NewF);
+    BranchProbabilityInfo BPI(*NewF, LI, /*TLI=*/nullptr, &DT, &PDT);
+    BlockFrequencyInfo BFI(*NewF, BPI, LI);
+    std::vector<Upsilon> Upsilons;
+    for (Instruction* I : RealInsts) {
+      if (PHINode* Phi = dyn_cast<PHINode>(I)) {
+        for (unsigned Index = Phi->getNumIncomingValues(); Index--;) {
+          if (!countPtrs(Phi->getType()))
+            continue;
+          Value* V = underlyingPtr(Phi->getIncomingValue(Index)).P;
+          assert(pointerKindDirect(V) == PointerKind::Escaping);
+          Upsilons.push_back(Upsilon(Phi, V, Phi->getIncomingBlock(Index)));
+        }
+      }
+    }
+    std::sort(Upsilons.begin(), Upsilons.end(), [&] (const Upsilon& A, const Upsilon& B) {
+      return BFI.getBlockFreq(A.BB).getFrequency() < BFI.getBlockFreq(B.BB).getFrequency();
+    });
+
+    std::unordered_map<Value*, PHINode*> Coalesced;
+    for (size_t UpsilonIndex = Upsilons.size(); UpsilonIndex--;) {
+      Upsilon U = Upsilons[UpsilonIndex];
+      while (Coalesced.count(U.Phi))
+        U.Phi = Coalesced[U.Phi];
+      while (Coalesced.count(U.V))
+        U.V = Coalesced[U.V];
+      if (U.Phi == U.V)
+        continue;
+      if (verbose)
+        errs() << "Considering coalescing " << U.Phi->getName() << "(" << U.Phi << ")"
+               << " and " << U.V->getName() << "(" << U.V << ", " << *U.V << ")\n";
+      // This loop over ptrs is weird but remember: except in cases of weird and unoptimized IR,
+      // Phis over ptrs will at this point be Phis over *individual* ptrs, not structs of them.
+      bool Interferes = false;
+      for (size_t Index = countPtrs(U.Phi->getType()); Index--;) {
+        if (!Interference.count(ValuePtr(U.Phi, Index)))
+          continue;
+        if (Interference[ValuePtr(U.Phi, Index)].count(ValuePtr(U.V, Index))) {
+          Interferes = true;
+          break;
+        }
+      }
+      if (Interferes) {
+        if (verbose)
+          errs() << "    Nope.\n";
+        continue;
+      }
+      if (verbose)
+        errs() << "    Can do!\n";
+      Coalesced[U.V] = U.Phi;
+      for (size_t Index = countPtrs(U.Phi->getType()); Index--;) {
+        std::unordered_set<ValuePtr> PhiInterference = Interference[ValuePtr(U.Phi, Index)];
+        std::unordered_set<ValuePtr> VInterference = Interference[ValuePtr(U.V, Index)];
+        for (ValuePtr VP : VInterference) {
+          Interference[ValuePtr(U.Phi, Index)].insert(VP);
+          Interference[VP].insert(ValuePtr(U.Phi, Index));
+        }
+        for (ValuePtr VP : PhiInterference) {
+          Interference[ValuePtr(U.V, Index)].insert(VP);
+          Interference[VP].insert(ValuePtr(U.V, Index));
         }
       }
     }
 
+    if (verbose) {
+      errs() << "Coalesce map:\n" ;
+      for (auto& Pair : Coalesced) {
+        errs() << "    " << Pair.first->getName() << "(" << Pair.first << ")" << " -> "
+               << Pair.second->getName() << "(" << Pair.second << ")\n";
+      }
+      errs() << "Interference after coalescing:\n";
+      for (auto& Pair : Interference) {
+        errs() << "Interference of " << Pair.first << ":\n";
+        for (ValuePtr V : Pair.second)
+          errs() << "    " << V << "\n";
+      }
+    }
+
+    // Make this deterministic by having a known order in which we process stuff.
+    std::vector<ValuePtr> Order;
+    for (Argument& A : OldF->args()) {
+      for (size_t PtrIndex = countPtrs(A.getType()); PtrIndex--;)
+        Order.push_back(ValuePtr(&A, PtrIndex));
+    }
+    for (Instruction* I : RealInsts) {
+      for (size_t PtrIndex = countPtrsForValue(I); PtrIndex--;)
+        Order.push_back(ValuePtr(I, PtrIndex));
+    }
+
     for (ValuePtr IP : Order) {
+      if (Coalesced.count(IP.V))
+        continue;
       const std::unordered_set<ValuePtr>& Adjacency = Interference[IP];
       for (size_t FrameIndex = NumSpecialFrameObjects; ; FrameIndex++) {
         bool Ok = true;
@@ -3207,6 +3334,17 @@ class Pizlonator {
           break;
         }
       }
+    }
+    for (ValuePtr IP : Order) {
+      if (!Coalesced.count(IP.V))
+        continue;
+      while (Coalesced.count(Coalesced[IP.V])) {
+        if (verbose)
+          errs() << "Short-circuiting " << *IP.V << " coalescing to " << *Coalesced[IP.V] << "\n";
+        Coalesced[IP.V] = Coalesced[Coalesced[IP.V]];
+      }
+      assert(FrameIndexMap.count(ValuePtr(Coalesced[IP.V], IP.PtrIndex)));
+      FrameIndexMap[IP] = FrameIndexMap[ValuePtr(Coalesced[IP.V], IP.PtrIndex)];
     }
 
     for (BasicBlock* BB : Blocks) {
@@ -3411,6 +3549,21 @@ class Pizlonator {
     }
 
     assert(!hasPtrs(T));
+  }
+
+  bool lowersAtSameIndices(Value* V1, Value* V2) {
+    if (verbose)
+      errs() << "Checking " << *V1 << " and " << *V2 << "\n";
+    if (isa<Constant>(V1) || isa<Constant>(V2))
+      return false;
+    assert(V1->getType() == V2->getType());
+    for (size_t Index = countPtrs(V1->getType()); Index--;) {
+      assert(FrameIndexMap.count(ValuePtr(V1, Index)));
+      assert(FrameIndexMap.count(ValuePtr(V2, Index)));
+      if (FrameIndexMap[ValuePtr(V1, Index)] != FrameIndexMap[ValuePtr(V2, Index)])
+        return false;
+    }
+    return true;
   }
 
   void recordLowers(Value* ValueKey, Type* T, Value* V, Instruction* InsertBefore) {
@@ -16753,11 +16906,8 @@ class Pizlonator {
       // FIXME: Maybe we don't need to split critical edges in those cases where the target is a
       // landing pad?
       //
-      // We split critical edges to handle the case where a phi has a constant input, and we need to
-      // lower the constant in the predecessor block. However, it's not clear if it's even necessary
-      // to split critical edges for that case. If we don't split, then at worst, the predecessors of
-      // phis, where the phi is reached via a critical edge, will have some constant lowering that is
-      // dead along the other edges.
+      // We split critical edges to handle the case where a phi has a constant input and to optimize
+      // lowers recording for phis.
       SplitAllCriticalEdges(F);
     }
   }
@@ -18101,8 +18251,45 @@ public:
             continue;
           }
           if (!Phis.empty()) {
-            for (PHINode* Phi : Phis)
-              recordLowers(Phi, I);
+            for (PHINode* Phi : Phis) {
+              // Do all or at least one of the incoming values share the same lowers index?
+              bool AllSame = true;
+              bool NoneSame = true;
+              bool InvokePredecessor = false;
+              for (unsigned Index = Phi->getNumIncomingValues(); Index--;) {
+                Value* V = underlyingPtr(Phi->getIncomingValue(Index)).P;
+                BasicBlock* BB = Phi->getIncomingBlock(Index);
+                if (lowersAtSameIndices(Phi, underlyingPtr(V).P))
+                  NoneSame = false;
+                else
+                  AllSame = false;
+                if (isa<InvokeInst>(BB->getTerminator())) {
+                  // If a predecessor is an Invoke then we play it safe. I'm not super sure we have
+                  // to, but like whatever.
+                  InvokePredecessor = true;
+                }
+              }
+              if (AllSame)
+                continue;
+              if (NoneSame || InvokePredecessor) {
+                recordLowers(Phi, I);
+                continue;
+              }
+              for (unsigned Index = Phi->getNumIncomingValues(); Index--;) {
+                Value* V = underlyingPtr(Phi->getIncomingValue(Index)).P;
+                BasicBlock* BB = Phi->getIncomingBlock(Index);
+                if (lowersAtSameIndices(Phi, V))
+                  continue;
+                assert(BB->getTerminator()->getType() == VoidTy ||
+                       isa<CallBrInst>(BB->getTerminator()));
+                if (isa<Constant>(V))
+                  continue;
+                assert(Phi->getType() == V->getType());
+                if (Argument* A = dyn_cast<Argument>(V))
+                  V = Args[A->getArgNo()];
+                recordLowers(Phi, Phi->getType(), V, BB->getTerminator());
+              }
+            }
             Phis.clear();
           }
           if (InvokeInst* II = dyn_cast<InvokeInst>(I))
@@ -18275,7 +18462,7 @@ public:
 
     if (lightVerbose || verbose)
       errs() << "Here's the pizlonated module:\n" << M << "\n";
-    assert(!verifyModule(M));
+    assert(!verifyModule(M, &errs()));
   }
 };
 

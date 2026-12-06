@@ -105,6 +105,8 @@ __SIZE_TYPE__ zgc_page_size(void);
    exit. */
 int zsys_raise_without_exit(int sig);
 
+void zdebug_dump_top_frame(void);
+
 #ifdef __cplusplus
 }
 #endif

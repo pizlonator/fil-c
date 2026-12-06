@@ -597,6 +597,7 @@ addSig nil, "int", "zmath_fegetround"
 addSig nil, "int", "zmath_fesetround", "int"
 addSig nil, "int", "zmath_fegetenv", "filc_ptr"
 addSig nil, "int", "zmath_fesetenv", "filc_ptr"
+addSig nil, "void", "zdebug_dump_top_frame"
 
 addSig "PAS_GLIBC", "filc_ptr", "FilLLVMJIT_Create"
 addSig "PAS_GLIBC", "void", "FilLLVMJIT_SetOption", "filc_ptr", "filc_ptr", "filc_ptr"

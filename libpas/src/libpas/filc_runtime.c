@@ -16073,6 +16073,42 @@ int filc_native_zmath_fesetenv(filc_thread* my_thread, filc_ptr envp_ptr)
     return fesetenv((const fenv_t*)filc_ptr_ptr(envp_ptr));
 }
 
+void filc_native_zdebug_dump_top_frame(filc_thread* my_thread)
+{
+    filc_frame* frame = my_thread->top_frame->parent;
+    PAS_ASSERT(frame->origin);
+    const filc_function_origin* function_origin = filc_origin_get_function_origin(frame->origin);
+    PAS_ASSERT(function_origin);
+    pas_log("Dumping roots for ");
+    filc_origin_dump_all_inline(frame->origin, "; ", pas_log_stream);
+    pas_log(" with num_lowers_ish = %u, num_setjmps = %u, num_stack_auxes = %u\n",
+            function_origin->base.num_lowers_ish,
+            function_origin->num_setjmps,
+            function_origin->num_stack_auxes);
+    PAS_ASSERT(function_origin->base.num_lowers_ish < UINT_MAX);
+    size_t index;
+    for (index = function_origin->base.num_lowers_ish; index--;) {
+        pas_log("    lower[%zu] = %p\n", index, frame->lowers[index]);
+        if (filc_function_origin_lower_index_is_stack_aux(function_origin, index)) {
+            filc_stack_aux* stack_aux = (filc_stack_aux*)frame->lowers[index];
+            if (!stack_aux) {
+                pas_log("        Skipping null stack aux\n");
+                continue;
+            }
+            pas_log("        stack aux %p with num_lowers = %zu\n",
+                    stack_aux, stack_aux->num_lowers);
+            PAS_ASSERT(stack_aux->num_lowers < UINT_MAX);
+            size_t aux_index;
+            for (aux_index = stack_aux->num_lowers; aux_index--;) {
+                pas_log("            Found thread root in stack aux %p\n",
+                        stack_aux->lowers[aux_index]);
+            }
+            continue;
+        }
+        pas_log("    Found thread root %p\n", frame->lowers[index]);
+    }
+}
+
 PAS_END_EXTERN_C;
 
 #endif /* PAS_ENABLE_FILC */
