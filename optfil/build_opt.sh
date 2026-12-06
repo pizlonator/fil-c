@@ -273,7 +273,7 @@ tar -xf $FILCSRC/projects/xz/pizlonated-xz.tar.gz
 cd pizlonated-xz
 CC=/opt/fil/bin/filcc CXX=/opt/fil/bin/fil++ ./configure --prefix=/opt/fil \
     --disable-static \
-    --docdir=/opt/fil/share/doc/xz-5.8.4
+    --docdir=/opt/fil/share/doc/xz-5.8.5
 make -j `nproc`
 make -j `nproc` install
 cd ..
@@ -503,8 +503,8 @@ CC='/opt/fil/bin/filcc -yolo-assembler' CXX=/opt/fil/bin/fil++ ./config --prefix
 make -j `nproc`
 sed -i '/INSTALL_LIBS/s/libcrypto.a libssl.a//' Makefile
 make -j `nproc` MANSUFFIX=ssl install
-mv -v /opt/fil/share/doc/openssl /opt/fil/share/doc/openssl-4.0.3
-cp -vfr doc/* /opt/fil/share/doc/openssl-4.0.3
+mv -v /opt/fil/share/doc/openssl /opt/fil/share/doc/openssl-4.0.4
+cp -vfr doc/* /opt/fil/share/doc/openssl-4.0.4
 cd ..
 rm -rf pizlonated-openssl
 hash -r
@@ -539,7 +539,7 @@ cd ..
 rm -rf pizlonated-libuv
 hash -r
 
-tar -xf $FILCSRC/projects/audit-userspace-4.2.1/pizlonated-audit.tar.gz
+tar -xf $FILCSRC/projects/audit-userspace/pizlonated-audit.tar.gz
 cd pizlonated-audit
 autoreconf -f --install
 CC=/opt/fil/bin/filcc CXX=/opt/fil/bin/fil++ CC_FOR_BUILD=/opt/fil/bin/filcc ./configure --prefix=/opt/fil --without-io_uring --without-python3 --disable-zos-remote
@@ -556,7 +556,7 @@ cd ..
 rm -rf pizlonated-keyutils
 hash -r
 
-tar -xf $FILCSRC/projects/libsepol-3.11/pizlonated-sepol.tar.gz
+tar -xf $FILCSRC/projects/libsepol/pizlonated-sepol.tar.gz
 cd pizlonated-sepol
 make -j `nproc` CC=/opt/fil/bin/filcc CXX=/opt/fil/bin/fil++ DESTDIR=/opt/fil PREFIX=/
 make -j `nproc` CC=/opt/fil/bin/filcc CXX=/opt/fil/bin/fil++ DESTDIR=/opt/fil PREFIX=/ install
@@ -564,7 +564,7 @@ cd ..
 rm -rf pizlonated-sepol
 hash -r
 
-tar -xf $FILCSRC/projects/libselinux-3.11/pizlonated-selinux.tar.gz
+tar -xf $FILCSRC/projects/libselinux/pizlonated-selinux.tar.gz
 cd pizlonated-selinux
 make -j `nproc` CC=/opt/fil/bin/filcc CXX=/opt/fil/bin/fil++ DESTDIR=/opt/fil PREFIX=/
 make -j `nproc` CC=/opt/fil/bin/filcc CXX=/opt/fil/bin/fil++ DESTDIR=/opt/fil PREFIX=/ install
@@ -690,7 +690,7 @@ hash -r
 
 tar -xf $FILCSRC/projects/flex/pizlonated-flex.tar.gz
 cd pizlonated-flex
-# flex 2.7.10's AX_PROG_CC_FOR_BUILD ignores $CC and searches for a build
+# flex's AX_PROG_CC_FOR_BUILD ignores $CC and searches for a build
 # compiler, falling back to host gcc.  Host gcc would then link with
 # /opt/fil/bin/ld (first in PATH), which cannot load gcc's liblto_plugin.so.
 # filcc is a native compiler for the build machine, so just use it.

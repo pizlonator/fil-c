@@ -101,16 +101,16 @@ filc/projeny package \
     projects/flex.projeny projects/flex/pizlonated-flex.tar.gz \
     projects/gawk.projeny projects/gawk/pizlonated-gawk.tar.gz \
     projects/p11-kit.projeny projects/p11-kit/pizlonated-p11-kit.tar.gz \
-    projects/zstd.projeny projects/zstd/pizlonated-zstd.tar.gz
+    projects/zstd.projeny projects/zstd/pizlonated-zstd.tar.gz \
+    projects/audit-userspace.projeny projects/audit-userspace/pizlonated-audit.tar.gz \
+    projects/libsepol.projeny projects/libsepol/pizlonated-sepol.tar.gz \
+    projects/libselinux.projeny projects/libselinux/pizlonated-selinux.tar.gz
 
 ./package-source.sh projects/libxcrypt-4.5.2 pizlonated-libxcrypt
 ./package-source.sh projects/bash-5.3 pizlonated-bash
 ./package-source.sh projects/binutils-2.47 pizlonated-binutils
-./package-source.sh projects/audit-userspace-4.2.1 pizlonated-audit
 ./package-source.sh projects/keyutils-1.6.3 pizlonated-keyutils
 ./package-source.sh projects/dummy-pam-ecryptfs pizlonated-dummy-pam-ecryptfs
-./package-source.sh projects/libsepol-3.11 pizlonated-sepol
-./package-source.sh projects/libselinux-3.11 pizlonated-selinux
 ./package-source.sh projects/sudo-1.9.17p2 pizlonated-sudo
 ./package-source.sh projects/sed-4.10 pizlonated-sed
 ./package-source.sh projects/bison-3.8.2 pizlonated-bison
