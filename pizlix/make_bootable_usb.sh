@@ -119,19 +119,9 @@ then
     exit 1
 fi
 
-# --- Defense: device must be a removable USB stick ------------------------
+# --- Defense: device must be a USB stick ------------------------
 
-# Check 1: the removable flag in sysfs.
-REMOVABLE=$(cat "/sys/block/$DEVNAME/removable" 2>/dev/null || echo "")
-if [ "$REMOVABLE" != "1" ]
-then
-    echo "Error: $DEVICE is not marked as removable" >&2
-    echo "       (removable=${REMOVABLE:-<unknown>})." >&2
-    echo "       Refusing to write to a non-removable device." >&2
-    exit 1
-fi
-
-# Check 2: transport must be USB (via lsblk).
+# Check 1: transport must be USB (via lsblk).
 TRAN=$(lsblk -dn -o TRAN "$DEVICE" 2>/dev/null | tr -d '[:space:]')
 if [ -z "$TRAN" ]
 then
@@ -146,7 +136,7 @@ then
     exit 1
 fi
 
-# Check 3: confirm via udevadm that the bus is USB.
+# Check 2: confirm via udevadm that the bus is USB.
 BUS=$(udevadm info --query=property --name="$DEVICE" 2>/dev/null \
       | grep '^ID_BUS=' | cut -d= -f2)
 if [ -z "$BUS" ]
