@@ -112,5 +112,6 @@ test ! -d projects/pizfix
 ./build_ruby.sh
 ./build_bison.sh
 ./build_benchmarks.sh
+./build_jsconly.sh
 
 test ! -d projects/pizfix
