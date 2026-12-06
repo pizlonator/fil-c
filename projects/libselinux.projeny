@@ -1,0 +1,27 @@
+URL: https://github.com/SELinuxProject/selinux/releases/download/v3.12/libselinux-3.12.tar.gz 8f5ed3854ba3e7fc84f9bc7d61cc009ee861e77bacf051fc0b0789216926ac3b
+Origname: libselinux-3.12
+Name: libselinux
+
+    libselinux 3.12 with the Fil-C port (pass --version-script directly instead of buried in a -Wl, comma list; see the 3.9 port in cf86ab0e678c). Rebased from 3.11 to 3.12.
+diff --git a/libselinux/src/Makefile b/libselinux/src/Makefile
+--- a/libselinux/src/Makefile
++++ b/libselinux/src/Makefile
+@@ -94,7 +94,8 @@
+
+ override CFLAGS += $(LFS_CFLAGS)
+
+-LD_SONAME_FLAGS=-soname,$(LIBSO),--version-script=libselinux.map,-z,defs,-z,relro
++LD_SONAME_FLAGS=-soname,$(LIBSO),-z,defs,-z,relro
++EXTRA_LFLAGS=--version-script=libselinux.map
+
+ ifeq ($(OS), Darwin)
+ override CFLAGS += -I/opt/local/include
+@@ -166,7 +167,7 @@
+ 	$(RANLIB) $@
+
+ $(LIBSO): $(LOBJS)
+-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -fPIC -shared -o $@ $^ $(PCRE_LDLIBS) $(FTS_LDLIBS) -ldl -Wl,$(LD_SONAME_FLAGS)$(EXTRA_LD_FLAGS:%=,%)
++	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -fPIC -shared -o $@ $^ $(PCRE_LDLIBS) $(FTS_LDLIBS) -ldl -Wl,$(LD_SONAME_FLAGS)$(EXTRA_LD_FLAGS:%=,%) $(EXTRA_LFLAGS)
+ 	ln -sf $@ $(TARGET)
+
+ $(LIBPC): $(LIBPC).in ../VERSION

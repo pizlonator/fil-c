@@ -1,0 +1,27 @@
+URL: https://github.com/SELinuxProject/selinux/releases/download/v3.12/libsepol-3.12.tar.gz add013b7d6daf50a70468154896f18a5e8d8a7bc2e0195ea6b2d6c55a67e2459
+Origname: libsepol-3.12
+Name: libsepol
+
+    libsepol 3.12 with the Fil-C port (pass --version-script directly instead of buried in a -Wl, comma list; see the 3.9 port in cf86ab0e678c). Rebased from 3.11 to 3.12.
+diff --git a/libsepol/src/Makefile b/libsepol/src/Makefile
+--- a/libsepol/src/Makefile
++++ b/libsepol/src/Makefile
+@@ -35,7 +35,8 @@
+ override CFLAGS += -DHAVE_REALLOCARRAY
+ endif
+
+-LD_SONAME_FLAGS=-soname,$(LIBSO),--version-script=$(LIBMAP),-z,defs
++LD_SONAME_FLAGS=-soname,$(LIBSO),-z,defs
++EXTRA_LFLAGS=--version-script=$(LIBMAP)
+
+ LN=ln
+ OS := $(shell uname)
+@@ -58,7 +59,7 @@
+ 	$(RANLIB) $@
+
+ $(LIBSO): $(LOBJS) $(LIBMAP)
+-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -fPIC -shared -o $@ $(LOBJS) -Wl,$(LD_SONAME_FLAGS)
++	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -fPIC -shared -o $@ $(LOBJS) -Wl,$(LD_SONAME_FLAGS) $(EXTRA_LFLAGS)
+ 	ln -sf $@ $(TARGET) 
+
+ $(LIBPC): $(LIBPC).in ../VERSION
