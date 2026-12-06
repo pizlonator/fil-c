@@ -1,16 +1,18 @@
-URL: https://github.com/linux-pam/linux-pam/releases/download/v1.7.3/Linux-PAM-1.7.3.tar.xz 8bce4bc50c42c909cd8b4cc33c0d42a8ab058ba58d616cce49c2c4c82d970b32
-Origname: Linux-PAM-1.7.3
+URL: https://github.com/linux-pam/linux-pam/releases/download/v1.7.4/Linux-PAM-1.7.4.tar.xz 7d151f8fe0e98c0ca0a437f20df0ac77c99a444d6549eaed8a054d4eefa6c23a
+Origname: Linux-PAM-1.7.4
 Name: Linux-PAM
 
-    Linux-PAM 1.7.3 rebased from 1.7.2 and converted from the deprecated
-    legacy-directory mode to a URL-based projeny project.  The Fil-C
-    patch is carried over from projects/Linux-PAM-1.7.2 (initial commit
-    028788ad2113): the linker-driver version-script fix and the backport
-    of the Ubuntu 1.7.0-5ubuntu2 patches.  The intermediate configurable-
-    config-location and sysconfdir changes (9aebcb5f502c, 9e12702d0507)
-    canceled out in the 1.7.2 patch, so they are not carried over;
-    upstream already hardcodes /etc and build_opt.sh passes
-    -D sysconfdir=/etc.  Two cosmetic pieces of the Ubuntu backport
+    Linux-PAM 1.7.4 rebased from 1.7.3 (itself rebased from 1.7.2 and
+    converted from the deprecated legacy-directory mode to a URL-based
+    projeny project).  The Fil-C patch is carried over from
+    projects/Linux-PAM-1.7.2 (initial commit 028788ad2113): the linker-driver
+    version-script fix and the backport of the Ubuntu 1.7.0-5ubuntu2 patches.
+    The intermediate configurable-config-location and sysconfdir changes
+    (9aebcb5f502c, 9e12702d0507) canceled out in the 1.7.2 patch, so they are
+    not carried over; upstream already hardcodes /etc and build_opt.sh passes
+    -D sysconfdir=/etc.  The 1.7.4 rebase renumbered the pam_unix obscure /
+    nullok_secure ctrl flags after upstream's new BLOWFISH_ALIAS flag
+    (34/35, UNIX_CTRLS_ 36).  Two cosmetic pieces of the Ubuntu backport
     could not be carried over: the removal of the pam_env user_readenv
     deprecation-notice logging and the removal of the use_uid
     documentation from pam_wheel.8.xml.  Both are pure line-deletion
@@ -106,7 +108,7 @@ diff --git a/Linux-PAM/libpamc/meson.build b/Linux-PAM/libpamc/meson.build
 diff --git a/Linux-PAM/modules/module-meson.build b/Linux-PAM/modules/module-meson.build
 --- a/Linux-PAM/modules/module-meson.build
 +++ b/Linux-PAM/modules/module-meson.build
-@@ -106,6 +106,7 @@
+@@ -107,6 +107,7 @@
                      'pam_unix_auth.c',
                      'pam_unix_passwd.c',
                      'pam_unix_sess.c',
@@ -114,7 +116,7 @@ diff --git a/Linux-PAM/modules/module-meson.build b/Linux-PAM/modules/module-mes
                      'support.c',
                      'passverify.c',
                      'md5_good.c',
-@@ -132,7 +133,7 @@
+@@ -133,7 +134,7 @@
  pam_module_map_path = meson.current_source_dir() / pam_module_map
 
  pam_module_link_deps = [pam_module_map]
@@ -145,7 +147,7 @@ diff --git a/Linux-PAM/modules/pam_limits/limits.conf b/Linux-PAM/modules/pam_li
 diff --git a/Linux-PAM/modules/pam_limits/limits.conf.5.xml b/Linux-PAM/modules/pam_limits/limits.conf.5.xml
 --- a/Linux-PAM/modules/pam_limits/limits.conf.5.xml
 +++ b/Linux-PAM/modules/pam_limits/limits.conf.5.xml
-@@ -272,6 +272,12 @@
+@@ -273,6 +273,12 @@
                  <para>Timeout for real-time tasks in microseconds (Linux 2.6.25 and higher)</para>
                </listitem>
              </varlistentry>
@@ -267,10 +269,21 @@ diff --git a/Linux-PAM/modules/pam_limits/pam_limits.c b/Linux-PAM/modules/pam_l
 diff --git a/Linux-PAM/modules/pam_motd/pam_motd.8.xml b/Linux-PAM/modules/pam_motd/pam_motd.8.xml
 --- a/Linux-PAM/modules/pam_motd/pam_motd.8.xml
 +++ b/Linux-PAM/modules/pam_motd/pam_motd.8.xml
-@@ -112,6 +112,17 @@
+@@ -113,6 +113,28 @@
            </para>
          </listitem>
        </varlistentry>
++      <varlistentry>
++        <term>
++          <option>noupdate</option>
++        </term>
++        <listitem>
++          <para>
++            Don't run the scripts in <filename>/etc/update-motd.d</filename>
++            to refresh the motd file.
++          </para>
++        </listitem>
++      </varlistentry>
 +      <varlistentry>
 +        <term>
 +          <option>noupdate</option>
@@ -541,10 +554,83 @@ new file mode 100644
 diff --git a/Linux-PAM/modules/pam_unix/pam_unix.8.xml b/Linux-PAM/modules/pam_unix/pam_unix.8.xml
 --- a/Linux-PAM/modules/pam_unix/pam_unix.8.xml
 +++ b/Linux-PAM/modules/pam_unix/pam_unix.8.xml
-@@ -394,6 +394,79 @@
+@@ -399,6 +399,152 @@
        </varlistentry>
        <varlistentry>
          <term>
++          <option>obscure</option>
++        </term>
++        <listitem>
++          <para>
++            Enable some extra checks on password strength.  These checks
++            are based on the "obscure" checks in the original shadow
++            package.  The behavior is similar to the pam_cracklib
++            module, but for non-dictionary-based checks.  The following
++            checks are implemented:
++            <variablelist>
++              <varlistentry>
++                <term>
++                  <option>Palindrome</option>
++                </term>
++                <listitem>
++                  <para>
++                    Verifies that the new password is not a palindrome
++                    of (i.e., the reverse of) the previous one.
++                  </para>
++                </listitem>
++              </varlistentry>
++              <varlistentry>
++                <term>
++                  <option>Case Change Only</option>
++                </term>
++                <listitem>
++                  <para>
++                    Verifies that the new password isn't the same as the
++                    old one with a change of case.
++                  </para>
++                </listitem>
++              </varlistentry>
++              <varlistentry>
++                <term>
++                  <option>Similar</option>
++                </term>
++                <listitem>
++                  <para>
++                    Verifies that the new password isn't too much like
++                    the previous one.
++                  </para>
++                </listitem>
++              </varlistentry>
++              <varlistentry>
++                <term>
++                  <option>Simple</option>
++                </term>
++                <listitem>
++                  <para>
++                    Is the new password too simple?  This is based on
++                    the length of the password and the number of
++                    different types of characters (alpha, numeric, etc.)
++                    used.
++                  </para>
++                </listitem>
++              </varlistentry>
++              <varlistentry>
++                <term>
++                  <option>Rotated</option>
++                </term>
++                <listitem>
++                  <para>
++                    Is the new password a rotated version of the old
++                    password?  (E.g., "billy" and "illyb")
++                  </para>
++                </listitem>
++              </varlistentry>
++            </variablelist>
++          </para>
++        </listitem>
++      </varlistentry>
++      <varlistentry>
++        <term>
 +          <option>obscure</option>
 +        </term>
 +        <listitem>
@@ -666,19 +752,19 @@ diff --git a/Linux-PAM/modules/pam_unix/support.h b/Linux-PAM/modules/pam_unix/s
 
  /*
   * File to read value of ENCRYPT_METHOD from.
-@@ -100,8 +101,10 @@
- #define UNIX_YESCRYPT_PASS       30     /* new password hashes will use yescrypt */
- #define UNIX_NULLRESETOK         31     /* allow empty password if password reset is enforced */
- #define UNIX_EXPIRED_ONLY        32	/* only allow setting if password expired */
-+#define UNIX_OBSCURE_CHECKS      33	/* enable obscure checks on passwords */
-+#define UNIX_NULLOK_SECURE       34	/* deprecated alias for nullok */
+@@ -101,8 +102,10 @@
+ #define UNIX_YESCRYPT_PASS       31     /* new password hashes will use yescrypt */
+ #define UNIX_NULLRESETOK         32     /* allow empty password if password reset is enforced */
+ #define UNIX_EXPIRED_ONLY        33	/* only allow setting if password expired */
++#define UNIX_OBSCURE_CHECKS      34	/* enable obscure checks on passwords */
++#define UNIX_NULLOK_SECURE       35	/* deprecated alias for nullok */
  /* -------------- */
--#define UNIX_CTRLS_              33	/* number of ctrl arguments defined */
-+#define UNIX_CTRLS_              35	/* number of ctrl arguments defined */
+-#define UNIX_CTRLS_              34	/* number of ctrl arguments defined */
++#define UNIX_CTRLS_              36	/* number of ctrl arguments defined */
 
  /*
   * Mask of all hash algorithm flags, used for mutual exclusion:
-@@ -154,6 +157,8 @@
+@@ -156,6 +159,8 @@
  /* UNIX_YESCRYPT_PASS */       {"yescrypt",         _ALL_ON_^UNIX_HASH_ALGO_FLAGS,010000000000, 1},
  /* UNIX_NULLRESETOK */         {"nullresetok",      _ALL_ON_,                    020000000000, 0},
  /* UNIX_EXPIRED_ONLY */        {NULL,               _ALL_ON_,                    040000000000, 0},
