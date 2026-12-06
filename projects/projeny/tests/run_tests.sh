@@ -1149,6 +1149,40 @@ run_in "$T21" expect_ok "clean rebase with pending add" "$PROJENY" rebase fake.p
 expect_file_contains "rebase preserves pending add" "$T21/.fake.projeny.status" "Added: src/pending.c"
 expect_file_contains "rebase keeps pending file" "$T21/fake/src/pending.c" "pending new"
 
+# ----------------------------------------- 21b. rebase ignores untracked riders
+# Untracked riders — files in the workdir that were never `projeny add`ed —
+# are NOT uncommitted work: the clean-tree check ignores them exactly like
+# commit leaves them out of the patch, and they ride across the rebase the
+# way setup's merge paths keep them. The packaging flow writes such a file
+# into the workdir itself (`projeny package <f>
+# <workdir>/pizlonated-<name>.tar.gz`), so a checkout that merely packaged
+# must rebase without a refusal. A MODIFIED tracked file still refuses (§13).
+T21B="$ROOT/t21b"
+make_tarballs "$T21B" fake
+write_projeny "$T21B" fake 1.0 fake
+(cd "$T21B" && "$PROJENY" setup fake.projeny >/dev/null 2>&1)
+printf 'fake tarball bytes\n' > "$T21B/fake/pizlonated-fake.tar.gz"
+printf 'rider notes\n' > "$T21B/fake/RIDER.txt"
+ln -s r.txt "$T21B/fake/riderlink"
+run_in "$T21B" expect_ok "rebase ignores untracked riders" "$PROJENY" rebase fake.projeny fake-2.0.tar.gz
+expect_file_contains "rebase carries binary rider" "$T21B/fake/pizlonated-fake.tar.gz" "fake tarball bytes"
+expect_file_contains "rebase carries text rider" "$T21B/fake/RIDER.txt" "rider notes"
+if [ -L "$T21B/fake/riderlink" ] && [ "$(readlink "$T21B/fake/riderlink")" = "r.txt" ]; then
+    ok "rebase carries symlink rider"
+else
+    fail "rebase carries symlink rider" "ls: $(ls -l "$T21B/fake/riderlink" 2>&1)"
+fi
+expect_file_contains "rider rebase updates Archive" "$T21B/fake.projeny" "Archive: fake-2.0.tar.gz"
+# The riders stay out of the patch: a fresh setup of the rebased file holds
+# no rider (they are untracked, exactly like before the rebase).
+rm -rf "$T21B/fake" "$T21B/.fake.projeny.status"
+run_in "$T21B" expect_ok "fresh setup after rider rebase" "$PROJENY" setup fake.projeny
+if [ ! -e "$T21B/fake/RIDER.txt" ]; then
+    ok "text rider stays out of the stored patch"
+else
+    fail "text rider stays out of the stored patch" "the rider committed itself"
+fi
+
 # ----------------------------------------- 22. bare resolve path UX
 # resolve must accept the stored wid-relative form without the <Name>/ prefix.
 T22="$ROOT/t22"

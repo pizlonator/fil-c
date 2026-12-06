@@ -2029,6 +2029,55 @@ void reconcile_binaries(const std::string& workdir,
     }
 }
 
+// Carry a workdir's untracked text and symlink riders into `to_tree`,
+// completing for text what reconcile_binaries does for binaries: a workdir
+// entry absent from the incoming tree AND absent from `tracked_tree` (the
+// tracked base tree the workdir was set up from) is user data, not tracked
+// content, so replacing the tree must not lose it. A path present in
+// `tracked_tree` but absent from `to_tree` is an upstream deletion and is
+// NOT carried — skipping the copy lets the replacement delete it, exactly
+// like an untouched tracked text file. An empty `tracked_tree` keeps the
+// unchecked carry-everything behavior (the caller has no base tree at
+// hand), matching reconcile_binaries' contract. Binaries never reach here:
+// reconcile_binaries owns them, with the same tracked_tree rule.
+void carry_untracked_riders(const std::string& workdir,
+                            const std::string& to_tree,
+                            const std::string& tracked_tree)
+{
+    if (!is_dir(workdir) || !is_dir(to_tree))
+        return; // nothing to carry from or into
+    std::vector<std::string> stack;
+    stack.push_back("");
+    while (!stack.empty()) {
+        std::string d = stack.back();
+        stack.pop_back();
+        std::string abs = d.empty() ? workdir : join_path(workdir, d);
+        for (const std::string& name : list_dir_names(abs)) {
+            std::string rel = d.empty() ? name : d + "/" + name;
+            if (vcs_is_scratch_rel(rel))
+                continue;
+            std::string full = join_path(workdir, rel);
+            struct stat lst;
+            if (lstat(full.c_str(), &lst) != 0)
+                die("cannot stat '" + full + "': " + strerror(errno));
+            if (S_ISDIR(lst.st_mode)) {
+                stack.push_back(rel);
+                continue;
+            }
+            if (S_ISREG(lst.st_mode) && is_binary_file(full))
+                continue; // reconcile_binaries owns binaries
+            std::string o = join_path(to_tree, rel);
+            if (path_exists(o))
+                continue; // the incoming tree has its own content there
+            if (!tracked_tree.empty() &&
+                path_exists(join_path(tracked_tree, rel)))
+                continue; // tracked content the new version dropped: delete
+            make_dirs(dirname_of(o));
+            copy_path_preserving(full, o);
+        }
+    }
+}
+
 // Relative paths present as non-directories in `from_tree` but absent from
 // `to_tree` — the files the incoming tree drops relative to the base the
 // workdir was set up from. Sorted, unique. Same walk shape as
@@ -6380,20 +6429,38 @@ int cmd_rebase(const std::string& projeny_arg,
         if (built) {
             // Replay recorded pending ops onto the expected tree, then
             // require the workdir to match exactly: any other delta is
-            // uncommitted work. Untracked adds are omitted from the diff
-            // (a built checkout's untracked junk makes this check read
-            // nothing and allocate nothing) and arrive as paths instead,
-            // so they count as a mismatch here exactly like the add blocks
-            // they used to be: the disjunction is equivalent to the old
-            // non-emptiness test, and only emptiness is consulted below.
+            // uncommitted work. Untracked riders are the one exception:
+            // files the workdir holds that neither the base+patch tree nor
+            // a replayed pending add accounts for are NOT uncommitted work —
+            // `commit` leaves them out of the patch the way git leaves
+            // untracked files out of commits, and the packaging flow
+            // (`projeny package <f> <workdir>/pizlonated-*.tar.gz`)
+            // legitimately leaves such a tarball sitting in the workdir.
+            // Filter them out of the cleanliness diff with add_keep, fed
+            // the pending adds and rename destinations exactly like
+            // commit's keep list; every other delta — a modified tracked
+            // file, an unregistered disappearance — still counts.
+            // omit_untracked_add_blocks makes that filtering memory-safe:
+            // with add_keep non-null it omits exactly the adds the keep
+            // filter would drop (the riders), so the patch is
+            // byte-identical to leaving the flag off and the refusal to
+            // consider riders uncommitted work needs no extra disjunct —
+            // but the omitted adds' content is never read into memory (one
+            // lstat plus one open probe per file instead of one read each),
+            // so a built checkout's untracked junk costs syscalls, not
+            // gigabytes. The escape-symlink refusal still fires at diff
+            // time, before the omit decision, exactly like the unflagged
+            // diff.
             replay_pending_ops(st, workdir, expect, "check for uncommitted work");
-            std::vector<std::string> untracked_adds;
-            VcsDiffOpts dopts;
-            dopts.omit_untracked_add_blocks = true;
-            dopts.untracked_adds = &untracked_adds;
+            std::vector<std::string> rebase_add_keep = st.added;
+            for (const auto& rn : st.renamed)
+                rebase_add_keep.push_back(rn.second);
+            VcsDiffOpts clean_opts;
+            clean_opts.add_keep = &rebase_add_keep;
+            clean_opts.omit_untracked_add_blocks = true;
             std::string U =
-                vcs_diff_trees_ex(expect, workdir, cur.name, dopts);
-            if (!normalize_patch_text(U).empty() || !untracked_adds.empty()) {
+                vcs_diff_trees_ex(expect, workdir, cur.name, clean_opts);
+            if (!normalize_patch_text(U).empty()) {
                 if (!cur.is_projeny_based()) {
                     // Archive- and URL-based projects keep the classic
                     // clean-tree law: their base bytes are frozen (the
@@ -7252,6 +7319,13 @@ int cmd_rebase(const std::string& projeny_arg,
     // tracked_tree above: an upstream binary deletion deletes, it does not
     // resurrect).
     reconcile_binaries(workdir, tree, true, tracked_tree);
+    // Untracked text and symlink riders ride along the same way (the
+    // clean-tree check above ignored them exactly like commit does, so
+    // without this carry the workdir swap below would silently drop them —
+    // setup's merge paths keep such riders, and rebase must not lose user
+    // data setup would keep). Tracked content the new version drops still
+    // deletes: the carry skips anything tracked_tree names.
+    carry_untracked_riders(workdir, tree, tracked_tree);
     if (path_exists(workdir) && !remove_recursive(workdir))
         die("cannot remove existing workdir '" + workdir + "'");
     move_path(tree, workdir);
