@@ -1,12 +1,12 @@
-URL: https://github.com/libffi/libffi/releases/download/v3.8.2/libffi-3.8.2.tar.gz ad67025851efb2e0562337057d1f7160686fe724ec7cfe83b9bed51c041eb6d9
-Origname: libffi-3.8.2
+URL: https://github.com/libffi/libffi/releases/download/v3.8.3/libffi-3.8.3.tar.gz b14c16c6381beef06fd2dd6df16f8b69fa90f0fc2e6ef2d877e0b4b248e1d156
+Origname: libffi-3.8.3
 Name: libffi
 
-    libffi 3.8.2 with the Fil-C port (FFI_FILC ABI on x86_64 and aarch64).
+    libffi 3.8.3 with the Fil-C port (FFI_FILC ABI on x86_64 and aarch64).
 diff --git a/libffi/Makefile.am b/libffi/Makefile.am
 --- a/libffi/Makefile.am
 +++ b/libffi/Makefile.am
-@@ -128,7 +128,7 @@
+@@ -129,7 +129,7 @@
 
  if LIBFFI_BUILD_VERSIONED_SHLIB
  if LIBFFI_BUILD_VERSIONED_SHLIB_GNU
@@ -18,7 +18,7 @@ diff --git a/libffi/Makefile.am b/libffi/Makefile.am
 diff --git a/libffi/Makefile.in b/libffi/Makefile.in
 --- a/libffi/Makefile.in
 +++ b/libffi/Makefile.in
-@@ -623,7 +623,7 @@
+@@ -624,7 +624,7 @@
  LTLDFLAGS = $(shell $(SHELL) $(top_srcdir)/libtool-ldflags $(LDFLAGS))
  AM_CFLAGS = $(am__append_3)
  @LIBFFI_BUILD_VERSIONED_SHLIB_FALSE@libffi_version_script = 
@@ -110,7 +110,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
  /* Force FFI_TYPE_LONGDOUBLE to be different than FFI_TYPE_DOUBLE;
     all further uses in this file will refer to the 128-bit type.  */
  #if FFI_TYPE_DOUBLE != FFI_TYPE_LONGDOUBLE
-@@ -238,6 +242,86 @@
+@@ -245,6 +249,86 @@
    return candidate * 4 + (4 - count);
  }
 
@@ -197,7 +197,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
  /* Representation of the procedure call argument marshalling
     state.
 
-@@ -336,6 +420,10 @@
+@@ -345,6 +429,10 @@
    return memcpy (dest, value, size);
  }
 
@@ -208,7 +208,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
  static ffi_arg
  extend_integer_type (void *source, int type)
  {
-@@ -396,6 +484,10 @@
+@@ -405,6 +493,10 @@
      }
  }
 
@@ -219,7 +219,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
  #if defined(_MSC_VER) && !defined(__clang__)
  void extend_hfa_type (void *dest, void *src, int h);
  #else
-@@ -532,6 +624,10 @@
+@@ -541,6 +633,10 @@
  }
  #endif
 
@@ -230,7 +230,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
  /* Either allocate an appropriate register for the argument type, or if
     none are available, allocate a stack slot and return a pointer
     to the allocated space.  */
-@@ -577,6 +673,8 @@
+@@ -586,6 +682,8 @@
    return ret;
  }
 
@@ -239,7 +239,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
  ffi_status FFI_HIDDEN
  ffi_prep_cif_machdep (ffi_cif *cif)
  {
-@@ -584,6 +682,24 @@
+@@ -593,6 +691,24 @@
    size_t bytes = cif->bytes;
    int flags, i, n;
 
@@ -264,7 +264,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
    switch (rtype->type)
      {
      case FFI_TYPE_VOID:
-@@ -649,7 +765,32 @@
+@@ -658,7 +774,32 @@
        abort();
      }
 
@@ -297,7 +297,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
      if (is_vfp_type (cif->arg_types[i]))
        {
  	flags |= AARCH64_FLAG_ARG_V;
-@@ -697,6 +838,7 @@
+@@ -706,6 +847,7 @@
  #endif
 
    return FFI_OK;
@@ -305,7 +305,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
  }
 
  #if defined (__APPLE__)
-@@ -713,9 +855,20 @@
+@@ -722,6 +864,16 @@
  ffi_status FFI_HIDDEN
  ffi_prep_cif_machdep_var(ffi_cif *cif, unsigned int nfixedargs, unsigned int ntotalargs)
  {
@@ -320,13 +320,17 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
 +  return ffi_prep_cif_machdep (cif);
 +#else
    ffi_status status = ffi_prep_cif_machdep (cif);
-   cif->flags |= AARCH64_FLAG_VARARG;
-   return status;
+   if (status != FFI_OK)
+     return status;
+@@ -748,6 +900,7 @@
+       cif->bytes = (unsigned) FFI_ALIGN (bytes, 16);
+     }
+   return FFI_OK;
 +#endif
  }
  #endif /* __APPLE__ */
 
-@@ -732,6 +885,72 @@
+@@ -769,6 +922,72 @@
  ffi_call_int (ffi_cif *cif, void (*fn)(void), void *orig_rvalue,
  	      void **avalue, void *closure)
  {
@@ -399,15 +403,15 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
    struct call_context *context;
    void *stack, *frame, *rvalue;
    struct arg_state state;
-@@ -927,6 +1146,7 @@
+@@ -959,6 +1178,7 @@
 
    if (flags & AARCH64_RET_NEED_COPY)
      memcpy (orig_rvalue, rvalue, rtype_size);
 +#endif
  }
 
- void
-@@ -962,6 +1182,12 @@
+ #if defined(_MSC_VER) && !defined(__clang__)
+@@ -998,6 +1218,12 @@
                        void *user_data,
                        void *codeloc)
  {
@@ -420,7 +424,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
    if (cif->abi != FFI_SYSV && cif->abi != FFI_WIN64)
      return FFI_BAD_ABI;
 
-@@ -1022,6 +1248,7 @@
+@@ -1058,6 +1284,7 @@
  out:
  # endif
  #endif
@@ -428,7 +432,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
 
    closure->cif = cif;
    closure->fun = fun;
-@@ -1072,6 +1299,7 @@
+@@ -1108,6 +1335,7 @@
     descriptors, invokes the wrapped function, then marshalls the return
     value back into the call context.  */
 
@@ -436,7 +440,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
  int FFI_HIDDEN
  ffi_closure_SYSV_inner (ffi_cif *cif,
  			void (*fun)(ffi_cif*,void*,void**,void*),
-@@ -1228,6 +1456,7 @@
+@@ -1244,6 +1472,7 @@
 
    return flags;
  }
@@ -444,7 +448,7 @@ diff --git a/libffi/src/aarch64/ffi.c b/libffi/src/aarch64/ffi.c
 
  #if defined(FFI_EXEC_STATIC_TRAMP)
  void *
-@@ -1238,6 +1467,64 @@
+@@ -1254,6 +1483,64 @@
    *tramp_size = AARCH64_TRAMP_SIZE;
    *map_size = AARCH64_TRAMP_MAP_SIZE;
    return &trampoline_code_table;
@@ -590,7 +594,7 @@ diff --git a/libffi/src/closures.c b/libffi/src/closures.c
  #ifdef __NetBSD__
  #include <sys/param.h>
  #endif
-@@ -1136,4 +1163,5 @@
+@@ -1461,4 +1488,5 @@
  #endif /* FFI_CLOSURES */
 
  #endif /* NetBSD with PROT_MPROTECT */
@@ -599,7 +603,7 @@ diff --git a/libffi/src/closures.c b/libffi/src/closures.c
 diff --git a/libffi/src/prep_cif.c b/libffi/src/prep_cif.c
 --- a/libffi/src/prep_cif.c
 +++ b/libffi/src/prep_cif.c
-@@ -414,7 +414,7 @@
+@@ -529,7 +529,7 @@
     exclude the fallback only when ffi64.c actually provides it; everywhere else
     this plan just records the cif and invoke calls ffi_call, so the API is
     always present and links on all targets.  The cif must outlive the plan. */
@@ -643,8 +647,8 @@ diff --git a/libffi/src/x86/ffi64.c b/libffi/src/x86/ffi64.c
 
  /* All reference to register classes here is identical to the code in
     gcc/config/i386/i386.c. Do *not* change one without the other.  */
-@@ -477,9 +490,80 @@
-   return 0;
+@@ -502,9 +515,80 @@
+   return type_unsupported (ty, &visits_left);
  }
 
 +#ifdef __FILC__
@@ -725,7 +729,7 @@ diff --git a/libffi/src/x86/ffi64.c b/libffi/src/x86/ffi64.c
  extern ffi_status
  ffi_prep_cif_machdep_efi64(ffi_cif *cif);
  #endif
-@@ -493,12 +577,17 @@
+@@ -518,12 +602,17 @@
    size_t bytes, n, rtype_size;
    ffi_type *rtype;
 
@@ -745,7 +749,7 @@ diff --git a/libffi/src/x86/ffi64.c b/libffi/src/x86/ffi64.c
 
    gprcount = ssecount = 0;
 
-@@ -659,23 +748,41 @@
+@@ -689,23 +778,41 @@
    /* Go over all arguments and determine the way they should be passed.
       If it's in a register and there is space for it, let that be so. If
       not, add it's size to the stack byte count.  */
@@ -790,7 +794,7 @@ diff --git a/libffi/src/x86/ffi64.c b/libffi/src/x86/ffi64.c
  	}
        else
  	{
-@@ -705,6 +812,63 @@
+@@ -735,6 +842,63 @@
  ffi_call_int (ffi_cif *cif, void (*fn)(void), void *rvalue,
  	      void **avalue, void *closure)
  {
@@ -854,7 +858,7 @@ diff --git a/libffi/src/x86/ffi64.c b/libffi/src/x86/ffi64.c
    enum x86_64_reg_class classes[MAX_CLASSES];
    char *stack, *argp;
    ffi_type **arg_types;
-@@ -838,9 +1002,11 @@
+@@ -874,9 +1038,11 @@
 
    ffi_call_unix64 (stack, cif->bytes + sizeof (struct register_args),
  		   flags, rvalue, fn);
@@ -866,7 +870,7 @@ diff --git a/libffi/src/x86/ffi64.c b/libffi/src/x86/ffi64.c
  /* =====================================================================
     Precompiled argument-placement plan, used by the ffi_call_plan API.
 
-@@ -1202,13 +1368,18 @@
+@@ -1240,13 +1406,18 @@
  	 + (plan->fast != NULL ? plan->fast->alloc_bytes : 0);
  }
 
@@ -885,7 +889,7 @@ diff --git a/libffi/src/x86/ffi64.c b/libffi/src/x86/ffi64.c
    ffi_type **arg_types = cif->arg_types;
    void **avalue_copy = NULL;
    unsigned i, nargs = cif->nargs;
-@@ -1242,6 +1413,7 @@
+@@ -1280,6 +1451,7 @@
        return;
      }
  #endif
@@ -893,7 +897,7 @@ diff --git a/libffi/src/x86/ffi64.c b/libffi/src/x86/ffi64.c
    ffi_call_int (cif, fn, rvalue, avalue, NULL);
  }
 
-@@ -1276,7 +1448,7 @@
+@@ -1314,7 +1486,7 @@
  extern void ffi_closure_unix64_sse_alt(void) FFI_HIDDEN;
  #endif
 
@@ -902,7 +906,7 @@ diff --git a/libffi/src/x86/ffi64.c b/libffi/src/x86/ffi64.c
  extern ffi_status
  ffi_prep_closure_loc_efi64(ffi_closure* closure,
  			   ffi_cif* cif,
-@@ -1292,6 +1464,11 @@
+@@ -1330,6 +1502,11 @@
  		      void *user_data,
  		      void *codeloc)
  {
@@ -914,7 +918,7 @@ diff --git a/libffi/src/x86/ffi64.c b/libffi/src/x86/ffi64.c
    static const unsigned char trampoline[24] = {
      /* endbr64 */
      0xf3, 0x0f, 0x1e, 0xfa,
-@@ -1337,6 +1514,7 @@
+@@ -1375,6 +1552,7 @@
  #if defined(FFI_EXEC_STATIC_TRAMP)
  out:
  #endif
@@ -922,7 +926,7 @@ diff --git a/libffi/src/x86/ffi64.c b/libffi/src/x86/ffi64.c
    closure->cif = cif;
    closure->fun = fun;
    closure->user_data = user_data;
-@@ -1344,6 +1522,60 @@
+@@ -1382,6 +1560,60 @@
    return FFI_OK;
  }
 
@@ -983,7 +987,7 @@ diff --git a/libffi/src/x86/ffi64.c b/libffi/src/x86/ffi64.c
  int FFI_HIDDEN
  ffi_closure_unix64_inner(ffi_cif *cif,
  			 void (*fun)(ffi_cif*, void*, void**, void*),
-@@ -1445,6 +1677,7 @@
+@@ -1496,6 +1728,7 @@
    /* Tell assembly how to perform return type promotions.  */
    return flags;
  }
