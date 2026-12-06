@@ -724,7 +724,11 @@ else
            || [ ! -f /etc/ssh/ssh_host_ecdsa_key ] \
            || [ ! -f /etc/ssh/ssh_host_ecdsa_key.pub ] \
            || [ ! -f /etc/ssh/ssh_host_ed25519_key ] \
-           || [ ! -f /etc/ssh/ssh_host_ed25519_key.pub ]; then
+           || [ ! -f /etc/ssh/ssh_host_ed25519_key.pub ] \
+           || [ ! -f /etc/ssh/ssh_host_mldsa44_ed25519_key ] \
+           || [ ! -f /etc/ssh/ssh_host_mldsa44_ed25519_key.pub ] \
+           || [ ! -f /etc/ssh/ssh_host_mldsa87_p384_key ] \
+           || [ ! -f /etc/ssh/ssh_host_mldsa87_p384_key.pub ]; then
         MISSING_KEYS=true
     fi
 
@@ -776,7 +780,7 @@ else
         # Everything is ready
         echo "Found complete SSH configuration in /etc/ssh:"
         echo "  - Configuration files (ssh_config, sshd_config, moduli)"
-        echo "  - Host keys (RSA, ECDSA, ED25519)"
+        echo "  - Host keys (RSA, ECDSA, ED25519, MLDSA44-ED25519, MLDSA87-P384)"
         echo "  - sshd privilege separation user"
         echo "  - Host key permissions are correct (mode 0600)"
         echo "No SSH setup needed."
@@ -797,6 +801,8 @@ else
             echo "    - /etc/ssh/ssh_host_rsa_key{,.pub}"
             echo "    - /etc/ssh/ssh_host_ecdsa_key{,.pub}"
             echo "    - /etc/ssh/ssh_host_ed25519_key{,.pub}"
+            echo "    - /etc/ssh/ssh_host_mldsa44_ed25519_key{,.pub}"
+            echo "    - /etc/ssh/ssh_host_mldsa87_p384_key{,.pub}"
         fi
 
         if [ "$MISSING_SSHD_GROUP" = true ]; then

@@ -16,11 +16,12 @@ Name: openssh
     (5) Debian bug #1091820 fix (HostKey none + GSS kex): keep ext-info-s/kex-strict-s signalling and avoid freeing a string literal (hkalgs_prop in kex_proposal_populate_entries(), the xstrdup("null") host-key proposal).
     (6) Fil-C-specific fixes: zsetproctitle() runtime builtin in openbsd-compat/setproctitle.c, and seccomp sandbox zlock_runtime_threads()/sched_yield/MAP_NORESERVE/SECCOMP_RET_KILL_PROCESS.
     (7) configure and config.h.in regenerated with autoconf 2.71 (the version upstream used), adding SYSTEMD_SOCKET_ACTIVATION.
-    (8) Excluded on purpose: Fedora's FIPS/libcrux plumbing, adding the mlkem+nistp kexes to the default lists, and a vestigial whitespace-only sntrup761.c hunk (sntrup761.c stays byte-identical to upstream), and a dead #include <stdfil.h> in kexmlkem768x25519.c (the file uses no stdfil.h symbols).
+    (8) Post-10.6p2 upstream post-quantum signature work folded from openssh-portable master (commits 5b63da24d393, 0b47a8f6137c, f32a9f60355f, 644bb42758ff, 310181f85313, fc6f265302ad, 8ff3e6f9ec65, 995a89e434f0, 3818a3ea0702, fc1155e2b146, ad8bbb13034a, 3faca290fadf, a80500e14801): the KEX_DEFAULT_PK_ALG reorder (myproposal.h v1.84/v1.85) that makes ssh-mldsa44-ed25519(-cert) the first default signature algorithm and demotes ssh-ed25519 below ecdsa-sha2-nistp384 (ssh-keygen's default generated key type also switches from ed25519 to ECDSA NISTP384), and the new composite ML-DSA 87 / ECDSA P-384 signature algorithm ssh-mldsa87-p384 (+ -cert) per draft-ietf-sshm-composite-sigs-01: new ssh-mldsa-ecdsa.c, KEY_MLDSA87_P384(+_CERT) key types, ssh-keygen -t mldsa87-p384, ssh-keygen -A and sshd default host key ssh_host_mldsa87_p384_key, ssh-keysign/ssh-add/ssh-keyscan/ssh-agent plumbing, the ssh_mldsa_composite_m_prime() refactor of ssh-mldsa-eddsa.c (the ssh-mldsa44-ed25519 wire format is unchanged), the ssh-keygen rfc4716 large-key import fix, and the mldsa87-p384 regress/unit tests and testdata. Deviation from upstream (kept on purpose): ssh-mldsa87-p384 is NOT added to the default KEX_DEFAULT_PK_ALG list (upstream waits for interop before defaulting to it) but IS added to SSH_ALLOWED_CA_SIGALGS after ssh-mldsa44-ed25519 so it can act as a CA signature algorithm.
+    (9) Excluded on purpose: Fedora's FIPS/libcrux plumbing, adding the mlkem+nistp kexes to the default lists, a vestigial whitespace-only sntrup761.c hunk (sntrup761.c stays byte-identical to upstream), a dead #include <stdfil.h> in kexmlkem768x25519.c (the file uses no stdfil.h symbols), and post-10.6p2 master commits outside the folded window (the ES384-FIDO webauthn work, the FIDO-host-key ssh-keysign restriction, the pin freezero QoL change in ssh-add.c, and other unrelated fixes).
 diff --git a/openssh/Makefile.in b/openssh/Makefile.in
 --- a/openssh/Makefile.in
 +++ b/openssh/Makefile.in
-@@ -97,7 +97,7 @@
+@@ -97,15 +97,15 @@
  	readpass.o ttymodes.o xmalloc.o addr.o addrmatch.o \
  	atomicio.o dispatch.o mac.o misc.o utf8.o \
  	monitor_fdpass.o rijndael.o ssh-ecdsa.o ssh-ecdsa-sk.o \
@@ -29,8 +30,9 @@ diff --git a/openssh/Makefile.in b/openssh/Makefile.in
  	msg.o dns.o entropy.o gss-genr.o umac.o umac128.o \
  	smult_curve25519_ref.o \
  	poly1305.o chacha.o cipher-chachapoly.o cipher-chachapoly-libcrypto.o \
-@@ -105,7 +105,7 @@
- 	libcrux-mlkem-mldsa.o ssh-mldsa-eddsa.o \
+ 	ssh-ed25519.o digest-openssl.o digest-libc.o \
+-	libcrux-mlkem-mldsa.o ssh-mldsa-eddsa.o \
++	libcrux-mlkem-mldsa.o ssh-mldsa-eddsa.o ssh-mldsa-ecdsa.o \
  	hmac.o ed25519.o ed25519-openssl.o \
  	kex.o kex-names.o kexdh.o kexgex.o kexecdh.o kexc25519.o \
 -	kexgexc.o kexgexs.o kexmlkem768ecdh.o \
@@ -253,6 +255,41 @@ diff --git a/openssh/auth2.c b/openssh/auth2.c
  	&method_gssapi,
  #endif
  	&method_passwd,
+diff --git a/openssh/authfd.c b/openssh/authfd.c
+--- a/openssh/authfd.c
++++ b/openssh/authfd.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: authfd.c,v 1.144 2026/06/29 08:57:06 djm Exp $ */
++/* $OpenBSD: authfd.c,v 1.145 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Author: Tatu Ylonen <ylo@cs.hut.fi>
+  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
+@@ -610,6 +610,8 @@
+ 	case KEY_ED25519_CERT:
+ 	case KEY_MLDSA44_ED25519:
+ 	case KEY_MLDSA44_ED25519_CERT:
++	case KEY_MLDSA87_P384:
++	case KEY_MLDSA87_P384_CERT:
+ 	case KEY_ED25519_SK:
+ 	case KEY_ED25519_SK_CERT:
+ 		type = constrained ?
+diff --git a/openssh/authfile.c b/openssh/authfile.c
+--- a/openssh/authfile.c
++++ b/openssh/authfile.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: authfile.c,v 1.152 2026/07/07 04:04:16 djm Exp $ */
++/* $OpenBSD: authfile.c,v 1.153 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Copyright (c) 2000, 2013 Markus Friedl.  All rights reserved.
+  *
+@@ -328,6 +328,7 @@
+ #endif /* WITH_OPENSSL */
+ 	case KEY_ED25519:
+ 	case KEY_MLDSA44_ED25519:
++	case KEY_MLDSA87_P384:
+ 	case KEY_UNSPEC:
+ 		break;
+ 	default:
 diff --git a/openssh/clientloop.c b/openssh/clientloop.c
 --- a/openssh/clientloop.c
 +++ b/openssh/clientloop.c
@@ -3368,6 +3405,31 @@ diff --git a/openssh/kexmlkem768x25519.c b/openssh/kexmlkem768x25519.c
 +}
 +
  #endif /* USE_MLKEM768X25519 */
+diff --git a/openssh/libcrux-mlkem-mldsa.c b/openssh/libcrux-mlkem-mldsa.c
+--- a/openssh/libcrux-mlkem-mldsa.c
++++ b/openssh/libcrux-mlkem-mldsa.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: libcrux-mlkem-mldsa.c,v 1.1 2026/06/14 03:59:34 djm Exp $ */
++/* $OpenBSD: libcrux-mlkem-mldsa.c,v 1.2 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Copyright (c) 2026 Damien Miller <djm@mindrot.org>
+  *
+@@ -316,7 +316,6 @@
+
+ /* ML-DSA 87 */
+
+-#if 0
+ int
+ crypto_sign_mldsa87_keypair(uint8_t pk[MLDSA87_PUBLICKEYBYTES],
+     uint8_t sk[MLDSA87_SECRETKEYBYTES])
+@@ -410,7 +409,6 @@
+
+ 	return (res.tag == LIBCRUX_RESULT_OK) ? 0 : -1;
+ }
+-#endif
+
+ void
+ sha3_256(uint8_t digest[32], const uint8_t *data, size_t len)
 diff --git a/openssh/monitor.c b/openssh/monitor.c
 --- a/openssh/monitor.c
 +++ b/openssh/monitor.c
@@ -3713,6 +3775,57 @@ diff --git a/openssh/monitor_wrap.h b/openssh/monitor_wrap.h
  #endif
 
  #ifdef USE_PAM
+diff --git a/openssh/myproposal.h b/openssh/myproposal.h
+--- a/openssh/myproposal.h
++++ b/openssh/myproposal.h
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: myproposal.h,v 1.83 2026/10/07 22:29:49 djm Exp $ */
++/* $OpenBSD: myproposal.h,v 1.85 2026/12/04 23:02:00 naddy Exp $ */
+
+ /*
+  * Copyright (c) 2000 Markus Friedl.  All rights reserved.
+@@ -41,26 +41,26 @@
+ 	"diffie-hellman-group14-sha256"
+
+ #define	KEX_DEFAULT_PK_ALG	\
++	"ssh-mldsa44-ed25519-cert," \
++	"ecdsa-sha2-nistp384-cert-v01@openssh.com," \
+ 	"ssh-ed25519-cert-v01@openssh.com," \
+ 	"ecdsa-sha2-nistp256-cert-v01@openssh.com," \
+-	"ecdsa-sha2-nistp384-cert-v01@openssh.com," \
+ 	"ecdsa-sha2-nistp521-cert-v01@openssh.com," \
+ 	"sk-ssh-ed25519-cert-v01@openssh.com," \
+ 	"sk-ecdsa-sha2-nistp256-cert-v01@openssh.com," \
+ 	"webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com," \
+ 	"rsa-sha2-512-cert-v01@openssh.com," \
+ 	"rsa-sha2-256-cert-v01@openssh.com," \
+-	"ssh-mldsa44-ed25519-cert," \
++	"ssh-mldsa44-ed25519," \
++	"ecdsa-sha2-nistp384," \
+ 	"ssh-ed25519," \
+ 	"ecdsa-sha2-nistp256," \
+-	"ecdsa-sha2-nistp384," \
+ 	"ecdsa-sha2-nistp521," \
+ 	"sk-ssh-ed25519@openssh.com," \
+ 	"sk-ecdsa-sha2-nistp256@openssh.com," \
+ 	"webauthn-sk-ecdsa-sha2-nistp256@openssh.com," \
+ 	"rsa-sha2-512," \
+-	"rsa-sha2-256," \
+-	"ssh-mldsa44-ed25519"
++	"rsa-sha2-256"
+
+ #define	KEX_SERVER_ENCRYPT \
+ 	"chacha20-poly1305@openssh.com," \
+@@ -94,7 +94,8 @@
+ 	"webauthn-sk-ecdsa-sha2-nistp256@openssh.com," \
+ 	"rsa-sha2-512," \
+ 	"rsa-sha2-256," \
+-	"ssh-mldsa44-ed25519"
++	"ssh-mldsa44-ed25519," \
++	"ssh-mldsa87-p384"
+
+ #define	KEX_DEFAULT_COMP	"none,zlib@openssh.com"
+ #define	KEX_DEFAULT_LANG	""
 diff --git a/openssh/openbsd-compat/setproctitle.c b/openssh/openbsd-compat/setproctitle.c
 --- a/openssh/openbsd-compat/setproctitle.c
 +++ b/openssh/openbsd-compat/setproctitle.c
@@ -3836,9 +3949,40 @@ diff --git a/openssh/openbsd-compat/setproctitle.c b/openssh/openbsd-compat/setp
  }
 
  #endif /* HAVE_SETPROCTITLE */
+diff --git a/openssh/pathnames.h b/openssh/pathnames.h
+--- a/openssh/pathnames.h
++++ b/openssh/pathnames.h
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: pathnames.h,v 1.38 2026/09/16 00:25:50 djm Exp $ */
++/* $OpenBSD: pathnames.h,v 1.39 2026/12/05 00:42:45 djm Exp $ */
+
+ /*
+  * Author: Tatu Ylonen <ylo@cs.hut.fi>
+@@ -40,6 +40,7 @@
+ #define _PATH_HOST_RSA_KEY_FILE		SSHDIR "/ssh_host_rsa_key"
+ #define _PATH_HOST_ED25519_KEY_FILE	SSHDIR "/ssh_host_ed25519_key"
+ #define _PATH_HOST_MLDSA44_ED25519_KEY_FILE SSHDIR "/ssh_host_mldsa44_ed25519_key"
++#define _PATH_HOST_MLDSA87_P384_KEY_FILE SSHDIR "/ssh_host_mldsa87_p384_key"
+ #define _PATH_DH_MODULI			SSHDIR "/moduli"
+
+ #ifndef _PATH_SSH_PROGRAM
+@@ -95,6 +96,7 @@
+ #define _PATH_SSH_CLIENT_ID_ECDSA_SK	_PATH_SSH_USER_DIR "/id_ecdsa_sk"
+ #define _PATH_SSH_CLIENT_ID_ED25519_SK	_PATH_SSH_USER_DIR "/id_ed25519_sk"
+ #define _PATH_SSH_CLIENT_ID_MLDSA44_ED25519 _PATH_SSH_USER_DIR "/id_mldsa44_ed25519"
++#define _PATH_SSH_CLIENT_ID_MLDSA87_P384 _PATH_SSH_USER_DIR "/id_mldsa87_p384"
+
+ /*
+  * Configuration file in user's home directory.  This file need not be
 diff --git a/openssh/readconf.c b/openssh/readconf.c
 --- a/openssh/readconf.c
 +++ b/openssh/readconf.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: readconf.c,v 1.419 2026/10/05 06:03:40 dtucker Exp $ */
++/* $OpenBSD: readconf.c,v 1.428 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Author: Tatu Ylonen <ylo@cs.hut.fi>
+  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
 @@ -57,6 +57,7 @@
  #include "myproposal.h"
  #include "digest.h"
@@ -3959,7 +4103,16 @@ diff --git a/openssh/readconf.c b/openssh/readconf.c
  	if (options->password_authentication == -1)
  		options->password_authentication = 1;
  	if (options->kbd_interactive_authentication == -1)
-@@ -3776,7 +3843,14 @@
+@@ -2938,6 +3005,8 @@
+ 		    _PATH_SSH_CLIENT_ID_ED25519_SK, 0);
+ 		add_identity_file(options, "~/",
+ 		    _PATH_SSH_CLIENT_ID_MLDSA44_ED25519, 0);
++		add_identity_file(options, "~/",
++		    _PATH_SSH_CLIENT_ID_MLDSA87_P384, 0);
+ 	}
+ 	if (options->escape_char == -1)
+ 		options->escape_char = '~';
+@@ -3776,7 +3845,14 @@
  	dump_cfg_fmtint(oGatewayPorts, o->fwd_opts.gateway_ports);
  #ifdef GSSAPI
  	dump_cfg_fmtint(oGssAuthentication, o->gss_authentication);
@@ -3991,6 +4144,328 @@ diff --git a/openssh/readconf.h b/openssh/readconf.h
  	int     password_authentication;	/* Try password
  						 * authentication. */
  	int     kbd_interactive_authentication; /* Try keyboard-interactive auth. */
+diff --git a/openssh/regress/integrity.sh b/openssh/regress/integrity.sh
+--- a/openssh/regress/integrity.sh
++++ b/openssh/regress/integrity.sh
+@@ -1,12 +1,12 @@
+-#	$OpenBSD: integrity.sh,v 1.25 2023/03/01 09:29:32 dtucker Exp $
++#	$OpenBSD: integrity.sh,v 1.26 2026/12/05 06:27:06 djm Exp $
+ #	Placed in the Public Domain.
+
+ tid="integrity"
+ cp $OBJ/sshd_proxy $OBJ/sshd_proxy_bak
+
+-# start at byte 2900 (i.e. after kex) and corrupt at different offsets
++# start after kex and corrupt at different offsets
+ tries=10
+-startoffset=2900
++startoffset=6100
+ macs=`${SSH} -Q mac`
+ # The following are not MACs, but ciphers with integrated integrity. They are
+ # handled specially below.
+diff --git a/openssh/regress/keygen-comment.sh b/openssh/regress/keygen-comment.sh
+--- a/openssh/regress/keygen-comment.sh
++++ b/openssh/regress/keygen-comment.sh
+@@ -1,4 +1,4 @@
+-#	$OpenBSD: keygen-comment.sh,v 1.4 2026/09/02 00:39:18 djm Exp $
++#	$OpenBSD: keygen-comment.sh,v 1.5 2026/12/05 06:27:06 djm Exp $
+ #	Placed in the Public Domain.
+
+ tid="Comment extraction from private key"
+@@ -30,7 +30,7 @@
+ 		# Some key types like ssh-ed25519 and *@openssh.com are never
+ 		# stored in old formats.
+ 		case "$t" in
+-		ssh-ed25519|ssh-mldsa44-ed25519|*openssh.com) test -z "$oldfmt" || continue ;;
++		ssh-ed25519|ssh-mldsa*|*openssh.com) test -z "$oldfmt" || continue ;;
+ 		esac
+ 		comment="foo bar"
+ 		fmtarg=""
+diff --git a/openssh/regress/keytype.sh b/openssh/regress/keytype.sh
+--- a/openssh/regress/keytype.sh
++++ b/openssh/regress/keytype.sh
+@@ -1,4 +1,4 @@
+-#	$OpenBSD: keytype.sh,v 1.14 2026/09/02 00:39:18 djm Exp $
++#	$OpenBSD: keytype.sh,v 1.15 2026/12/05 06:27:06 djm Exp $
+ #	Placed in the Public Domain.
+
+ tid="login with different key types"
+@@ -18,6 +18,7 @@
+ 		sk-ssh-ed25519*)	ktypes="$ktypes ed25519-sk" ;;
+ 		sk-ecdsa-sha2-nistp256*) ktypes="$ktypes ecdsa-sk" ;;
+ 		ssh-mldsa44-ed25519*)	ktypes="$ktypes mldsa44-ed25519" ;;
++		ssh-mldsa87-p384*)	ktypes="$ktypes mldsa87-p384" ;;
+ 	esac
+ done
+
+@@ -44,6 +45,7 @@
+ 	ed25519-sk)	echo sk-ssh-ed25519@openssh.com;;
+ 	ecdsa-sk)	echo sk-ecdsa-sha2-nistp256@openssh.com;;
+ 	mldsa44-ed25519) echo ssh-mldsa44-ed25519;;
++	mldsa87-p384)	echo ssh-mldsa87-p384;;
+ 	esac
+ }
+
+diff --git a/openssh/regress/pubkey-priority.sh b/openssh/regress/pubkey-priority.sh
+--- a/openssh/regress/pubkey-priority.sh
++++ b/openssh/regress/pubkey-priority.sh
+@@ -1,4 +1,4 @@
+-#	$OpenBSD: pubkey-priority.sh,v 1.2 2026/08/03 23:22:23 dtucker Exp $
++#	$OpenBSD: pubkey-priority.sh,v 1.3 2026/12/05 06:27:06 djm Exp $
+ #	Placed in the Public Domain.
+
+ tid="public key priority and ordering"
+@@ -106,8 +106,9 @@
+ $HOME/.ssh/id_ecdsa ECDSA
+ $HOME/.ssh/id_ecdsa_sk ECDSA-SK
+ $HOME/.ssh/id_ed25519 ED25519
+-$HOME/.ssh/id_ed25519_sk 
+-$HOME/.ssh/id_mldsa44_ed25519 
++$HOME/.ssh/id_ed25519_sk
++$HOME/.ssh/id_mldsa44_ed25519
++$HOME/.ssh/id_mldsa87_p384
+ EOF
+
+ awk '{print $1 " " $2}' <  $OBJ/prio_implicit.out > $OBJ/prio_implicit.got
+diff --git a/openssh/regress/unittests/authopt/Makefile b/openssh/regress/unittests/authopt/Makefile
+--- a/openssh/regress/unittests/authopt/Makefile
++++ b/openssh/regress/unittests/authopt/Makefile
+@@ -1,4 +1,4 @@
+-#	$OpenBSD: Makefile,v 1.13 2026/06/14 04:08:05 djm Exp $
++#	$OpenBSD: Makefile,v 1.14 2026/12/05 06:27:06 djm Exp $
+
+ PROG=test_authopt
+ SRCS=tests.c
+@@ -14,7 +14,7 @@
+ SRCS+=cipher-chachapoly.c chacha.c poly1305.c ssh-ecdsa-sk.c ssh-sk.c
+ SRCS+=ssh-ed25519-sk.c sk-usbhid.c ssh-pkcs11-client.c
+ SRCS+=ssherr-libcrypto.c
+-SRCS+=ssh-mldsa-eddsa.c libcrux-mlkem-mldsa.c
++SRCS+=ssh-mldsa-eddsa.c ssh-mldsa-ecdsa.c libcrux-mlkem-mldsa.c
+ SRCS+=digest-openssl.c ed25519-openssl.c
+ #SRCS+=digest-libc.c ed25519.c
+ SRCS+=utf8.c
+diff --git a/openssh/regress/unittests/crypto/Makefile b/openssh/regress/unittests/crypto/Makefile
+--- a/openssh/regress/unittests/crypto/Makefile
++++ b/openssh/regress/unittests/crypto/Makefile
+@@ -1,4 +1,4 @@
+-#	$OpenBSD: Makefile,v 1.1 2026/06/14 04:08:05 djm Exp $
++#	$OpenBSD: Makefile,v 1.2 2026/12/05 06:27:06 djm Exp $
+
+ PROG=test_crypto
+ SRCS=tests.c
+@@ -16,6 +16,7 @@
+ SRCS+=cipher-chachapoly.c chacha.c poly1305.c ssh-ecdsa-sk.c ssh-sk.c
+ SRCS+=ssh-ed25519-sk.c sk-usbhid.c ssh-pkcs11-client.c
+ SRCS+=utf8.c ssherr-libcrypto.c libcrux-mlkem-mldsa.c ssh-mldsa-eddsa.c
++SRCS+=ssh-mldsa-ecdsa.c
+
+ SRCS+=digest-openssl.c ed25519-openssl.c
+ #SRCS+=digest-libc.c ed25519.c
+diff --git a/openssh/regress/unittests/crypto/test_mldsa.c b/openssh/regress/unittests/crypto/test_mldsa.c
+--- a/openssh/regress/unittests/crypto/test_mldsa.c
++++ b/openssh/regress/unittests/crypto/test_mldsa.c
+@@ -1,4 +1,4 @@
+-/* 	$OpenBSD: test_mldsa.c,v 1.4 2026/06/22 12:28:48 dtucker Exp $ */
++/* 	$OpenBSD: test_mldsa.c,v 1.5 2026/12/05 06:27:06 djm Exp $ */
+ /*
+  * Regress test for ML-DSA
+  *
+@@ -19,6 +19,8 @@
+ #include "crypto_api.h"
+ #include "xmalloc.h"
+ #include "sshbuf.h"
++#include "ssherr.h"
++#include "sshkey.h"
+
+ /* in tests.c */
+ struct sshbuf *load_text_file(const char *name);
+@@ -82,6 +84,140 @@
+ 	free(kats);
+ }
+
++static void
++composite_m_prime_test(void)
++{
++	static const uint8_t kat1_expected[127] = {
++		/* "CompositeAlgorithmSignatures2025" (32) */
++		'C', 'o', 'm', 'p', 'o', 's', 'i', 't',
++		'e', 'A', 'l', 'g', 'o', 'r', 'i', 't',
++		'h', 'm', 'S', 'i', 'g', 'n', 'a', 't',
++		'u', 'r', 'e', 's', '2', '0', '2', '5',
++		/* "COMPSIG-MLDSA44-Ed25519-SHA512" (30) */
++		'C', 'O', 'M', 'P', 'S', 'I', 'G', '-',
++		'M', 'L', 'D', 'S', 'A', '4', '4', '-',
++		'E', 'd', '2', '5', '5', '1', '9', '-',
++		'S', 'H', 'A', '5', '1', '2',
++		/* len(ctx) = 0 (1) */
++		0x00,
++		/* SHA512("abc") (64) */
++		0xdd, 0xaf, 0x35, 0xa1, 0x93, 0x61, 0x7a, 0xba,
++		0xcc, 0x41, 0x73, 0x49, 0xae, 0x20, 0x41, 0x31,
++		0x12, 0xe6, 0xfa, 0x4e, 0x89, 0xa9, 0x7e, 0xa2,
++		0x0a, 0x9e, 0xee, 0xe6, 0x4b, 0x55, 0xd3, 0x9a,
++		0x21, 0x92, 0x99, 0x2a, 0x27, 0x4f, 0xc1, 0xa8,
++		0x36, 0xba, 0x3c, 0x23, 0xa3, 0xfe, 0xeb, 0xbd,
++		0x45, 0x4d, 0x44, 0x23, 0x64, 0x3c, 0xe8, 0x0e,
++		0x2a, 0x9a, 0xc9, 0x4f, 0xa5, 0x4c, 0xa4, 0x9f,
++	};
++	static const uint8_t kat2_expected[137] = {
++		/* "CompositeAlgorithmSignatures2025" (32) */
++		'C', 'o', 'm', 'p', 'o', 's', 'i', 't',
++		'e', 'A', 'l', 'g', 'o', 'r', 'i', 't',
++		'h', 'm', 'S', 'i', 'g', 'n', 'a', 't',
++		'u', 'r', 'e', 's', '2', '0', '2', '5',
++		/* "COMPSIG-MLDSA87-ECDSA-P384-SHA512" (33) */
++		'C', 'O', 'M', 'P', 'S', 'I', 'G', '-',
++		'M', 'L', 'D', 'S', 'A', '8', '7', '-',
++		'E', 'C', 'D', 'S', 'A', '-', 'P', '3',
++		'8', '4', '-', 'S', 'H', 'A', '5', '1', '2',
++		/* len(ctx) = 7, "testctx" (8) */
++		0x07, 't', 'e', 's', 't', 'c', 't', 'x',
++		/* SHA512("") (64) */
++		0xcf, 0x83, 0xe1, 0x35, 0x7e, 0xef, 0xb8, 0xbd,
++		0xf1, 0x54, 0x28, 0x50, 0xd6, 0x6d, 0x80, 0x07,
++		0xd6, 0x20, 0xe4, 0x05, 0x0b, 0x57, 0x15, 0xdc,
++		0x83, 0xf4, 0xa9, 0x21, 0xd3, 0x6c, 0xe9, 0xce,
++		0x47, 0xd0, 0xd1, 0x3c, 0x5d, 0x85, 0xf2, 0xb0,
++		0xff, 0x83, 0x18, 0xd2, 0x87, 0x7e, 0xec, 0x2f,
++		0x63, 0xb9, 0x31, 0xbd, 0x47, 0x41, 0x7a, 0x81,
++		0xa5, 0x38, 0x32, 0x7a, 0xf9, 0x27, 0xda, 0x3e,
++	};
++	uint8_t *m_prime = NULL;
++	size_t m_prime_len = 0;
++	uint8_t maxctx[255], overctx[256];
++
++	TEST_START("ssh_mldsa_composite_m_prime");
++	ASSERT_INT_EQ(ssh_mldsa_composite_m_prime(&m_prime, &m_prime_len,
++	    "COMPSIG-MLDSA44-Ed25519-SHA512", (const uint8_t *)"abc", 3,
++	    NULL, 0), 0);
++	ASSERT_SIZE_T_EQ(m_prime_len, sizeof(kat1_expected));
++	ASSERT_MEM_EQ(m_prime, kat1_expected, sizeof(kat1_expected));
++	free(m_prime);
++
++	ASSERT_INT_EQ(ssh_mldsa_composite_m_prime(&m_prime, &m_prime_len,
++	    "COMPSIG-MLDSA87-ECDSA-P384-SHA512", NULL, 0,
++	    (const uint8_t *)"testctx", 7), 0);
++	ASSERT_SIZE_T_EQ(m_prime_len, sizeof(kat2_expected));
++	ASSERT_MEM_EQ(m_prime, kat2_expected, sizeof(kat2_expected));
++	free(m_prime);
++
++	memset(maxctx, 0xa5, sizeof(maxctx));
++	ASSERT_INT_EQ(ssh_mldsa_composite_m_prime(&m_prime, &m_prime_len,
++	    "COMPSIG-MLDSA87-ECDSA-P384-SHA512", (const uint8_t *)"abc", 3,
++	    maxctx, sizeof(maxctx)), 0);
++	ASSERT_SIZE_T_EQ(m_prime_len, 32 + 33 + 1 + 255 + 64);
++	ASSERT_U8_EQ(m_prime[65], 255);
++	ASSERT_MEM_EQ(m_prime + 66, maxctx, 255);
++	ASSERT_MEM_EQ(m_prime + 66 + 255, kat1_expected + 63, 64);
++	free(m_prime);
++	m_prime = NULL;
++
++	memset(overctx, 0xa5, sizeof(overctx));
++	ASSERT_INT_EQ(ssh_mldsa_composite_m_prime(&m_prime, &m_prime_len,
++	    "COMPSIG-MLDSA87-ECDSA-P384-SHA512", (const uint8_t *)"abc", 3,
++	    overctx, sizeof(overctx)), SSH_ERR_INVALID_ARGUMENT);
++	ASSERT_PTR_EQ(m_prime, NULL);
++	ASSERT_SIZE_T_EQ(m_prime_len, 0);
++
++	ASSERT_INT_EQ(ssh_mldsa_composite_m_prime(&m_prime, &m_prime_len,
++	    NULL, (const uint8_t *)"abc", 3, NULL, 0),
++	    SSH_ERR_INVALID_ARGUMENT);
++	ASSERT_PTR_EQ(m_prime, NULL);
++	ASSERT_SIZE_T_EQ(m_prime_len, 0);
++
++	ASSERT_INT_EQ(ssh_mldsa_composite_m_prime(&m_prime, &m_prime_len,
++	    "", (const uint8_t *)"abc", 3, NULL, 0),
++	    SSH_ERR_INVALID_ARGUMENT);
++	ASSERT_PTR_EQ(m_prime, NULL);
++	ASSERT_SIZE_T_EQ(m_prime_len, 0);
++
++	ASSERT_INT_EQ(ssh_mldsa_composite_m_prime(&m_prime, &m_prime_len,
++	    "COMPSIG-MLDSA87-ECDSA-P384-SHA512", (const uint8_t *)"abc", 3,
++	    NULL, 1), SSH_ERR_INVALID_ARGUMENT);
++	ASSERT_PTR_EQ(m_prime, NULL);
++	ASSERT_SIZE_T_EQ(m_prime_len, 0);
++
++	ASSERT_INT_EQ(ssh_mldsa_composite_m_prime(&m_prime, &m_prime_len,
++	    "COMPSIG-MLDSA87-ECDSA-P384-SHA512", NULL, 1, NULL, 0),
++	    SSH_ERR_INVALID_ARGUMENT);
++	ASSERT_PTR_EQ(m_prime, NULL);
++	ASSERT_SIZE_T_EQ(m_prime_len, 0);
++	TEST_DONE();
++}
++
++static void
++mldsa87_roundtrip_test(void)
++{
++	uint8_t pk[MLDSA87_PUBLICKEYBYTES];
++	uint8_t sk[MLDSA87_SECRETKEYBYTES];
++	uint8_t sig[MLDSA87_SIGBYTES];
++	const uint8_t msg[] = "ML-DSA-87 composite test message";
++	const uint8_t ctx[] = "COMPSIG-MLDSA87-ECDSA-P384-SHA512";
++
++	TEST_START("ML-DSA 87 round-trip");
++	ASSERT_INT_EQ(crypto_sign_mldsa87_keypair(pk, sk), 0);
++	ASSERT_INT_EQ(crypto_sign_mldsa87(sig, msg, sizeof(msg) - 1,
++	    ctx, sizeof(ctx) - 1, sk), 0);
++	ASSERT_INT_EQ(crypto_sign_mldsa87_verify(sig, msg, sizeof(msg) - 1,
++	    ctx, sizeof(ctx) - 1, pk), 0);
++	sig[0] ^= 0x01;
++	ASSERT_INT_EQ(crypto_sign_mldsa87_verify(sig, msg, sizeof(msg) - 1,
++	    ctx, sizeof(ctx) - 1, pk), -1);
++	explicit_bzero(sk, sizeof(sk));
++	TEST_DONE();
++}
++
+ void
+ mldsa_tests(void)
+ {
+@@ -136,5 +272,8 @@
+ 	}
+ 	free_kats(kats, nkats);
+ 	TEST_DONE();
++
++	mldsa87_roundtrip_test();
++	composite_m_prime_test();
+ }
+ #endif /* USE_MLDSA */
+diff --git a/openssh/regress/unittests/hostkeys/Makefile b/openssh/regress/unittests/hostkeys/Makefile
+--- a/openssh/regress/unittests/hostkeys/Makefile
++++ b/openssh/regress/unittests/hostkeys/Makefile
+@@ -1,4 +1,4 @@
+-#	$OpenBSD: Makefile,v 1.16 2026/06/14 04:08:06 djm Exp $
++#	$OpenBSD: Makefile,v 1.17 2026/12/05 06:27:06 djm Exp $
+
+ PROG=test_hostkeys
+ SRCS=tests.c test_iterate.c
+@@ -11,7 +11,7 @@
+ SRCS+=addr.c addrmatch.c bitmap.c hostfile.c
+ SRCS+=cipher-chachapoly.c chacha.c poly1305.c ssh-ecdsa-sk.c ssh-sk.c
+ SRCS+=ssh-ed25519-sk.c sk-usbhid.c ssh-pkcs11-client.c ssherr-libcrypto.c
+-SRCS+=ssh-mldsa-eddsa.c libcrux-mlkem-mldsa.c
++SRCS+=ssh-mldsa-eddsa.c ssh-mldsa-ecdsa.c libcrux-mlkem-mldsa.c
+ SRCS+=digest-openssl.c ed25519-openssl.c
+ #SRCS+=digest-libc.c ed25519.c
+ SRCS+=utf8.c
+diff --git a/openssh/regress/unittests/kex/Makefile b/openssh/regress/unittests/kex/Makefile
+--- a/openssh/regress/unittests/kex/Makefile
++++ b/openssh/regress/unittests/kex/Makefile
+@@ -1,4 +1,4 @@
+-#	$OpenBSD: Makefile,v 1.23 2026/07/28 09:55:44 markus Exp $
++#	$OpenBSD: Makefile,v 1.24 2026/12/05 06:27:06 djm Exp $
+
+ PROG=test_kex
+ SRCS=tests.c test_kex.c test_proposal.c
+@@ -12,7 +12,7 @@
+ SRCS+=compat.c
+ SRCS+=cipher-chachapoly.c chacha.c poly1305.c ssh-ecdsa-sk.c ssh-sk.c
+ SRCS+=ssh-ed25519-sk.c sk-usbhid.c ssh-pkcs11-client.c ssherr-libcrypto.c
+-SRCS+=libcrux-mlkem-mldsa.c ssh-mldsa-eddsa.c
++SRCS+=libcrux-mlkem-mldsa.c ssh-mldsa-eddsa.c ssh-mldsa-ecdsa.c
+
+ SRCS+=	kex.c
+ SRCS+=	kex-names.c
 diff --git a/openssh/regress/unittests/kex/test_kex.c b/openssh/regress/unittests/kex/test_kex.c
 --- a/openssh/regress/unittests/kex/test_kex.c
 +++ b/openssh/regress/unittests/kex/test_kex.c
@@ -4014,6 +4489,1264 @@ diff --git a/openssh/regress/unittests/kex/test_kex.c b/openssh/regress/unittest
  # endif /* USE_MLKEM768X25519 */
  # ifdef USE_SNTRUP761X25519
  	do_kex("sntrup761x25519-sha512");
+diff --git a/openssh/regress/unittests/servconf/Makefile b/openssh/regress/unittests/servconf/Makefile
+--- a/openssh/regress/unittests/servconf/Makefile
++++ b/openssh/regress/unittests/servconf/Makefile
+@@ -1,4 +1,4 @@
+-#	$OpenBSD: Makefile,v 1.2 2026/06/14 04:08:06 djm Exp $
++#	$OpenBSD: Makefile,v 1.3 2026/12/05 06:27:06 djm Exp $
+
+ PROG=test_servconf
+ SRCS=tests.c
+@@ -16,7 +16,7 @@
+ SRCS+=utf8.c ssherr-libcrypto.c
+ SRCS+=kex.c kex-names.c packet.c dispatch.c compat.c canohost.c
+ SRCS+=digest-openssl.c ed25519-openssl.c
+-SRCS+=libcrux-mlkem-mldsa.c ssh-mldsa-eddsa.c
++SRCS+=libcrux-mlkem-mldsa.c ssh-mldsa-eddsa.c ssh-mldsa-ecdsa.c
+
+ REGRESS_TARGETS=run-regress-${PROG}
+
+diff --git a/openssh/regress/unittests/sshkey/Makefile b/openssh/regress/unittests/sshkey/Makefile
+--- a/openssh/regress/unittests/sshkey/Makefile
++++ b/openssh/regress/unittests/sshkey/Makefile
+@@ -1,4 +1,4 @@
+-#	$OpenBSD: Makefile,v 1.17 2026/06/14 04:08:06 djm Exp $
++#	$OpenBSD: Makefile,v 1.18 2026/12/05 06:27:06 djm Exp $
+
+ PROG=test_sshkey
+ SRCS=tests.c test_sshkey.c test_file.c test_fuzz.c common.c
+@@ -12,6 +12,7 @@
+ SRCS+=cipher-chachapoly.c chacha.c poly1305.c ssh-ecdsa-sk.c ssh-sk.c
+ SRCS+=ssh-ed25519-sk.c sk-usbhid.c ssh-pkcs11-client.c
+ SRCS+=utf8.c ssherr-libcrypto.c libcrux-mlkem-mldsa.c ssh-mldsa-eddsa.c
++SRCS+=ssh-mldsa-ecdsa.c
+
+ SRCS+=digest-openssl.c ed25519-openssl.c
+ #SRCS+=digest-libc.c ed25519.c
+diff --git a/openssh/regress/unittests/sshkey/mktestdata.sh b/openssh/regress/unittests/sshkey/mktestdata.sh
+--- a/openssh/regress/unittests/sshkey/mktestdata.sh
++++ b/openssh/regress/unittests/sshkey/mktestdata.sh
+@@ -1,5 +1,5 @@
+ #!/bin/sh
+-# $OpenBSD: mktestdata.sh,v 1.14 2026/09/02 00:39:18 djm Exp $
++# $OpenBSD: mktestdata.sh,v 1.15 2026/12/05 06:27:06 djm Exp $
+
+ PW=mekmitasdigoat
+
+@@ -58,10 +58,10 @@
+ 	exit 1
+ fi
+
+-rm -f rsa_1 ecdsa_1 ed25519_1 mldsa44_ed25519_1
+-rm -f rsa_2 ecdsa_2 ed25519_2 mldsa44_ed25519_2
++rm -f rsa_1 ecdsa_1 ed25519_1 mldsa44_ed25519_1 mldsa87_p384_1
++rm -f rsa_2 ecdsa_2 ed25519_2 mldsa44_ed25519_2 mldsa87_p384_2
+ rm -f rsa_n ecdsa_n # new-format keys
+-rm -f rsa_1_pw ecdsa_1_pw ed25519_1_pw mldsa44_ed25519_1_pw
++rm -f rsa_1_pw ecdsa_1_pw ed25519_1_pw mldsa44_ed25519_1_pw mldsa87_p384_1_pw
+ rm -f rsa_n_pw ecdsa_n_pw
+ rm -f pw *.pub *.bn.* *.param.* *.fp *.fp.bb
+
+@@ -69,6 +69,7 @@
+ ssh-keygen -t ecdsa -b 256 -C "ECDSA test key #1" -N "" -f ecdsa_1 -m PEM
+ ssh-keygen -t ed25519 -C "ED25519 test key #1" -N "" -f ed25519_1
+ ssh-keygen -t ssh-mldsa44-ed25519 -C "MLDSA44-ED25519 test key #1" -N "" -f mldsa44_ed25519_1
++ssh-keygen -t ssh-mldsa87-p384 -C "MLDSA87-P384 test key #1" -N "" -f mldsa87_p384_1
+ ssh-keygen -w "$SK_DUMMY" -t ecdsa-sk -C "ECDSA-SK test key #1" \
+     -N "" -f ecdsa_sk1
+ ssh-keygen -w "$SK_DUMMY" -t ed25519-sk -C "ED25519-SK test key #1" \
+@@ -79,6 +80,7 @@
+ ssh-keygen -t ecdsa -b 521 -C "ECDSA test key #2" -N "" -f ecdsa_2 -m PEM
+ ssh-keygen -t ed25519 -C "ED25519 test key #2" -N "" -f ed25519_2
+ ssh-keygen -t ssh-mldsa44-ed25519 -C "MLDSA44-ED25519 test key #2" -N "" -f mldsa44_ed25519_2
++ssh-keygen -t ssh-mldsa87-p384 -C "MLDSA87-P384 test key #2" -N "" -f mldsa87_p384_2
+ ssh-keygen -w "$SK_DUMMY" -t ecdsa-sk -C "ECDSA-SK test key #2" \
+     -N "" -f ecdsa_sk2
+ ssh-keygen -w "$SK_DUMMY" -t ed25519-sk -C "ED25519-SK test key #2" \
+@@ -94,6 +96,7 @@
+ cp ecdsa_1 ecdsa_1_pw
+ cp ed25519_1 ed25519_1_pw
+ cp mldsa44_ed25519_1 mldsa44_ed25519_1_pw
++cp mldsa87_p384_1 mldsa87_p384_1_pw
+ cp ecdsa_sk1 ecdsa_sk1_pw
+ cp ed25519_sk1 ed25519_sk1_pw
+ cp rsa_1 rsa_n_pw
+@@ -103,6 +106,7 @@
+ ssh-keygen -pf ecdsa_1_pw -m PEM -N "$PW"
+ ssh-keygen -pf ed25519_1_pw -N "$PW"
+ ssh-keygen -pf mldsa44_ed25519_1_pw -N "$PW"
++ssh-keygen -pf mldsa87_p384_1_pw -N "$PW"
+ ssh-keygen -pf ecdsa_sk1_pw -m PEM -N "$PW"
+ ssh-keygen -pf ed25519_sk1_pw -N "$PW"
+ ssh-keygen -pf rsa_n_pw -N "$PW"
+@@ -128,6 +132,9 @@
+     -V 19990101:20110101 -z 4 mldsa44_ed25519_1.pub
+ ssh-keygen -s rsa_2 -I hugo -n user1,user2 \
+     -Oforce-command=/bin/ls -Ono-port-forwarding -Osource-address=10.0.0.0/8 \
++    -V 19990101:20110101 -z 4 mldsa87_p384_1.pub
++ssh-keygen -s rsa_2 -I hugo -n user1,user2 \
++    -Oforce-command=/bin/ls -Ono-port-forwarding -Osource-address=10.0.0.0/8 \
+     -V 19990101:20110101 -z 4 ecdsa_sk1.pub
+ ssh-keygen -s rsa_2 -I hugo -n user1,user2 \
+     -Oforce-command=/bin/ls -Ono-port-forwarding -Osource-address=10.0.0.0/8 \
+@@ -154,6 +161,8 @@
+     -V 19990101:20110101 -z 8 ed25519_1.pub
+ ssh-keygen -s ed25519_1 -I julius -n host1,host2 -h \
+     -V 19990101:20110101 -z 8 mldsa44_ed25519_1.pub
++ssh-keygen -s ed25519_1 -I julius -n host1,host2 -h \
++    -V 19990101:20110101 -z 8 mldsa87_p384_1.pub
+ ssh-keygen -s ecdsa_1 -I julius -n host1,host2 -h \
+     -V 19990101:20110101 -z 7 ecdsa_sk1.pub
+ ssh-keygen -s ed25519_1 -I julius -n host1,host2 -h \
+@@ -163,12 +172,14 @@
+ ssh-keygen -lf ecdsa_1 | awk '{print $2}' > ecdsa_1.fp
+ ssh-keygen -lf ed25519_1 | awk '{print $2}' > ed25519_1.fp
+ ssh-keygen -lf mldsa44_ed25519_1 | awk '{print $2}' > mldsa44_ed25519_1.fp
++ssh-keygen -lf mldsa87_p384_1 | awk '{print $2}' > mldsa87_p384_1.fp
+ ssh-keygen -lf ecdsa_sk1 | awk '{print $2}' > ecdsa_sk1.fp
+ ssh-keygen -lf ed25519_sk1 | awk '{print $2}' > ed25519_sk1.fp
+ ssh-keygen -lf rsa_2 | awk '{print $2}' > rsa_2.fp
+ ssh-keygen -lf ecdsa_2 | awk '{print $2}' > ecdsa_2.fp
+ ssh-keygen -lf ed25519_2 | awk '{print $2}' > ed25519_2.fp
+ ssh-keygen -lf mldsa44_ed25519_2 | awk '{print $2}' > mldsa44_ed25519_2.fp
++ssh-keygen -lf mldsa87_p384_2 | awk '{print $2}' > mldsa87_p384_2.fp
+ ssh-keygen -lf ecdsa_sk2 | awk '{print $2}' > ecdsa_sk2.fp
+ ssh-keygen -lf ed25519_sk2 | awk '{print $2}' > ed25519_sk2.fp
+
+@@ -176,6 +187,7 @@
+ ssh-keygen -lf ecdsa_1-cert.pub  | awk '{print $2}' > ecdsa_1-cert.fp
+ ssh-keygen -lf ed25519_1-cert.pub  | awk '{print $2}' > ed25519_1-cert.fp
+ ssh-keygen -lf mldsa44_ed25519_1-cert.pub  | awk '{print $2}' > mldsa44_ed25519_1-cert.fp
++ssh-keygen -lf mldsa87_p384_1-cert.pub  | awk '{print $2}' > mldsa87_p384_1-cert.fp
+ ssh-keygen -lf ecdsa_sk1-cert.pub  | awk '{print $2}' > ecdsa_sk1-cert.fp
+ ssh-keygen -lf ed25519_sk1-cert.pub  | awk '{print $2}' > ed25519_sk1-cert.fp
+
+@@ -183,12 +195,14 @@
+ ssh-keygen -Bf ecdsa_1 | awk '{print $2}' > ecdsa_1.fp.bb
+ ssh-keygen -Bf ed25519_1 | awk '{print $2}' > ed25519_1.fp.bb
+ ssh-keygen -Bf mldsa44_ed25519_1 | awk '{print $2}' > mldsa44_ed25519_1.fp.bb
++ssh-keygen -Bf mldsa87_p384_1 | awk '{print $2}' > mldsa87_p384_1.fp.bb
+ ssh-keygen -Bf ecdsa_sk1 | awk '{print $2}' > ecdsa_sk1.fp.bb
+ ssh-keygen -Bf ed25519_sk1 | awk '{print $2}' > ed25519_sk1.fp.bb
+ ssh-keygen -Bf rsa_2 | awk '{print $2}' > rsa_2.fp.bb
+ ssh-keygen -Bf ecdsa_2 | awk '{print $2}' > ecdsa_2.fp.bb
+ ssh-keygen -Bf ed25519_2 | awk '{print $2}' > ed25519_2.fp.bb
+ ssh-keygen -Bf mldsa44_ed25519_2 | awk '{print $2}' > mldsa44_ed25519_2.fp.bb
++ssh-keygen -Bf mldsa87_p384_2 | awk '{print $2}' > mldsa87_p384_2.fp.bb
+ ssh-keygen -Bf ecdsa_sk2 | awk '{print $2}' > ecdsa_sk2.fp.bb
+ ssh-keygen -Bf ed25519_sk2 | awk '{print $2}' > ed25519_sk2.fp.bb
+
+diff --git a/openssh/regress/unittests/sshkey/test_file.c b/openssh/regress/unittests/sshkey/test_file.c
+--- a/openssh/regress/unittests/sshkey/test_file.c
++++ b/openssh/regress/unittests/sshkey/test_file.c
+@@ -1,4 +1,4 @@
+-/* 	$OpenBSD: test_file.c,v 1.14 2026/06/14 04:08:06 djm Exp $ */
++/* 	$OpenBSD: test_file.c,v 1.15 2026/12/05 06:27:06 djm Exp $ */
+ /*
+  * Regress test for sshkey.h key management API
+  *
+@@ -383,6 +383,71 @@
+
+ 	TEST_START("MLDSA44-ED25519 key bubblebabble fingerprint");
+ 	buf = load_text_file("mldsa44_ed25519_1.fp.bb");
++	cp = sshkey_fingerprint(k1, SSH_DIGEST_SHA1, SSH_FP_BUBBLEBABBLE);
++	ASSERT_PTR_NE(cp, NULL);
++	ASSERT_STRING_EQ(cp, (const char *)sshbuf_ptr(buf));
++	sshbuf_free(buf);
++	free(cp);
++	TEST_DONE();
++
++	sshkey_free(k1);
++
++	TEST_START("parse MLDSA87-P384 from private");
++	buf = load_file("mldsa87_p384_1");
++	ASSERT_INT_EQ(sshkey_parse_private_fileblob(buf, "", &k1, NULL), 0);
++	sshbuf_free(buf);
++	ASSERT_PTR_NE(k1, NULL);
++	ASSERT_INT_EQ(k1->type, KEY_MLDSA87_P384);
++	TEST_DONE();
++
++	TEST_START("parse MLDSA87-P384 from private w/ passphrase");
++	buf = load_file("mldsa87_p384_1_pw");
++	ASSERT_INT_EQ(sshkey_parse_private_fileblob(buf,
++	    (const char *)sshbuf_ptr(pw), &k2, NULL), 0);
++	sshbuf_free(buf);
++	ASSERT_PTR_NE(k2, NULL);
++	ASSERT_INT_EQ(sshkey_equal(k1, k2), 1);
++	sshkey_free(k2);
++	TEST_DONE();
++
++	TEST_START("load MLDSA87-P384 from public");
++	ASSERT_INT_EQ(sshkey_load_public(
++	    test_data_file("mldsa87_p384_1.pub"), &k2, NULL), 0);
++	ASSERT_PTR_NE(k2, NULL);
++	ASSERT_INT_EQ(sshkey_equal(k1, k2), 1);
++	sshkey_free(k2);
++	TEST_DONE();
++
++	TEST_START("load MLDSA87-P384 cert");
++	ASSERT_INT_EQ(sshkey_load_cert(
++	    test_data_file("mldsa87_p384_1"), &k2), 0);
++	ASSERT_PTR_NE(k2, NULL);
++	ASSERT_INT_EQ(k2->type, KEY_MLDSA87_P384_CERT);
++	ASSERT_INT_EQ(sshkey_equal(k1, k2), 0);
++	ASSERT_INT_EQ(sshkey_equal_public(k1, k2), 1);
++	TEST_DONE();
++
++	TEST_START("MLDSA87-P384 key hex fingerprint");
++	buf = load_text_file("mldsa87_p384_1.fp");
++	cp = sshkey_fingerprint(k1, SSH_DIGEST_SHA256, SSH_FP_BASE64);
++	ASSERT_PTR_NE(cp, NULL);
++	ASSERT_STRING_EQ(cp, (const char *)sshbuf_ptr(buf));
++	sshbuf_free(buf);
++	free(cp);
++	TEST_DONE();
++
++	TEST_START("MLDSA87-P384 cert hex fingerprint");
++	buf = load_text_file("mldsa87_p384_1-cert.fp");
++	cp = sshkey_fingerprint(k2, SSH_DIGEST_SHA256, SSH_FP_BASE64);
++	ASSERT_PTR_NE(cp, NULL);
++	ASSERT_STRING_EQ(cp, (const char *)sshbuf_ptr(buf));
++	sshbuf_free(buf);
++	free(cp);
++	sshkey_free(k2);
++	TEST_DONE();
++
++	TEST_START("MLDSA87-P384 key bubblebabble fingerprint");
++	buf = load_text_file("mldsa87_p384_1.fp.bb");
+ 	cp = sshkey_fingerprint(k1, SSH_DIGEST_SHA1, SSH_FP_BUBBLEBABBLE);
+ 	ASSERT_PTR_NE(cp, NULL);
+ 	ASSERT_STRING_EQ(cp, (const char *)sshbuf_ptr(buf));
+diff --git a/openssh/regress/unittests/sshkey/test_fuzz.c b/openssh/regress/unittests/sshkey/test_fuzz.c
+--- a/openssh/regress/unittests/sshkey/test_fuzz.c
++++ b/openssh/regress/unittests/sshkey/test_fuzz.c
+@@ -1,4 +1,4 @@
+-/* 	$OpenBSD: test_fuzz.c,v 1.16 2026/06/14 04:08:06 djm Exp $ */
++/* 	$OpenBSD: test_fuzz.c,v 1.17 2026/12/05 06:27:06 djm Exp $ */
+ /*
+  * Fuzz tests for key parsing
+  *
+@@ -50,8 +50,10 @@
+ 	u_int fuzzers = FUZZ_1_BIT_FLIP | FUZZ_1_BYTE_FLIP |
+ 	    FUZZ_TRUNCATE_START | FUZZ_TRUNCATE_END;
+
+-	/* MLDSA44_ED25519 keys are large and slow to fuzz */
+-	if (test_is_fast() || sshkey_type_plain(k->type) == KEY_MLDSA44_ED25519)
++	/* MLDSA composite keys are large and slow to fuzz */
++	if (test_is_fast() ||
++	    sshkey_type_plain(k->type) == KEY_MLDSA44_ED25519 ||
++	    sshkey_type_plain(k->type) == KEY_MLDSA87_P384)
+ 		fuzzers &= ~FUZZ_1_BIT_FLIP;
+ 	if (test_is_slow())
+ 		fuzzers |= FUZZ_2_BIT_FLIP | FUZZ_2_BYTE_FLIP;
+@@ -80,8 +82,10 @@
+ 	u_int fuzzers = FUZZ_1_BIT_FLIP | FUZZ_1_BYTE_FLIP | FUZZ_2_BYTE_FLIP |
+ 	    FUZZ_TRUNCATE_START | FUZZ_TRUNCATE_END;
+
+-	/* MLDSA44_ED25519 keys are large and slow to fuzz */
+-	if (test_is_fast() || sshkey_type_plain(k->type) == KEY_MLDSA44_ED25519)
++	/* MLDSA composite keys are large and slow to fuzz */
++	if (test_is_fast() ||
++	    sshkey_type_plain(k->type) == KEY_MLDSA44_ED25519 ||
++	    sshkey_type_plain(k->type) == KEY_MLDSA87_P384)
+ 		fuzzers &= ~FUZZ_2_BYTE_FLIP;
+ 	if (test_is_slow())
+ 		fuzzers |= FUZZ_2_BIT_FLIP;
+@@ -253,6 +257,32 @@
+ 	TEST_DONE();
+
+ #ifdef WITH_OPENSSL
++	/* MLDSA87-P384 are large and slow to fuzz */
++	TEST_START("fuzz MLDSA87-P384 private");
++	buf = load_file("mldsa87_p384_1");
++	fuzz = fuzz_begin(FUZZ_BASE64, sshbuf_mutable_ptr(buf),
++	    sshbuf_len(buf));
++	ASSERT_INT_EQ(sshkey_parse_private_fileblob(buf, "", &k1, NULL), 0);
++	sshkey_free(k1);
++	sshbuf_free(buf);
++	ASSERT_PTR_NE(fuzzed = sshbuf_new(), NULL);
++	TEST_ONERROR(onerror, fuzz);
++	for(i = 0; !fuzz_done(fuzz); i++, fuzz_next(fuzz)) {
++		r = sshbuf_put(fuzzed, fuzz_ptr(fuzz), fuzz_len(fuzz));
++		ASSERT_INT_EQ(r, 0);
++		if (sshkey_parse_private_fileblob(fuzzed, "", &k1, NULL) == 0)
++			sshkey_free(k1);
++		sshbuf_reset(fuzzed);
++		if (test_is_fast() && i >= NUM_FAST_BASE64_TESTS)
++			break;
++		/* MLDSA87_P384 keys are large and slow to fuzz */
++		if (!test_is_slow() || i >= NUM_FAST_BASE64_TESTS)
++			break;
++	}
++	sshbuf_free(fuzzed);
++	fuzz_cleanup(fuzz);
++	TEST_DONE();
++
+ 	TEST_START("fuzz RSA public");
+ 	buf = load_file("rsa_1");
+ 	ASSERT_INT_EQ(sshkey_parse_private_fileblob(buf, "", &k1, NULL), 0);
+@@ -313,6 +343,21 @@
+ 	TEST_DONE();
+
+ #ifdef WITH_OPENSSL
++	TEST_START("fuzz MLDSA87-P384 public");
++	buf = load_file("mldsa87_p384_1");
++	ASSERT_INT_EQ(sshkey_parse_private_fileblob(buf, "", &k1, NULL), 0);
++	sshbuf_free(buf);
++	public_fuzz(k1);
++	sshkey_free(k1);
++	TEST_DONE();
++
++	TEST_START("fuzz MLDSA87-P384 cert");
++	ASSERT_INT_EQ(sshkey_load_cert(
++	    test_data_file("mldsa87_p384_1"), &k1), 0);
++	public_fuzz(k1);
++	sshkey_free(k1);
++	TEST_DONE();
++
+ 	TEST_START("fuzz RSA sig");
+ 	buf = load_file("rsa_1");
+ 	ASSERT_INT_EQ(sshkey_parse_private_fileblob(buf, "", &k1, NULL), 0);
+@@ -362,6 +407,16 @@
+ 	sig_fuzz(k1, NULL);
+ 	sshkey_free(k1);
+ 	TEST_DONE();
++
++#ifdef WITH_OPENSSL
++	TEST_START("fuzz MLDSA87-P384 sig");
++	buf = load_file("mldsa87_p384_1");
++	ASSERT_INT_EQ(sshkey_parse_private_fileblob(buf, "", &k1, NULL), 0);
++	sshbuf_free(buf);
++	sig_fuzz(k1, NULL);
++	sshkey_free(k1);
++	TEST_DONE();
++#endif /* WITH_OPENSSL */
+
+ /* XXX fuzz decoded new-format blobs too */
+ /* XXX fuzz XMSS too */
+diff --git a/openssh/regress/unittests/sshkey/test_sshkey.c b/openssh/regress/unittests/sshkey/test_sshkey.c
+--- a/openssh/regress/unittests/sshkey/test_sshkey.c
++++ b/openssh/regress/unittests/sshkey/test_sshkey.c
+@@ -1,4 +1,4 @@
+-/* 	$OpenBSD: test_sshkey.c,v 1.34 2026/06/14 04:08:06 djm Exp $ */
++/* 	$OpenBSD: test_sshkey.c,v 1.36 2026/12/05 06:27:06 djm Exp $ */
+ /*
+  * Regress test for sshkey.h key management API
+  *
+@@ -292,6 +292,16 @@
+ 	TEST_DONE();
+
+ #ifdef WITH_OPENSSL
++	TEST_START("new/free KEY_MLDSA87_P384");
++	k1 = sshkey_new(KEY_MLDSA87_P384);
++	ASSERT_PTR_NE(k1, NULL);
++	ASSERT_PTR_EQ(k1->mldsa87_sk, NULL);
++	ASSERT_PTR_EQ(k1->mldsa87_pk, NULL);
++	ASSERT_PTR_EQ(k1->pkey, NULL);
++	sshkey_free(k1);
++	k1 = NULL;
++	TEST_DONE();
++
+ 	TEST_START("generate KEY_RSA too small modulus");
+ 	ASSERT_INT_EQ(sshkey_generate(KEY_RSA, 128, &k1),
+ 	    SSH_ERR_KEY_LENGTH);
+@@ -356,6 +366,17 @@
+ 	TEST_DONE();
+
+ #ifdef WITH_OPENSSL
++	TEST_START("generate KEY_MLDSA87_P384");
++	ASSERT_INT_EQ(sshkey_generate(KEY_MLDSA87_P384, 0, &k1), 0);
++	ASSERT_PTR_NE(k1, NULL);
++	ASSERT_INT_EQ(k1->type, KEY_MLDSA87_P384);
++	ASSERT_PTR_NE(k1->mldsa87_pk, NULL);
++	ASSERT_PTR_NE(k1->mldsa87_sk, NULL);
++	ASSERT_PTR_NE(k1->pkey, NULL);
++	sshkey_free(k1);
++	k1 = NULL;
++	TEST_DONE();
++
+ 	TEST_START("demote KEY_RSA");
+ 	ASSERT_INT_EQ(sshkey_from_private(kr, &k1), 0);
+ 	ASSERT_PTR_NE(k1, NULL);
+@@ -427,6 +448,33 @@
+ 	TEST_DONE();
+
+ #ifdef WITH_OPENSSL
++	TEST_START("demote KEY_MLDSA87_P384");
++	ASSERT_INT_EQ(sshkey_generate(KEY_MLDSA87_P384, 0, &k2), 0);
++	ASSERT_INT_EQ(sshkey_from_private(k2, &k1), 0);
++	ASSERT_PTR_NE(k1, NULL);
++	ASSERT_PTR_NE(k2, k1);
++	ASSERT_INT_EQ(k1->type, KEY_MLDSA87_P384);
++	ASSERT_PTR_NE(k1->mldsa87_pk, NULL);
++	ASSERT_PTR_EQ(k1->mldsa87_sk, NULL);
++	ASSERT_PTR_NE(k1->pkey, NULL);
++	ASSERT_PTR_NE(EVP_PKEY_get0_EC_KEY(k1->pkey), NULL);
++	ASSERT_PTR_EQ(EC_KEY_get0_private_key(EVP_PKEY_get0_EC_KEY(k1->pkey)),
++	    NULL);
++	TEST_DONE();
++
++	TEST_START("equal KEY_MLDSA87_P384/demoted KEY_MLDSA87_P384");
++	ASSERT_INT_EQ(sshkey_equal(k2, k1), 1);
++	sshkey_free(k1);
++	sshkey_free(k2);
++	k1 = k2 = NULL;
++	ASSERT_INT_EQ(sshkey_generate(KEY_MLDSA87_P384, 0, &k1), 0);
++	ASSERT_INT_EQ(sshkey_generate(KEY_MLDSA87_P384, 0, &k2), 0);
++	ASSERT_INT_EQ(sshkey_equal(k2, k1), 0);
++	sshkey_free(k1);
++	sshkey_free(k2);
++	k1 = k2 = NULL;
++	TEST_DONE();
++
+ 	TEST_START("equal mismatched key types");
+ 	ASSERT_INT_EQ(sshkey_equal(kd, kr), 0);
+ 	ASSERT_INT_EQ(sshkey_equal(kd, ke), 0);
+@@ -557,6 +605,50 @@
+ 	TEST_DONE();
+
+ #ifdef WITH_OPENSSL
++	TEST_START("certify key MLDSA87-P384");
++	ASSERT_INT_EQ(sshkey_load_public(
++	    test_data_file("mldsa87_p384_1.pub"), &k1, NULL), 0);
++	k2 = get_private("mldsa87_p384_2");
++	ASSERT_INT_EQ(sshkey_to_certified(k1), 0);
++	ASSERT_PTR_NE(k1->cert, NULL);
++	k1->cert->type = SSH2_CERT_TYPE_USER;
++	k1->cert->serial = 1234;
++	k1->cert->key_id = strdup("estragon");
++	ASSERT_PTR_NE(k1->cert->key_id, NULL);
++	k1->cert->principals = calloc(4, sizeof(*k1->cert->principals));
++	ASSERT_PTR_NE(k1->cert->principals, NULL);
++	k1->cert->principals[0] = strdup("estragon");
++	k1->cert->principals[1] = strdup("vladimir");
++	k1->cert->principals[2] = strdup("pozzo");
++	k1->cert->principals[3] = strdup("lucky");
++	ASSERT_PTR_NE(k1->cert->principals[0], NULL);
++	ASSERT_PTR_NE(k1->cert->principals[1], NULL);
++	ASSERT_PTR_NE(k1->cert->principals[2], NULL);
++	ASSERT_PTR_NE(k1->cert->principals[3], NULL);
++	k1->cert->nprincipals = 4;
++	k1->cert->valid_after = 0;
++	k1->cert->valid_before = (uint64_t)-1;
++	sshbuf_free(k1->cert->critical);
++	k1->cert->critical = sshbuf_new();
++	ASSERT_PTR_NE(k1->cert->critical, NULL);
++	sshbuf_free(k1->cert->extensions);
++	k1->cert->extensions = sshbuf_new();
++	ASSERT_PTR_NE(k1->cert->extensions, NULL);
++	put_opt(k1->cert->critical, "force-command", "/usr/bin/true");
++	put_opt(k1->cert->critical, "source-address", "127.0.0.1");
++	put_opt(k1->cert->extensions, "permit-X11-forwarding", NULL);
++	put_opt(k1->cert->extensions, "permit-agent-forwarding", NULL);
++	ASSERT_INT_EQ(sshkey_from_private(k2, &k1->cert->signature_key), 0);
++	ASSERT_INT_EQ(sshkey_certify(k1, k2, NULL, NULL, NULL), 0);
++	ASSERT_INT_EQ(sshkey_putb(k1, b), 0);
++	ASSERT_INT_EQ(sshkey_from_blob(sshbuf_ptr(b), sshbuf_len(b), &k3), 0);
++	sshkey_free(k1);
++	sshkey_free(k2);
++	sshkey_free(k3);
++	k1 = k2 = k3 = NULL;
++	sshbuf_reset(b);
++	TEST_DONE();
++
+ 	TEST_START("sign and verify RSA");
+ 	k1 = get_private("rsa_1");
+ 	ASSERT_INT_EQ(sshkey_load_public(test_data_file("rsa_2.pub"), &k2,
+@@ -620,6 +712,16 @@
+ 	TEST_DONE();
+
+ #ifdef WITH_OPENSSL
++	TEST_START("sign and verify MLDSA87-P384");
++	k1 = get_private("mldsa87_p384_1");
++	ASSERT_INT_EQ(sshkey_load_public(
++	    test_data_file("mldsa87_p384_2.pub"), &k2, NULL), 0);
++	signature_tests(k1, k2, NULL);
++	sshkey_free(k1);
++	sshkey_free(k2);
++	k1 = k2 = NULL;
++	TEST_DONE();
++
+ 	TEST_START("nested certificate");
+ 	ASSERT_INT_EQ(sshkey_load_cert(test_data_file("rsa_1"), &k1), 0);
+ 	ASSERT_INT_EQ(sshkey_load_public(test_data_file("rsa_1.pub"), &k2,
+@@ -709,6 +811,17 @@
+ 	BENCH_FINISH("keys");
+
+ #ifdef WITH_OPENSSL
++	BENCH_START("generate MLDSA87-P384");
++	TEST_START("generate KEY_MLDSA87_P384");
++	ASSERT_INT_EQ(sshkey_generate(KEY_MLDSA87_P384, 0, &k), 0);
++	ASSERT_PTR_NE(k, NULL);
++	sshkey_free(k);
++	k = NULL;
++	TEST_DONE();
++	BENCH_FINISH("keys");
++#endif /* WITH_OPENSSL */
++
++#ifdef WITH_OPENSSL
+ 	/* sign */
+ 	signature_benchmark("RSA-1024/SHA1", KEY_RSA, 1024, "ssh-rsa", 0);
+ 	signature_benchmark("RSA-1024/SHA256", KEY_RSA, 1024, "rsa-sha2-256", 0);
+@@ -721,6 +834,7 @@
+ 	signature_benchmark("ECDSA-521", KEY_ECDSA, 521, NULL, 0);
+ 	signature_benchmark("ED25519", KEY_ED25519, 0, NULL, 0);
+ 	signature_benchmark("MLDSA44-ED25519", KEY_MLDSA44_ED25519, 0, NULL, 0);
++	signature_benchmark("MLDSA87-P384", KEY_MLDSA87_P384, 0, NULL, 0);
+
+ 	/* verify */
+ 	signature_benchmark("RSA-1024/SHA1", KEY_RSA, 1024, "ssh-rsa", 1);
+@@ -732,6 +846,7 @@
+ 	signature_benchmark("ECDSA-256", KEY_ECDSA, 256, NULL, 1);
+ 	signature_benchmark("ECDSA-384", KEY_ECDSA, 384, NULL, 1);
+ 	signature_benchmark("ECDSA-521", KEY_ECDSA, 521, NULL, 1);
++	signature_benchmark("MLDSA87-P384", KEY_MLDSA87_P384, 0, NULL, 1);
+ #endif /* WITH_OPENSSL */
+ 	signature_benchmark("ED25519", KEY_ED25519, 0, NULL, 1);
+ 	signature_benchmark("MLDSA44-ED25519", KEY_MLDSA44_ED25519, 0, NULL, 1);
+diff --git a/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1 b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1
+@@ -0,0 +1,109 @@
++-----BEGIN OPENSSH PRIVATE KEY-----
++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
++-----END OPENSSH PRIVATE KEY-----
+diff --git a/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1-cert.fp b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1-cert.fp
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1-cert.fp
+@@ -0,0 +1,1 @@
++SHA256:MRZ3W2xmyrQCOL7ZE4SYUDsu1OmUqRz3+ndOY6ZITeQ
+diff --git a/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1-cert.pub b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1-cert.pub
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1-cert.pub
+@@ -0,0 +1,1 @@
++ssh-mldsa87-p384-cert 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 MLDSA87-P384 test key #1
+diff --git a/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1.fp b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1.fp
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1.fp
+@@ -0,0 +1,1 @@
++SHA256:MRZ3W2xmyrQCOL7ZE4SYUDsu1OmUqRz3+ndOY6ZITeQ
+diff --git a/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1.fp.bb b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1.fp.bb
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1.fp.bb
+@@ -0,0 +1,1 @@
++xisah-nihop-reruh-sifin-tykon-pysut-cytaz-vapid-culel-bivak-vyxex
+diff --git a/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1.pub b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1.pub
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1.pub
+@@ -0,0 +1,1 @@
++ssh-mldsa87-p384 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 MLDSA87-P384 test key #1
+diff --git a/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1_pw b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1_pw
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_1_pw
+@@ -0,0 +1,110 @@
++-----BEGIN OPENSSH PRIVATE KEY-----
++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
++DNCiMHKJINrgzEsAPDoykAEDetJk+cjhddUQ==
++-----END OPENSSH PRIVATE KEY-----
+diff --git a/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_2 b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_2
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_2
+@@ -0,0 +1,109 @@
++-----BEGIN OPENSSH PRIVATE KEY-----
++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
++-----END OPENSSH PRIVATE KEY-----
+diff --git a/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_2.fp b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_2.fp
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_2.fp
+@@ -0,0 +1,1 @@
++SHA256:UIzOvOcLWtQsEQV+V1vgVCCKVtLRRRdnkqNm3zzpNGo
+diff --git a/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_2.fp.bb b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_2.fp.bb
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_2.fp.bb
+@@ -0,0 +1,1 @@
++xotot-tisac-hizet-bozuf-romuf-zerup-cecam-syryp-sipin-cecod-fixex
+diff --git a/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_2.pub b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_2.pub
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshkey/testdata/mldsa87_p384_2.pub
+@@ -0,0 +1,1 @@
++ssh-mldsa87-p384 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 MLDSA87-P384 test key #2
+diff --git a/openssh/regress/unittests/sshsig/Makefile b/openssh/regress/unittests/sshsig/Makefile
+--- a/openssh/regress/unittests/sshsig/Makefile
++++ b/openssh/regress/unittests/sshsig/Makefile
+@@ -1,4 +1,4 @@
+-#	$OpenBSD: Makefile,v 1.8 2026/06/14 04:08:06 djm Exp $
++#	$OpenBSD: Makefile,v 1.9 2026/12/05 06:27:06 djm Exp $
+
+ PROG=test_sshsig
+ SRCS=tests.c
+@@ -11,7 +11,7 @@
+ SRCS+=addr.c addrmatch.c bitmap.c sshsig.c
+ SRCS+=cipher-chachapoly.c chacha.c poly1305.c ssh-ecdsa-sk.c ssh-sk.c
+ SRCS+=ssh-ed25519-sk.c sk-usbhid.c ssh-pkcs11-client.c ssherr-libcrypto.c
+-SRCS+=ssh-mldsa-eddsa.c libcrux-mlkem-mldsa.c
++SRCS+=ssh-mldsa-eddsa.c ssh-mldsa-ecdsa.c libcrux-mlkem-mldsa.c
+ SRCS+=digest-openssl.c ed25519-openssl.c
+ #SRCS+=digest-libc.c ed25519.c
+ SRCS+=utf8.c
+diff --git a/openssh/regress/unittests/sshsig/mktestdata.sh b/openssh/regress/unittests/sshsig/mktestdata.sh
+--- a/openssh/regress/unittests/sshsig/mktestdata.sh
++++ b/openssh/regress/unittests/sshsig/mktestdata.sh
+@@ -1,5 +1,5 @@
+ #!/bin/sh
+-# $OpenBSD: mktestdata.sh,v 1.3 2026/06/14 04:08:06 djm Exp $
++# $OpenBSD: mktestdata.sh,v 1.4 2026/12/05 06:27:06 djm Exp $
+
+ NAMESPACE=unittest
+
+@@ -17,9 +17,9 @@
+ fi
+
+ rm -f signed-data namespace
+-rm -f rsa ecdsa ed25519 ecdsa_sk ed25519_sk mldsa44-ed25519
++rm -f rsa ecdsa ed25519 ecdsa_sk ed25519_sk mldsa44-ed25519 mldsa87-p384
+ rm -f rsa.sig ecdsa.sig ed25519.sig ecdsa_sk.sig ed25519_sk.sig
+-rm -f mldsa44-ed25519.sig
++rm -f mldsa44-ed25519.sig mldsa87-p384.sig
+
+ printf "This is a test, this is only a test" > signed-data
+ printf "$NAMESPACE" > namespace
+@@ -29,6 +29,8 @@
+ ssh-keygen -t ed25519 -C "ED25519 test key" -N "" -f ed25519
+ ssh-keygen -t mldsa44-ed25519 -C "MLDSA44-ED25519 test key" \
+     -N "" -f mldsa44-ed25519
++ssh-keygen -t mldsa87-p384 -C "MLDSA87-P384 test key" \
++    -N "" -f mldsa87-p384
+ ssh-keygen -w "$SK_DUMMY" -t ecdsa-sk -C "ECDSA-SK test key" \
+     -N "" -f ecdsa_sk
+ ssh-keygen -w "$SK_DUMMY" -t ed25519-sk -C "ED25519-SK test key" \
+@@ -39,6 +41,8 @@
+ ssh-keygen -Y sign -f ed25519 -n $NAMESPACE - < signed-data > ed25519.sig
+ ssh-keygen -Y sign -f mldsa44-ed25519 -n $NAMESPACE - \
+ 	< signed-data > mldsa44-ed25519.sig
++ssh-keygen -Y sign -f mldsa87-p384 -n $NAMESPACE - \
++	< signed-data > mldsa87-p384.sig
+ ssh-keygen -w "$SK_DUMMY" \
+ 	-Y sign -f ecdsa_sk -n $NAMESPACE - < signed-data > ecdsa_sk.sig
+ ssh-keygen -w "$SK_DUMMY" \
+diff --git a/openssh/regress/unittests/sshsig/testdata/mldsa87-p384 b/openssh/regress/unittests/sshsig/testdata/mldsa87-p384
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshsig/testdata/mldsa87-p384
+@@ -0,0 +1,109 @@
++-----BEGIN OPENSSH PRIVATE KEY-----
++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
++-----END OPENSSH PRIVATE KEY-----
+diff --git a/openssh/regress/unittests/sshsig/testdata/mldsa87-p384.pub b/openssh/regress/unittests/sshsig/testdata/mldsa87-p384.pub
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshsig/testdata/mldsa87-p384.pub
+@@ -0,0 +1,1 @@
++ssh-mldsa87-p384 AAAAEHNzaC1tbGRzYTg3LXAzODQAAAqFqrJZg5b/eBPCvexSp/YqTmR19r2g7pq95SQXb90nHGDBTxlZwMllDkLfEiZPt8EY7kavMUENCPERn6pKpTfFNdGRfS3xit3hdLthNkNIx15Bw3LkeXknj/toknadtqRaLHDZqF0j3j7cWjOuzNinndRnZWjmO+bV8MRJ4HdA279zAWg3+oE70VQbuaiRCK+ivmgzxSyb9o7YOgM1dha2hAWwohbvvHk1euMA5cV0mKNCqE3CC5tgh/HzYjAAJolTuWgIKikKGQsTMGO63SbiW227iixzpmrwP0jTvXB9tFtvs1jmGAvczc6oZcwR1jD+PbC9EpEyK55N8pzPidO3C03OdxEhcyxwSLysLMVCTEu7YPhoxacJZwqwCm97pi+2Wk/Bi4obMUNklHhlUlLRtksi6zfHS3LDfbGc0gwmjr9bzhiXSKcj3ir4qnNmnCJ3b9u8wgHYfngu0OsNAKOPPzfg5vDNQPFeVj/eV+v63MkgQyqPq4HBmA9A+AH6isEMKNdS7Ki0xMrvzbO79PlGoPgq6TWIaweK3XHK1MXtGrsy9CATVa0/Ww/x3atlItrnYVIWNAremZQ3jJG5Zz7PlfGU3FiMEvlMwioBXFt9uNCuSNqbNeMibUL7e7NYEeH/NHElDBuPjHE8pLiX0xg25hKNmRAYcDkOIhUx02aLkv8yQcSh/hiroy9AYMivQxn9D2Eskv0O9guylmAqJh2Plja3V1xJpZE//ToQ6q8k4Nh48JatUVwCuWuZBHFozkS0Nwk0dMJ7aYabN1LsVApOwHCsoqRPzF34kIk70+QtczDILxqBqrqRnXKAJBpYYilU/uLtHhhdhv7HGVrBWygxZPLbdfRJeQUF4iS9ejIl6CzOoNmo3yWXVrwS1krD86ZJfcz2vpNj2zNcPlREqMaaiBFdpwq4lbngkzj0i0uXkrwaxqs5fcw0sWlxTC0TK1Pq5BGyFpifZoF/vfbRgxTWgdhrV7bYpZy0sSjruHix+uzOq52He1eSGuczTy9/bEhNFRmKRVtNad069XW1lQYFudmnDTshH1yxofM/3XRVg6KSXtZmbAyxFmZssu4mDF1+hbMQRpqCCN6V6qJGZoxFRCX63GKkMD2h6cOthvzqrN3jdqKv1p2lBNJjrozx8BC0U4pcCKlJFpXjl55Wh7KKtNgDlu6A4FAeSA3UvIpBW4p0gj8S/mmv8P5zzVxrb+gcV2Jz6I5+I/6CV73HO9hYSj/axSoWAU8JZ/sxh7w7jXnF548qhsnEmMkzCTWtm1dn1h0YQ1y8RCld7F6Qr11C3ZaScIQsxAR1nzyHycxCO8aqeRWv7Z0UUIXkHcw93YaWiXs3L33tDz4/BbsNx4z8sNlMNBqkXtqh8vaX5avwoMTpmxESvKje7G95z5CqXdRkS5DxgGmbLPKjDsR2qoI2F7l/sov48gpqf0yeCKMGmlo2otc0deB/O0C5OsvMYkNGPxPXY/hSMK9/sCzeJ7zZXWIQ7MnC8Mj1XwD7Sfl8bXHxHYv49Vt2v1BK0ZxY2me7LukDaxhsDZ1dGMBx80A2nT09RWhi2qPa42nDPCN3eInQTjqxQA5u/nnTNz37JLSLx5xgZl5OvWVNCNgs1RlJJ4R4Ez2+6yWUwms6Pxq1vR1QKhQsqBUfmExUQM51hUnAy3J1yyPONQTVyZUkYD9oWw3GGUPvbso91/qy5N+clU+vHtGuMC6NL2a++Sx0+/qEt/k3/kfbVZiQzBeduqnSVaKFnc43wbFPd8fcOZ7zsQ1xKky3Wx7mNCQxEPCbGxphjH8PJ4pXqv41dmtCBoqeMrQpNZX1U+O6Qkg1Cp2VUndXZzTrAulIbjyQRj5oueWITsa9ftI+kYQQn2dbefNyzZt5H9pzOm0XcvyaUx4t2vfE+/1LWRKqi5qWugJjAUZ9Xa8TfgZ2ilHM0xfwiwCXoigrRjfMFG7yiB4nbVYH2ZKm237+Jor/vsGa3vId1uAGm05DKG4z+e/Zq0fpwmHC0GxeQa3Nymy77dekNRCU6tHSL8Rm809ogi1kfgqxtwDTiQd/qfjoTqknvx+xui88gd0dgEQzE+5G3XIuyqaBxO6D8ti9FNhSQ3Pc/kX5Le8xb3RsGae8FMPPFZXulk4m3f863TsPiK/O6HotHsfFPYvndP2ntwHFASWqfiDQNaC7b97HBxJuUCAuHOTXqP1R1W47eU+XddmXAd0DeToadnmXZEq/kisjZNk1LFIUVMSnftda8UMxcBm454oLiG2ISFAAzWFdkeVffHAwjgi4Pvkeewt5HtqZPq2EvwvzU9knsK1P+saxxYxfb/PjxJ+/6B5zNouZNgb2aePCspr8LZpHogkgHraFQD96K28g7VJytqfV3kKdqp8q/u4u6Jfj6vu4uHr/yfDomyblLWz3G/Gb43sRfuQDyZxsk9xTApaFh8UM5aii5OygwkYMfcm/8cZgxRPSd0JUq2rGtwLLbIq87zdxMsydzq5849OV/1sjBXnIJlgJ0ZiAnpXzPenbRszfncGKk9UnEuzru4b+rWZ75P3ABplt2frLRJLrmCo0bcaHRksn9AFEBIk68Ps+Ti7L2kYK6PM42pR0nkgV7dFQWTQ1S6gn/dTAa0ZcCjseozB0L8hNZ9c3Q9l9MZFT1UhJXDbVgIM80WDF06L4qljzVSEWca+CoXLSvXonH28tm6X4jNZTAthHRQbRWlKrlTMa0mvSbi1dyVshXmAZVR4gvtGOcR5C4pCdcgOXgZKREZ5YhhSv8HCvW2wJfGJyHvnqfKMVmPyOqcDv/p7i8rmOrHHrqdcKGjf6jz217hwYwzXyYRz+JjNcOFVhayAuwZOII07ghHKkvpIqVS0yWCn0QNqAiBuAjktP46hLS0MLIq2zE92RZrh+aqXZBe27KnNnQRNMS+8ayzmvgR1oyOFrL7TXhmNc5zRBwLiyYZGzE6PrCt536FHH1evh+9MrMxDqCIZXW4D0mroMiaB7pCcD86P1EKS4e+Yyq7VDsr9HjxYgX1+9xMZekod4oPl6YwtXMm5VfdkMDbxG6oFnvEH0hwnuKzoNsq9W9QS1gPIZ8vTrJIGJ5hcmHv2c3aX0+qfZW3cDGDsKcG/ko/VBX4qPOe14EZONiofrrDz6UA4XhJlzpdc1te5mcYsy+cK/8Wi9nmHpdP+hAklhGm2zvJkRS5+uGo9MFly3kFPtk7w57Ay1VQTej/CRGvEPTF2XUnn802f6By+bVx9gMLsHEFrEDwEgM80N58Bz7DYE27zVL+eQlcFViddm8xn01B6l/chKKPjmDDHbHDf+Nt/rpY+ZjUmIobj6WSoUg/TB9lkPxkCxDTlIGIsscYNN5ygmhJWfx+GbO3mdW8clEDSCjrI+Zr8LKlbrv6lsuCf0Ji5yDoHCHAXSXMAG+wWzD26B/RbE0UY54ZHytHitKY1fMJwkH7erNQZMzHP2esSP6LPLAAAAYQSGkLuiI8d7JfTqLe+tKvUjpARehB8E5bJE+xzfp61k0OHaxZqyMgKsCeTyyWokXbdjPdCqdf1uT+QinUrWA00ulfL1HUABRgbHp1u6C0aNPtsUGsYmOeZs6se1AlVh3z4= MLDSA87-P384 test key
+diff --git a/openssh/regress/unittests/sshsig/testdata/mldsa87-p384.sig b/openssh/regress/unittests/sshsig/testdata/mldsa87-p384.sig
+new file mode 100644
+--- /dev/null
++++ b/openssh/regress/unittests/sshsig/testdata/mldsa87-p384.sig
+@@ -0,0 +1,146 @@
++-----BEGIN SSH SIGNATURE-----
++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
++7BbJ+4xV6YBhs=
++-----END SSH SIGNATURE-----
+diff --git a/openssh/regress/unittests/sshsig/tests.c b/openssh/regress/unittests/sshsig/tests.c
+--- a/openssh/regress/unittests/sshsig/tests.c
++++ b/openssh/regress/unittests/sshsig/tests.c
+@@ -1,4 +1,4 @@
+-/* 	$OpenBSD: tests.c,v 1.8 2026/06/29 07:46:22 djm Exp $ */
++/* 	$OpenBSD: tests.c,v 1.9 2026/12/05 06:27:06 djm Exp $ */
+ /*
+  * Regress test for sshbuf.h buffer API
+  *
+@@ -115,6 +115,12 @@
+ 	TEST_START("check MLDSA44-ED25519 signature");
+ 	check_sig("mldsa44-ed25519.pub", "mldsa44-ed25519.sig", msg, namespace);
+ 	TEST_DONE();
++
++#ifdef WITH_OPENSSL
++	TEST_START("check MLDSA87-P384 signature");
++	check_sig("mldsa87-p384.pub", "mldsa87-p384.sig", msg, namespace);
++	TEST_DONE();
++#endif
+
+ #ifdef ENABLE_SK
+ #if defined(WITH_OPENSSL)
 diff --git a/openssh/sandbox-seccomp-filter.c b/openssh/sandbox-seccomp-filter.c
 --- a/openssh/sandbox-seccomp-filter.c
 +++ b/openssh/sandbox-seccomp-filter.c
@@ -4065,6 +5798,12 @@ diff --git a/openssh/sandbox-seccomp-filter.c b/openssh/sandbox-seccomp-filter.c
 diff --git a/openssh/servconf.c b/openssh/servconf.c
 --- a/openssh/servconf.c
 +++ b/openssh/servconf.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: servconf.c,v 1.458 2026/10/03 00:46:58 djm Exp $ */
++/* $OpenBSD: servconf.c,v 1.464 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
+  *                    All rights reserved
 @@ -62,6 +62,7 @@
  #include "myproposal.h"
  #include "digest.h"
@@ -4073,7 +5812,16 @@ diff --git a/openssh/servconf.c b/openssh/servconf.c
 
  #define SSHD_CONFIG_BLOB_VERSION	1
 
-@@ -350,6 +351,10 @@
+@@ -334,6 +335,8 @@
+ 		    _PATH_HOST_ED25519_KEY_FILE, 0);
+ 		servconf_add_hostkey("[default]", 0, options,
+ 		    _PATH_HOST_MLDSA44_ED25519_KEY_FILE, 0);
++		servconf_add_hostkey("[default]", 0, options,
++		    _PATH_HOST_MLDSA87_P384_KEY_FILE, 0);
+ 	}
+ 	/* No certificates by default */
+ 	if (options->num_ports == 0)
+@@ -350,6 +353,10 @@
  		options->log_facility = SYSLOG_FACILITY_AUTH;
  	if (options->log_level == SYSLOG_LEVEL_NOT_SET)
  		options->log_level = SYSLOG_LEVEL_INFO;
@@ -4084,7 +5832,7 @@ diff --git a/openssh/servconf.c b/openssh/servconf.c
  	if (options->permit_user_env == -1) {
  		options->permit_user_env = 0;
  		options->permit_user_env_allowlist = NULL;
-@@ -1484,6 +1489,10 @@
+@@ -1484,6 +1491,10 @@
  		intptr = &options->gss_authentication;
  		goto parse_flag;
 
@@ -4095,7 +5843,7 @@ diff --git a/openssh/servconf.c b/openssh/servconf.c
  	case sGSSAPICleanupCredentials:
  		intptr = &options->gss_cleanup_creds;
  		goto parse_flag;
-@@ -1495,6 +1504,22 @@
+@@ -1495,6 +1506,22 @@
  	case sGSSAPIStrictAcceptorCheck:
  		intptr = &options->gss_strict_acceptor;
  		goto parse_flag;
@@ -4118,7 +5866,7 @@ diff --git a/openssh/servconf.c b/openssh/servconf.c
  #endif /* GSSAPI */
 
  	case sPasswordAuthentication:
-@@ -4347,6 +4372,9 @@
+@@ -4347,6 +4374,9 @@
  	dump_cfg_fmtint(sGSSAPICleanupCredentials, o->gss_cleanup_creds);
  	dump_cfg_fmtint(sGSSAPIDelegateCredentials, o->gss_deleg_creds);
  	dump_cfg_fmtint(sGSSAPIStrictAcceptorCheck, o->gss_strict_acceptor);
@@ -4182,6 +5930,25 @@ diff --git a/openssh/session.c b/openssh/session.c
  #endif
 
  	/* remove agent socket */
+diff --git a/openssh/ssh-add.c b/openssh/ssh-add.c
+--- a/openssh/ssh-add.c
++++ b/openssh/ssh-add.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: ssh-add.c,v 1.191 2026/09/17 18:12:10 dtucker Exp $ */
++/* $OpenBSD: ssh-add.c,v 1.193 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Author: Tatu Ylonen <ylo@cs.hut.fi>
+  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
+@@ -86,6 +86,9 @@
+ 	_PATH_SSH_CLIENT_ID_ED25519,
+ 	_PATH_SSH_CLIENT_ID_ED25519_SK,
+ 	_PATH_SSH_CLIENT_ID_MLDSA44_ED25519,
++#ifdef WITH_OPENSSL
++	_PATH_SSH_CLIENT_ID_MLDSA87_P384,
++#endif /* WITH_OPENSSL */
+ 	NULL
+ };
+
 diff --git a/openssh/ssh-gss.h b/openssh/ssh-gss.h
 --- a/openssh/ssh-gss.h
 +++ b/openssh/ssh-gss.h
@@ -4303,10 +6070,296 @@ diff --git a/openssh/ssh-gss.h b/openssh/ssh-gss.h
 
  #endif /* GSSAPI */
 
+diff --git a/openssh/ssh-keygen.1 b/openssh/ssh-keygen.1
+--- a/openssh/ssh-keygen.1
++++ b/openssh/ssh-keygen.1
+@@ -1,4 +1,4 @@
+-.\"	$OpenBSD: ssh-keygen.1,v 1.242 2026/10/01 07:08:05 djm Exp $
++.\"	$OpenBSD: ssh-keygen.1,v 1.251 2026/12/05 02:22:18 djm Exp $
+ .\"
+ .\" Author: Tatu Ylonen <ylo@cs.hut.fi>
+ .\" Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
+@@ -35,7 +35,7 @@
+ .\" (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ .\" THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ .\"
+-.Dd $Mdocdate: October 1 2026 $
++.Dd $Mdocdate: December 5 2026 $
+ .Dt SSH-KEYGEN 1
+ .Os
+ .Sh NAME
+@@ -51,7 +51,7 @@
+ .Op Fl m Ar format
+ .Op Fl N Ar new_passphrase
+ .Op Fl O Ar option
+-.Op Fl t Cm ecdsa | ecdsa-sk | ed25519 | ed25519-sk | mldsa44-ed25519 | rsa
++.Op Fl t Cm ecdsa | ecdsa-sk | ed25519 | ed25519-sk | mldsa44-ed25519 | mldsa87-p384 | rsa
+ .Op Fl w Ar provider
+ .Op Fl Z Ar cipher
+ .Nm ssh-keygen
+@@ -209,7 +209,8 @@
+ .Pa ~/.ssh/id_ecdsa_sk ,
+ .Pa ~/.ssh/id_ed25519 ,
+ .Pa ~/.ssh/id_ed25519_sk ,
+-.Pa ~/.ssh/id_mldsa44_ed25519
++.Pa ~/.ssh/id_mldsa44_ed25519 ,
++.Pa ~/.ssh/id_mldsa87_p384
+ or
+ .Pa ~/.ssh/id_rsa .
+ Additionally, the system administrator may use this to generate host keys,
+@@ -271,7 +272,7 @@
+ The options are as follows:
+ .Bl -tag -width Ds
+ .It Fl A
+-Generate host keys of all default key types (rsa, ecdsa, mldsa44-ed25519 and
++Generate host keys of all default key types (rsa, ecdsa, mldsa44-ed25519, mldsa87_p384 and
+ ed25519) if they do not already exist.
+ The host keys are generated with the default key file path,
+ an empty passphrase, default bits for the key type, and default comment.
+@@ -572,7 +573,6 @@
+ Add or remove the requirement for signatures made using this key to first
+ verify the user identity, e.g. by PIN or on-token biometrics.
+ .El
+-.Pp
+ .It Fl Q
+ Test whether keys have been revoked in a KRL.
+ If the
+@@ -608,14 +608,16 @@
+ See the
+ .Sx KEY REVOCATION LISTS
+ section for details.
+-.It Fl t Cm ecdsa | ecdsa-sk | ed25519 | ed25519-sk | mldsa44-ed25519 | rsa
++.It Fl t Cm ecdsa | ecdsa-sk | ed25519 | ed25519-sk | mldsa44-ed25519 | mldsa87-p384 | rsa
+ Specifies the type of key to create.
+ The possible values are
+-.Dq ecdsa ,
++.Dq ecdsa
++(the default),
+ .Dq ecdsa-sk ,
+-.Dq ed25519 (the default),
++.Dq ed25519 ,
+ .Dq ed25519-sk ,
+-.Dq mldsa44-ed25519
++.Dq mldsa44-ed25519 ,
++.Dq mldsa87-p384 ,
+ or
+ .Dq rsa .
+ .Pp
+@@ -1130,7 +1132,7 @@
+ .Pp
+ The options that are valid for FIDO keys are:
+ .Bl -tag -width Ds
+-.It Cm application
++.It Cm application Ns = Ns Ar origin
+ Override the default FIDO application/origin string of
+ .Dq ssh: .
+ This may be useful when generating host or domain-specific resident keys.
+@@ -1142,7 +1144,7 @@
+ The challenge string may be used as part of an out-of-band
+ protocol for key enrollment
+ (a random challenge is used by default).
+-.It Cm device
++.It Cm device Ns = Ns Ar path
+ Explicitly specify a
+ .Xr fido 4
+ device to use, rather than letting the authenticator middleware select one.
+@@ -1163,7 +1165,7 @@
+ .Xr ssh-add 1 .
+ Storing both parts of a key on a FIDO authenticator increases the likelihood
+ of an attacker being able to use a stolen authenticator device.
+-.It Cm user
++.It Cm user Ns = Ns Ar username
+ A username to be associated with a resident key,
+ overriding the empty default username.
+ Specifying a username may be useful when generating multiple resident keys
+@@ -1291,18 +1293,18 @@
+ .It Cm cert-authority
+ Indicates that this key is accepted as a certificate authority (CA) and
+ that certificates signed by this CA may be accepted for verification.
+-.It Cm namespaces Ns = Ns "namespace-list"
++.It Cm namespaces Ns = Ns Ar namespace-list
+ Specifies a pattern-list of namespaces that are accepted for this key.
+ If this option is present, the signature namespace embedded in the
+ signature object and presented on the verification command-line must
+ match the specified list before the key will be considered acceptable.
+-.It Cm valid-after Ns = Ns "timestamp"
++.It Cm valid-after Ns = Ns Ar timestamp
+ Indicates that the key is valid for use at or after the specified timestamp,
+ which may be a date or time in the YYYYMMDD[Z] or YYYYMMDDHHMM[SS][Z] formats.
+ Dates and times will be interpreted in the current system time zone unless
+ suffixed with a Z character, which causes them to be interpreted in the UTC
+ time zone.
+-.It Cm valid-before Ns = Ns "timestamp"
++.It Cm valid-before Ns = Ns Ar timestamp
+ Indicates that the key is valid for use at or before the specified timestamp.
+ .El
+ .Pp
+@@ -1333,9 +1335,11 @@
+ .It Pa ~/.ssh/id_ed25519
+ .It Pa ~/.ssh/id_ed25519_sk
+ .It Pa ~/.ssh/id_mldsa44_ed25519
++.It Pa ~/.ssh/id_mldsa87_p384
+ .It Pa ~/.ssh/id_rsa
+ Contains the ECDSA, authenticator-hosted ECDSA, Ed25519,
+-authenticator-hosted Ed25519 or RSA authentication identity of the user.
++authenticator-hosted Ed25519, MLDSA44-ED25519,
++or RSA authentication identity of the user.
+ This file should not be readable by anyone but the user.
+ It is possible to
+ specify a passphrase when generating the key; that passphrase will be
+@@ -1351,9 +1355,11 @@
+ .It Pa ~/.ssh/id_ed25519.pub
+ .It Pa ~/.ssh/id_ed25519_sk.pub
+ .It Pa ~/.ssh/id_mldsa44_ed25519.pub
++.It Pa ~/.ssh/id_mldsa87_p384.pub
+ .It Pa ~/.ssh/id_rsa.pub
+ Contains the ECDSA, authenticator-hosted ECDSA, Ed25519,
+-authenticator-hosted Ed25519 or RSA public key for authentication.
++authenticator-hosted Ed25519, MLDSA44-ED25519,
++or RSA public key for authentication.
+ The contents of this file should be added to
+ .Pa ~/.ssh/authorized_keys
+ on all machines
+diff --git a/openssh/ssh-keygen.c b/openssh/ssh-keygen.c
+--- a/openssh/ssh-keygen.c
++++ b/openssh/ssh-keygen.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: ssh-keygen.c,v 1.496 2026/09/15 08:00:01 djm Exp $ */
++/* $OpenBSD: ssh-keygen.c,v 1.516 2026/12/06 00:06:07 djm Exp $ */
+ /*
+  * Author: Tatu Ylonen <ylo@cs.hut.fi>
+  * Copyright (c) 1994 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
+@@ -67,7 +67,7 @@
+ #include "ssh-pkcs11.h"
+ #endif
+
+-#define DEFAULT_KEY_TYPE_NAME "ed25519"
++#define DEFAULT_KEY_TYPE_NAME "ecdsa"
+
+ /*
+  * Default number of bits in the RSA and ECDSA keys.  These value can be
+@@ -78,7 +78,7 @@
+  * Management Part 1 rev 4 section 5.6.1.
+  */
+ #define DEFAULT_BITS		3072
+-#define DEFAULT_BITS_ECDSA	256
++#define DEFAULT_BITS_ECDSA	384
+
+ #define KEY_COMMENT_MAX		(NI_MAXHOST + 1024)
+
+@@ -273,6 +273,10 @@
+ 		case KEY_MLDSA44_ED25519_CERT:
+ 			name = _PATH_SSH_CLIENT_ID_MLDSA44_ED25519;
+ 			break;
++		case KEY_MLDSA87_P384:
++		case KEY_MLDSA87_P384_CERT:
++			name = _PATH_SSH_CLIENT_ID_MLDSA87_P384;
++			break;
+ 		default:
+ 			fatal("bad key type");
+ 		}
+@@ -633,16 +637,14 @@
+ {
+ 	int r, blen, escaped = 0;
+ 	u_int len;
+-	char line[1024];
+-	struct sshbuf *buf;
+-	char encoded[8096];
++	char line[1024], *encoded;
++	struct sshbuf *buf, *b64;
+ 	FILE *fp;
+
+-	if ((buf = sshbuf_new()) == NULL)
++	if ((buf = sshbuf_new()) == NULL || (b64 = sshbuf_new()) == NULL)
+ 		fatal("sshbuf_new failed");
+ 	if ((fp = fopen(identity_file, "r")) == NULL)
+ 		fatal("%s: %s: %s", __progname, identity_file, strerror(errno));
+-	encoded[0] = '\0';
+ 	while ((blen = get_line(fp, line, sizeof(line))) != -1) {
+ 		if (blen > 0 && line[blen - 1] == '\\')
+ 			escaped++;
+@@ -661,8 +663,12 @@
+ 			/* fprintf(stderr, "escaped: %s", line); */
+ 			continue;
+ 		}
+-		strlcat(encoded, line, sizeof(encoded));
++		if ((r = sshbuf_put(b64, line, strlen(line))) != 0)
++			fatal_fr(r, "sshbuf_put");
+ 	}
++	if ((encoded = sshbuf_dup_string(b64)) == NULL)
++		fatal_f("sshbuf_dup_string failed");
++	sshbuf_free(b64);
+ 	len = strlen(encoded);
+ 	if (((len % 4) == 3) &&
+ 	    (encoded[len-1] == '=') &&
+@@ -671,6 +677,7 @@
+ 		encoded[len-3] = '\0';
+ 	if ((r = sshbuf_b64tod(buf, encoded)) != 0)
+ 		fatal_fr(r, "base64 decode");
++	freezero(encoded, len);
+ 	if (*private) {
+ 		if ((*k = do_convert_private_ssh2(buf)) == NULL)
+ 			fatal_f("private key conversion failed");
+@@ -1044,6 +1051,10 @@
+ #ifdef USE_MLDSA
+ 		{ "mldsa44-ed25519", "MLDSA44-ED25519",
+ 		     _PATH_HOST_MLDSA44_ED25519_KEY_FILE },
++# ifdef WITH_OPENSSL
++		{ "mldsa87-p384", "MLDSA87-P384",
++		     _PATH_HOST_MLDSA87_P384_KEY_FILE },
++# endif /* WITH_OPENSSL */
+ #endif
+ 		{ NULL, NULL, NULL }
+ 	};
+@@ -3304,8 +3315,8 @@
+ 	fprintf(stderr,
+ 	    "usage: ssh-keygen [-q] [-a rounds] [-b bits] [-C comment] [-f output_keyfile]\n"
+ 	    "                  [-m format] [-N new_passphrase] [-O option]\n"
+-	    "                  [-t ecdsa|ecdsa-sk|ed25519|ed25519-sk|mldsa44-ed25519|rsa]\n"
+-	    "                  [-w provider] [-Z cipher]\n"
++	    "                  [-t ecdsa|ecdsa-sk|ed25519|ed25519-sk|mldsa44-ed25519|\n"
++	    "                      mldsa87-p384|rsa] [-w provider] [-Z cipher]\n"
+ 	    "       ssh-keygen -p [-a rounds] [-f keyfile] [-m format] [-N new_passphrase]\n"
+ 	    "                   [-P old_passphrase] [-Z cipher]\n"
+ #ifdef WITH_OPENSSL
 diff --git a/openssh/ssh-keyscan.c b/openssh/ssh-keyscan.c
 --- a/openssh/ssh-keyscan.c
 +++ b/openssh/ssh-keyscan.c
-@@ -299,6 +299,7 @@
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: ssh-keyscan.c,v 1.171 2026/09/02 00:37:59 djm Exp $ */
++/* $OpenBSD: ssh-keyscan.c,v 1.178 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Copyright 1995, 1996 by David Mazieres <dm@lcs.mit.edu>.
+  *
+@@ -65,12 +65,13 @@
+ #define KT_ECDSA_SK	(1<<4)
+ #define KT_ED25519_SK	(1<<5)
+ #define KT_MLDSA44_ED25519 (1<<6)
++#define KT_MLDSA87_P384 (1<<7)
+
+ #define KT_MIN		KT_RSA
+-#define KT_MAX		KT_MLDSA44_ED25519
++#define KT_MAX		KT_MLDSA87_P384
+
+ int get_cert = 0;
+-int get_keytypes = KT_RSA|KT_ECDSA|KT_ED25519|KT_ECDSA_SK|KT_ED25519_SK|KT_MLDSA44_ED25519;
++int get_keytypes = KT_RSA|KT_ECDSA|KT_ED25519|KT_ECDSA_SK|KT_ED25519_SK|KT_MLDSA44_ED25519|KT_MLDSA87_P384;
+
+ int hash_hosts = 0;		/* Hash hostname on output */
+
+@@ -266,6 +267,11 @@
+ 		    "ssh-mldsa44-ed25519-cert" :
+ 		    "ssh-mldsa44-ed25519";
+ 		break;
++	case KT_MLDSA87_P384:
++		myproposal[PROPOSAL_SERVER_HOST_KEY_ALGS] = get_cert ?
++		    "ssh-mldsa87-p384-cert" :
++		    "ssh-mldsa87-p384";
++		break;
+ 	case KT_ECDSA_SK:
+ 		myproposal[PROPOSAL_SERVER_HOST_KEY_ALGS] = get_cert ?
+ 		    "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com" :
+@@ -299,6 +305,7 @@
  	c->c_ssh->kex->kex[KEX_KEM_SNTRUP761X25519_SHA512] = kex_gen_client;
  	c->c_ssh->kex->kex[KEX_KEM_MLKEM768X25519_SHA256] = kex_gen_client;
  	c->c_ssh->kex->kex[KEX_KEM_MLKEM768ECDH_SHA256] = kex_gen_client;
@@ -4314,6 +6367,712 @@ diff --git a/openssh/ssh-keyscan.c b/openssh/ssh-keyscan.c
  	ssh_set_verify_host_key_callback(c->c_ssh, key_print_wrapper);
  	/*
  	 * do the key-exchange until an error occurs or until
+@@ -764,6 +771,9 @@
+ 					break;
+ 				case KEY_MLDSA44_ED25519:
+ 					get_keytypes |= KT_MLDSA44_ED25519;
++					break;
++				case KEY_MLDSA87_P384:
++					get_keytypes |= KT_MLDSA87_P384;
+ 					break;
+ 				case KEY_UNSPEC:
+ 				default:
+diff --git a/openssh/ssh-keysign.c b/openssh/ssh-keysign.c
+--- a/openssh/ssh-keysign.c
++++ b/openssh/ssh-keysign.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: ssh-keysign.c,v 1.81 2026/06/14 03:59:34 djm Exp $ */
++/* $OpenBSD: ssh-keysign.c,v 1.83 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Copyright (c) 2002 Markus Friedl.  All rights reserved.
+  *
+@@ -177,7 +177,7 @@
+ {
+ 	struct sshbuf *b;
+ 	Options options;
+-#define NUM_KEYTYPES 5
++#define NUM_KEYTYPES 6
+ 	struct sshkey *keys[NUM_KEYTYPES], *key = NULL;
+ 	struct passwd *pw;
+ 	int r, key_fd[NUM_KEYTYPES], i, found, version = 2, fd;
+@@ -204,6 +204,7 @@
+ 	key_fd[i++] = open(_PATH_HOST_ED25519_KEY_FILE, O_RDONLY);
+ 	key_fd[i++] = open(_PATH_HOST_RSA_KEY_FILE, O_RDONLY);
+ 	key_fd[i++] = open(_PATH_HOST_MLDSA44_ED25519_KEY_FILE, O_RDONLY);
++	key_fd[i++] = open(_PATH_HOST_MLDSA87_P384_KEY_FILE, O_RDONLY);
+
+ 	if ((pw = getpwuid(getuid())) == NULL)
+ 		fatal("getpwuid failed");
+diff --git a/openssh/ssh-mldsa-ecdsa.c b/openssh/ssh-mldsa-ecdsa.c
+new file mode 100644
+--- /dev/null
++++ b/openssh/ssh-mldsa-ecdsa.c
+@@ -0,0 +1,561 @@
++/* $OpenBSD: ssh-mldsa-ecdsa.c,v 1.2 2026/12/05 12:43:57 naddy Exp $ */
++/*
++ * Copyright (c) 2026 Damien Miller <djm@mindrot.org>
++ *
++ * Permission to use, copy, modify, and distribute this software for any
++ * purpose with or without fee is hereby granted, provided that the above
++ * copyright notice and this permission notice appear in all copies.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
++ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ */
++
++/* draft-ietf-sshm-composite-sigs-01 */
++
++#include "includes.h"
++
++#ifdef WITH_OPENSSL
++
++#include <sys/types.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <openssl/bn.h>
++#include <openssl/ec.h>
++#include <openssl/ecdsa.h>
++#include <openssl/evp.h>
++
++#include "crypto_api.h"
++#include "sshbuf.h"
++#include "ssherr.h"
++#include "digest.h"
++#define SSHKEY_INTERNAL
++#include "sshkey.h"
++#include "log.h"
++
++#define COMPOSITE_LABEL			"COMPSIG-MLDSA87-ECDSA-P384-SHA512"
++#define SSH_MLDSA87_P384_ALG_NAME	"ssh-mldsa87-p384"
++
++/* sshkey integration */
++
++static void
++ssh_mldsa87_p384_cleanup(struct sshkey *k)
++{
++	freezero(k->mldsa87_pk, MLDSA87_PUBLICKEYBYTES);
++	freezero(k->mldsa87_sk, MLDSA87_SEEDBYTES);
++	k->mldsa87_pk = NULL;
++	k->mldsa87_sk = NULL;
++	EVP_PKEY_free(k->pkey);
++	k->pkey = NULL;
++}
++
++static int
++ssh_mldsa87_p384_equal(const struct sshkey *a, const struct sshkey *b)
++{
++	if (a->mldsa87_pk == NULL || b->mldsa87_pk == NULL ||
++	    a->pkey == NULL || b->pkey == NULL)
++		return 0;
++	if (memcmp(a->mldsa87_pk, b->mldsa87_pk,
++	    MLDSA87_PUBLICKEYBYTES) != 0)
++		return 0;
++	if (EVP_PKEY_cmp(a->pkey, b->pkey) != 1)
++		return 0;
++	return 1;
++}
++
++static int
++ssh_mldsa87_p384_serialize_public(const struct sshkey *key, struct sshbuf *b,
++    enum sshkey_serialize_rep opts)
++{
++	struct sshbuf *pkbuf = NULL;
++	int r;
++
++	if (key->mldsa87_pk == NULL || key->pkey == NULL)
++		return SSH_ERR_INVALID_ARGUMENT;
++	if ((pkbuf = sshbuf_new()) == NULL)
++		return SSH_ERR_ALLOC_FAIL;
++	if ((r = sshbuf_put(pkbuf, key->mldsa87_pk,
++	    MLDSA87_PUBLICKEYBYTES)) != 0 ||
++	    (r = sshbuf_put_ec_pkey(pkbuf, key->pkey)) != 0 ||
++	    (r = sshbuf_put_stringb(b, pkbuf)) != 0)
++		goto out;
++	r = 0;
++ out:
++	sshbuf_free(pkbuf);
++	return r;
++}
++
++static int
++ssh_mldsa87_p384_serialize_private(const struct sshkey *key, struct sshbuf *b,
++    enum sshkey_serialize_rep opts)
++{
++	struct sshbuf *skbuf = NULL;
++	const EC_KEY *ec;
++	const BIGNUM *priv;
++	int r;
++
++	if (key->mldsa87_sk == NULL || key->pkey == NULL ||
++	    (ec = EVP_PKEY_get0_EC_KEY(key->pkey)) == NULL ||
++	    (priv = EC_KEY_get0_private_key(ec)) == NULL)
++		return SSH_ERR_INVALID_ARGUMENT;
++	if (!sshkey_is_cert(key)) {
++		if ((r = ssh_mldsa87_p384_serialize_public(key,
++		    b, opts)) != 0)
++			return r;
++	}
++	if ((skbuf = sshbuf_new()) == NULL)
++		return SSH_ERR_ALLOC_FAIL;
++	if ((r = sshbuf_put(skbuf, key->mldsa87_sk,
++	    MLDSA87_SEEDBYTES)) != 0 ||
++	    (r = sshbuf_put_bignum2(skbuf, priv)) != 0 ||
++	    (r = sshbuf_put_stringb(b, skbuf)) != 0)
++		goto out;
++	r = 0;
++ out:
++	sshbuf_free(skbuf);
++	return r;
++}
++
++static int
++ssh_mldsa87_p384_deserialize_public(const char *ktype, struct sshbuf *b,
++    struct sshkey *key)
++{
++	struct sshbuf *pkbuf = NULL;
++	u_char *mldsa_pk = NULL;
++	EC_KEY *ec = NULL;
++	EVP_PKEY *pkey = NULL;
++	int r;
++
++	if ((r = sshbuf_froms(b, &pkbuf)) != 0)
++		return r;
++	if (sshbuf_len(pkbuf) < MLDSA87_PUBLICKEYBYTES) {
++		r = SSH_ERR_INVALID_FORMAT;
++		goto out;
++	}
++	if ((mldsa_pk = malloc(MLDSA87_PUBLICKEYBYTES)) == NULL) {
++		r = SSH_ERR_ALLOC_FAIL;
++		goto out;
++	}
++	memcpy(mldsa_pk, sshbuf_ptr(pkbuf), MLDSA87_PUBLICKEYBYTES);
++	if ((r = sshbuf_consume(pkbuf, MLDSA87_PUBLICKEYBYTES)) != 0)
++		goto out;
++	if ((ec = EC_KEY_new_by_curve_name(NID_secp384r1)) == NULL) {
++		r = SSH_ERR_ALLOC_FAIL;
++		goto out;
++	}
++	if ((r = sshbuf_get_eckey(pkbuf, ec)) != 0)
++		goto out;
++	if (sshbuf_len(pkbuf) != 0) {
++		r = SSH_ERR_INVALID_FORMAT;
++		goto out;
++	}
++	if (sshkey_ec_validate_public(EC_KEY_get0_group(ec),
++	    EC_KEY_get0_public_key(ec)) != 0) {
++		r = SSH_ERR_KEY_INVALID_EC_VALUE;
++		goto out;
++	}
++	if ((pkey = EVP_PKEY_new()) == NULL) {
++		r = SSH_ERR_ALLOC_FAIL;
++		goto out;
++	}
++	if (EVP_PKEY_set1_EC_KEY(pkey, ec) != 1) {
++		r = SSH_ERR_LIBCRYPTO_ERROR;
++		goto out;
++	}
++	freezero(key->mldsa87_pk, MLDSA87_PUBLICKEYBYTES);
++	key->mldsa87_pk = mldsa_pk;
++	mldsa_pk = NULL;
++	EVP_PKEY_free(key->pkey);
++	key->pkey = pkey;
++	pkey = NULL;
++	/* success */
++	r = 0;
++ out:
++	sshbuf_free(pkbuf);
++	freezero(mldsa_pk, MLDSA87_PUBLICKEYBYTES);
++	EC_KEY_free(ec);
++	EVP_PKEY_free(pkey);
++	return r;
++}
++
++static int
++ssh_mldsa87_p384_deserialize_private(const char *ktype, struct sshbuf *b,
++    struct sshkey *key)
++{
++	struct sshbuf *skbuf = NULL;
++	u_char *mldsa_sk = NULL;
++	BIGNUM *exponent = NULL;
++	EC_KEY *ec = NULL;
++	int r;
++
++	if (!sshkey_is_cert(key)) {
++		if ((r = ssh_mldsa87_p384_deserialize_public(ktype,
++		    b, key)) != 0)
++			return r;
++	}
++	if ((r = sshbuf_froms(b, &skbuf)) != 0)
++		goto out;
++	if (sshbuf_len(skbuf) < MLDSA87_SEEDBYTES) {
++		r = SSH_ERR_INVALID_FORMAT;
++		goto out;
++	}
++	if ((mldsa_sk = malloc(MLDSA87_SEEDBYTES)) == NULL) {
++		r = SSH_ERR_ALLOC_FAIL;
++		goto out;
++	}
++	memcpy(mldsa_sk, sshbuf_ptr(skbuf), MLDSA87_SEEDBYTES);
++	if ((r = sshbuf_consume(skbuf, MLDSA87_SEEDBYTES)) != 0 ||
++	    (r = sshbuf_get_bignum2(skbuf, &exponent)) != 0)
++		goto out;
++	if (sshbuf_len(skbuf) != 0) {
++		r = SSH_ERR_INVALID_FORMAT;
++		goto out;
++	}
++	if ((ec = EVP_PKEY_get1_EC_KEY(key->pkey)) == NULL) {
++		r = SSH_ERR_LIBCRYPTO_ERROR;
++		goto out;
++	}
++	if (EC_KEY_set_private_key(ec, exponent) != 1) {
++		r = SSH_ERR_LIBCRYPTO_ERROR;
++		goto out;
++	}
++	if ((r = sshkey_ec_validate_private(ec)) != 0)
++		goto out;
++	if (EVP_PKEY_set1_EC_KEY(key->pkey, ec) != 1) {
++		r = SSH_ERR_LIBCRYPTO_ERROR;
++		goto out;
++	}
++	freezero(key->mldsa87_sk, MLDSA87_SEEDBYTES);
++	key->mldsa87_sk = mldsa_sk;
++	mldsa_sk = NULL; /* transferred */
++	/* success */
++	r = 0;
++ out:
++	sshbuf_free(skbuf);
++	freezero(mldsa_sk, MLDSA87_SEEDBYTES);
++	BN_clear_free(exponent);
++	EC_KEY_free(ec);
++	return r;
++}
++
++static int
++ssh_mldsa87_p384_generate(struct sshkey *k, int bits)
++{
++	uint8_t mldsa_sk_expanded[MLDSA87_SECRETKEYBYTES];
++	EC_KEY *ec = NULL;
++	EVP_PKEY *pkey = NULL;
++	int r = SSH_ERR_INTERNAL_ERROR;
++
++	ssh_mldsa87_p384_cleanup(k);
++	if ((k->mldsa87_pk = malloc(MLDSA87_PUBLICKEYBYTES)) == NULL ||
++	    (k->mldsa87_sk = malloc(MLDSA87_SEEDBYTES)) == NULL) {
++		r = SSH_ERR_ALLOC_FAIL;
++		goto out;
++	}
++	arc4random_buf(k->mldsa87_sk, MLDSA87_SEEDBYTES);
++	if (crypto_sign_mldsa87_keypair_seeded(k->mldsa87_pk,
++	    mldsa_sk_expanded, k->mldsa87_sk) != 0) {
++		r = SSH_ERR_CRYPTO_ERROR;
++		goto out;
++	}
++
++	if ((ec = EC_KEY_new_by_curve_name(NID_secp384r1)) == NULL ||
++	    (pkey = EVP_PKEY_new()) == NULL) {
++		r = SSH_ERR_ALLOC_FAIL;
++		goto out;
++	}
++	if (EC_KEY_generate_key(ec) != 1 ||
++	    EVP_PKEY_set1_EC_KEY(pkey, ec) != 1) {
++		r = SSH_ERR_LIBCRYPTO_ERROR;
++		goto out;
++	}
++	k->pkey = pkey;
++	pkey = NULL;
++	r = 0;
++ out:
++	explicit_bzero(mldsa_sk_expanded, sizeof(mldsa_sk_expanded));
++	EC_KEY_free(ec);
++	EVP_PKEY_free(pkey);
++	if (r != 0)
++		ssh_mldsa87_p384_cleanup(k);
++	return r;
++}
++
++static int
++ssh_mldsa87_p384_copy_public(const struct sshkey *from, struct sshkey *to)
++{
++	const EC_KEY *ec_from;
++	EC_KEY *ec_to = NULL;
++	EVP_PKEY *pkey = NULL;
++	int r = SSH_ERR_INTERNAL_ERROR;
++
++	if (from->mldsa87_pk == NULL || from->pkey == NULL)
++		return SSH_ERR_INVALID_ARGUMENT;
++	if ((ec_from = EVP_PKEY_get0_EC_KEY(from->pkey)) == NULL)
++		return SSH_ERR_LIBCRYPTO_ERROR;
++
++	ssh_mldsa87_p384_cleanup(to);
++	if ((to->mldsa87_pk = malloc(MLDSA87_PUBLICKEYBYTES)) == NULL ||
++	    (ec_to = EC_KEY_new_by_curve_name(NID_secp384r1)) == NULL ||
++	    (pkey = EVP_PKEY_new()) == NULL) {
++		r = SSH_ERR_ALLOC_FAIL;
++		goto out;
++	}
++	memcpy(to->mldsa87_pk, from->mldsa87_pk, MLDSA87_PUBLICKEYBYTES);
++	if (EC_KEY_set_public_key(ec_to,
++	    EC_KEY_get0_public_key(ec_from)) != 1 ||
++	    EVP_PKEY_set1_EC_KEY(pkey, ec_to) != 1) {
++		r = SSH_ERR_LIBCRYPTO_ERROR;
++		goto out;
++	}
++	to->pkey = pkey;
++	pkey = NULL;
++	r = 0;
++ out:
++	EC_KEY_free(ec_to);
++	EVP_PKEY_free(pkey);
++	if (r != 0)
++		ssh_mldsa87_p384_cleanup(to);
++	return r;
++}
++
++static int
++ssh_mldsa87_p384_sign(struct sshkey *key,
++    u_char **sigp, size_t *lenp, const u_char *data, size_t datalen,
++    const char *alg, const char *sk_provider, const char *sk_pin,
++    u_int compat)
++{
++	uint8_t *m_prime = NULL;
++	size_t m_prime_len = 0;
++	uint8_t mldsa_sk[MLDSA87_SECRETKEYBYTES];
++	uint8_t mldsa_pk_dummy[MLDSA87_PUBLICKEYBYTES];
++	uint8_t mldsa_sig[MLDSA87_SIGBYTES];
++	ECDSA_SIG *esig = NULL;
++	u_char *ecdsa_sig = NULL;
++	const u_char *psig;
++	size_t ecdsa_sig_len = 0;
++	const BIGNUM *sig_r, *sig_s;
++	struct sshbuf *b = NULL, *csig = NULL;
++	int r = SSH_ERR_INTERNAL_ERROR;
++
++	if (lenp != NULL)
++		*lenp = 0;
++	if (sigp != NULL)
++		*sigp = NULL;
++
++	if (key == NULL ||
++	    sshkey_type_plain(key->type) != KEY_MLDSA87_P384 ||
++	    key->mldsa87_sk == NULL || key->pkey == NULL)
++		return SSH_ERR_INVALID_ARGUMENT;
++
++	if ((r = ssh_mldsa_composite_m_prime(&m_prime, &m_prime_len,
++	    COMPOSITE_LABEL, data, datalen, NULL, 0)) != 0)
++		goto out;
++
++	/* Expand ML-DSA-87 key from seed and sign */
++	if (crypto_sign_mldsa87_keypair_seeded(mldsa_pk_dummy, mldsa_sk,
++	    key->mldsa87_sk) != 0) {
++		r = SSH_ERR_CRYPTO_ERROR;
++		goto out;
++	}
++	if (crypto_sign_mldsa87(mldsa_sig, m_prime, m_prime_len,
++	    (const uint8_t *)COMPOSITE_LABEL, sizeof(COMPOSITE_LABEL) - 1,
++	    mldsa_sk) != 0) {
++		r = SSH_ERR_CRYPTO_ERROR;
++		goto out;
++	}
++
++	/* Sign with ECDSA-P384 (SHA-384) */
++	if ((r = sshkey_pkey_digest_sign(key->pkey, SSH_DIGEST_SHA384,
++	    &ecdsa_sig, &ecdsa_sig_len, m_prime, m_prime_len)) != 0)
++		goto out;
++	psig = ecdsa_sig;
++	if ((esig = d2i_ECDSA_SIG(NULL, &psig, ecdsa_sig_len)) == NULL) {
++		r = SSH_ERR_LIBCRYPTO_ERROR;
++		goto out;
++	}
++	ECDSA_SIG_get0(esig, &sig_r, &sig_s);
++
++	if ((csig = sshbuf_new()) == NULL || (b = sshbuf_new()) == NULL) {
++		r = SSH_ERR_ALLOC_FAIL;
++		goto out;
++	}
++	if ((r = sshbuf_put(csig, mldsa_sig, sizeof(mldsa_sig))) != 0 ||
++	    (r = sshbuf_put_bignum2(csig, sig_r)) != 0 ||
++	    (r = sshbuf_put_bignum2(csig, sig_s)) != 0)
++		goto out;
++	if ((r = sshbuf_put_cstring(b, SSH_MLDSA87_P384_ALG_NAME)) != 0 ||
++	    (r = sshbuf_put_stringb(b, csig)) != 0)
++		goto out;
++
++	if (sigp != NULL) {
++		if ((*sigp = malloc(sshbuf_len(b))) == NULL) {
++			r = SSH_ERR_ALLOC_FAIL;
++			goto out;
++		}
++		memcpy(*sigp, sshbuf_ptr(b), sshbuf_len(b));
++	}
++	if (lenp != NULL)
++		*lenp = sshbuf_len(b);
++	r = 0;
++ out:
++	free(m_prime);
++	explicit_bzero(mldsa_sk, sizeof(mldsa_sk));
++	explicit_bzero(mldsa_sig, sizeof(mldsa_sig));
++	freezero(ecdsa_sig, ecdsa_sig_len);
++	ECDSA_SIG_free(esig);
++	sshbuf_free(csig);
++	sshbuf_free(b);
++	return r;
++}
++
++static int
++ssh_mldsa87_p384_verify(const struct sshkey *key,
++    const u_char *sig, size_t siglen, const u_char *data, size_t dlen,
++    const char *alg, u_int compat, struct sshkey_sig_details **detailsp)
++{
++	struct sshbuf *b = NULL, *sigbuf = NULL;
++	char *ktype = NULL;
++	const u_char *mldsa_sig;
++	BIGNUM *sig_r = NULL, *sig_s = NULL;
++	ECDSA_SIG *esig = NULL;
++	u_char *sigb = NULL, *cp;
++	int derlen = 0;
++	uint8_t *m_prime = NULL;
++	size_t m_prime_len = 0;
++	int r = SSH_ERR_INTERNAL_ERROR;
++
++	if (key == NULL ||
++	    sshkey_type_plain(key->type) != KEY_MLDSA87_P384 ||
++	    key->mldsa87_pk == NULL || key->pkey == NULL ||
++	    sig == NULL || siglen == 0)
++		return SSH_ERR_INVALID_ARGUMENT;
++
++	if ((b = sshbuf_from(sig, siglen)) == NULL)
++		return SSH_ERR_ALLOC_FAIL;
++	if ((r = sshbuf_get_cstring(b, &ktype, NULL)) != 0 ||
++	    (r = sshbuf_froms(b, &sigbuf)) != 0)
++		goto out;
++	if (strcmp(SSH_MLDSA87_P384_ALG_NAME, ktype) != 0) {
++		r = SSH_ERR_KEY_TYPE_MISMATCH;
++		goto out;
++	}
++	if (sshbuf_len(b) != 0) {
++		r = SSH_ERR_UNEXPECTED_TRAILING_DATA;
++		goto out;
++	}
++
++	if (sshbuf_len(sigbuf) < MLDSA87_SIGBYTES) {
++		r = SSH_ERR_INVALID_FORMAT;
++		goto out;
++	}
++	mldsa_sig = sshbuf_ptr(sigbuf);
++	if ((r = sshbuf_consume(sigbuf, MLDSA87_SIGBYTES)) != 0 ||
++	    (r = sshbuf_get_bignum2(sigbuf, &sig_r)) != 0 ||
++	    (r = sshbuf_get_bignum2(sigbuf, &sig_s)) != 0)
++		goto out;
++	if (sshbuf_len(sigbuf) != 0) {
++		r = SSH_ERR_UNEXPECTED_TRAILING_DATA;
++		goto out;
++	}
++
++	if ((r = ssh_mldsa_composite_m_prime(&m_prime, &m_prime_len,
++	    COMPOSITE_LABEL, data, dlen, NULL, 0)) != 0)
++		goto out;
++
++	/* Verify ML-DSA-87 */
++	if (crypto_sign_mldsa87_verify(mldsa_sig, m_prime, m_prime_len,
++	    (const uint8_t *)COMPOSITE_LABEL, sizeof(COMPOSITE_LABEL) - 1,
++	    key->mldsa87_pk) != 0) {
++		r = SSH_ERR_SIGNATURE_INVALID;
++		goto out;
++	}
++
++	/* Verify ECDSA-P384 (SHA-384) */
++	if ((esig = ECDSA_SIG_new()) == NULL) {
++		r = SSH_ERR_ALLOC_FAIL;
++		goto out;
++	}
++	if (!ECDSA_SIG_set0(esig, sig_r, sig_s)) {
++		r = SSH_ERR_LIBCRYPTO_ERROR;
++		goto out;
++	}
++	sig_r = sig_s = NULL; /* transferred */
++
++	if ((derlen = i2d_ECDSA_SIG(esig, NULL)) <= 0) {
++		derlen = 0;
++		r = SSH_ERR_LIBCRYPTO_ERROR;
++		goto out;
++	}
++	if ((sigb = calloc(1, derlen)) == NULL) {
++		r = SSH_ERR_ALLOC_FAIL;
++		goto out;
++	}
++	cp = sigb; /* ASN1_item_i2d increments the pointer past the object */
++	if (i2d_ECDSA_SIG(esig, &cp) != derlen) {
++		r = SSH_ERR_LIBCRYPTO_ERROR;
++		goto out;
++	}
++	if ((r = sshkey_pkey_digest_verify(key->pkey, SSH_DIGEST_SHA384,
++	    m_prime, m_prime_len, sigb, derlen)) != 0)
++		goto out;
++
++	r = 0;
++ out:
++	free(m_prime);
++	freezero(sigb, derlen);
++	ECDSA_SIG_free(esig);
++	BN_clear_free(sig_r);
++	BN_clear_free(sig_s);
++	sshbuf_free(sigbuf);
++	sshbuf_free(b);
++	free(ktype);
++	return r;
++}
++
++const struct sshkey_impl_funcs sshkey_mldsa87_p384_funcs = {
++	/* .size = */		NULL,
++	/* .alloc = */		NULL,
++	/* .cleanup = */	ssh_mldsa87_p384_cleanup,
++	/* .equal = */		ssh_mldsa87_p384_equal,
++	/* .ssh_serialize_public = */ ssh_mldsa87_p384_serialize_public,
++	/* .ssh_deserialize_public = */ ssh_mldsa87_p384_deserialize_public,
++	/* .ssh_serialize_private = */ ssh_mldsa87_p384_serialize_private,
++	/* .ssh_deserialize_private = */ ssh_mldsa87_p384_deserialize_private,
++	/* .generate = */	ssh_mldsa87_p384_generate,
++	/* .copy_public = */	ssh_mldsa87_p384_copy_public,
++	/* .sign = */		ssh_mldsa87_p384_sign,
++	/* .verify = */		ssh_mldsa87_p384_verify,
++};
++
++const struct sshkey_impl sshkey_mldsa87_p384_impl = {
++	/* .name = */		"ssh-mldsa87-p384",
++	/* .shortname = */	"MLDSA87-P384",
++	/* .sigalg = */		NULL,
++	/* .type = */		KEY_MLDSA87_P384,
++	/* .nid = */		0,
++	/* .cert = */		0,
++	/* .sigonly = */	0,
++	/* .keybits = */	640, /* size of the private key */
++	/* .funcs = */		&sshkey_mldsa87_p384_funcs,
++};
++
++const struct sshkey_impl sshkey_mldsa87_p384_cert_impl = {
++	/* .name = */		"ssh-mldsa87-p384-cert",
++	/* .shortname = */	"MLDSA87-P384-CERT",
++	/* .sigalg = */		NULL,
++	/* .type = */		KEY_MLDSA87_P384_CERT,
++	/* .nid = */		0,
++	/* .cert = */		1,
++	/* .sigonly = */	0,
++	/* .keybits = */	640, /* size of the private key */
++	/* .funcs = */		&sshkey_mldsa87_p384_funcs,
++};
++
++#endif /* WITH_OPENSSL */
+diff --git a/openssh/ssh-mldsa-eddsa.c b/openssh/ssh-mldsa-eddsa.c
+--- a/openssh/ssh-mldsa-eddsa.c
++++ b/openssh/ssh-mldsa-eddsa.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: ssh-mldsa-eddsa.c,v 1.7 2026/10/01 04:17:39 djm Exp $ */
++/* $OpenBSD: ssh-mldsa-eddsa.c,v 1.8 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Copyright (c) 2026 Damien Miller <djm@mindrot.org>
+  *
+@@ -15,7 +15,7 @@
+  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+  */
+
+-/* draft-miller-sshm-mldsa44-ed25519-composite-sigs-00 */
++/* draft-ietf-sshm-composite-sigs-01 */
+
+ #include "includes.h"
+
+@@ -96,44 +96,47 @@
+ 	return ret;
+ }
+
+-static int
+-construct_m_prime(uint8_t **m_primep, size_t *m_prime_lenp,
+-    const uint8_t *msg, size_t msglen,
++int
++ssh_mldsa_composite_m_prime(uint8_t **m_primep, size_t *m_prime_lenp,
++    const char *label, const uint8_t *msg, size_t msglen,
+     const uint8_t *ctx, size_t ctxlen)
+ {
+ 	int r;
+ 	uint8_t hash[64];
+-	struct sshbuf *m_prime;
++	struct sshbuf *m_prime = NULL;
+
+ 	*m_primep = NULL;
+ 	*m_prime_lenp = 0;
+
+-	if (ctxlen > 255)
++	if (label == NULL || *label == '\0' || ctxlen > 255 ||
++	    (ctxlen > 0 && ctx == NULL) || (msglen > 0 && msg == NULL))
+ 		return SSH_ERR_INVALID_ARGUMENT;
+ 	if ((r = ssh_digest_memory(SSH_DIGEST_SHA512, msg, msglen,
+ 	    hash, sizeof(hash))) != 0)
+ 		return r;
+-	if ((m_prime = sshbuf_new()) == NULL)
+-		return SSH_ERR_ALLOC_FAIL;
++	if ((m_prime = sshbuf_new()) == NULL) {
++		r = SSH_ERR_ALLOC_FAIL;
++		goto out;
++	}
+ 	if ((r = sshbuf_put(m_prime, COMPOSITE_PREFIX,
+ 	    sizeof(COMPOSITE_PREFIX) - 1)) != 0 ||
+-	    (r = sshbuf_put(m_prime, COMPOSITE_LABEL,
+-	    sizeof(COMPOSITE_LABEL) - 1)) != 0 ||
++	    (r = sshbuf_put(m_prime, label, strlen(label))) != 0 ||
+ 	    (r = sshbuf_put_u8(m_prime, (uint8_t)ctxlen)) != 0 ||
+ 	    (r = sshbuf_put(m_prime, ctx, ctxlen)) != 0 ||
+-	    (r = sshbuf_put(m_prime, hash, sizeof(hash))) != 0) {
+-		sshbuf_free(m_prime);
+-		return r;
+-	}
++	    (r = sshbuf_put(m_prime, hash, sizeof(hash))) != 0)
++		goto out;
+ 	if ((*m_primep = malloc(sshbuf_len(m_prime))) == NULL) {
+-		sshbuf_free(m_prime);
+-		return SSH_ERR_ALLOC_FAIL;
++		r = SSH_ERR_ALLOC_FAIL;
++		goto out;
+ 	}
+ 	memcpy(*m_primep, sshbuf_ptr(m_prime), sshbuf_len(m_prime));
+ 	*m_prime_lenp = sshbuf_len(m_prime);
+ 	/* success */
++	r = 0;
++ out:
++	explicit_bzero(hash, sizeof(hash));
+ 	sshbuf_free(m_prime);
+-	return 0;
++	return r;
+ }
+
+ int
+@@ -152,8 +155,8 @@
+ 	unsigned long long smlen;
+ 	int r = -1;
+
+-	if (construct_m_prime(&m_prime, &m_prime_len, msg, msglen,
+-	    ctx, ctxlen) != 0)
++	if (ssh_mldsa_composite_m_prime(&m_prime, &m_prime_len,
++	    COMPOSITE_LABEL, msg, msglen, ctx, ctxlen) != 0)
+ 		return -1;
+
+ 	/* Expand ML-DSA key from seed */
+@@ -197,8 +200,8 @@
+ 	size_t m_prime_len = 0;
+ 	int r = -1;
+
+-	if (construct_m_prime(&m_prime, &m_prime_len, msg, msglen,
+-	    ctx, ctxlen) != 0)
++	if (ssh_mldsa_composite_m_prime(&m_prime, &m_prime_len,
++	    COMPOSITE_LABEL, msg, msglen, ctx, ctxlen) != 0)
+ 		return -1;
+
+ 	/* Verify ML-DSA */
 diff --git a/openssh/ssh-null.c b/openssh/ssh-null.c
 new file mode 100644
 --- /dev/null
@@ -4442,6 +7201,12 @@ diff --git a/openssh/ssh.1 b/openssh/ssh.1
 diff --git a/openssh/ssh.c b/openssh/ssh.c
 --- a/openssh/ssh.c
 +++ b/openssh/ssh.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: ssh.c,v 1.642 2026/09/23 21:42:39 djm Exp $ */
++/* $OpenBSD: ssh.c,v 1.652 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Author: Tatu Ylonen <ylo@cs.hut.fi>
+  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
 @@ -790,6 +790,8 @@
  			else if (strcmp(optarg, "kex") == 0 ||
  			    strcasecmp(optarg, "KexAlgorithms") == 0)
@@ -4462,6 +7227,23 @@ diff --git a/openssh/ssh.c b/openssh/ssh.c
  			}
  			if (cp == NULL)
  				fatal("Unsupported query \"%s\"", optarg);
+@@ -1762,10 +1764,12 @@
+ 			L_CERT(_PATH_HOST_ED25519_KEY_FILE, 1);
+ 			L_CERT(_PATH_HOST_RSA_KEY_FILE, 2);
+ 			L_CERT(_PATH_HOST_MLDSA44_ED25519_KEY_FILE, 3);
+-			L_PUBKEY(_PATH_HOST_ECDSA_KEY_FILE, 4);
+-			L_PUBKEY(_PATH_HOST_ED25519_KEY_FILE, 5);
+-			L_PUBKEY(_PATH_HOST_RSA_KEY_FILE, 6);
+-			L_PUBKEY(_PATH_HOST_MLDSA44_ED25519_KEY_FILE, 7);
++			L_CERT(_PATH_HOST_MLDSA87_P384_KEY_FILE, 4);
++			L_PUBKEY(_PATH_HOST_ECDSA_KEY_FILE, 5);
++			L_PUBKEY(_PATH_HOST_ED25519_KEY_FILE, 6);
++			L_PUBKEY(_PATH_HOST_RSA_KEY_FILE, 7);
++			L_PUBKEY(_PATH_HOST_MLDSA44_ED25519_KEY_FILE, 8);
++			L_PUBKEY(_PATH_HOST_MLDSA87_P384_KEY_FILE, 9);
+ 			if (loaded == 0)
+ 				debug("HostbasedAuthentication enabled but no "
+ 				   "local public host keys could be loaded.");
 diff --git a/openssh/ssh_api.c b/openssh/ssh_api.c
 --- a/openssh/ssh_api.c
 +++ b/openssh/ssh_api.c
@@ -4564,6 +7346,23 @@ diff --git a/openssh/ssh_config.5 b/openssh/ssh_config.5
  .It Cm HashKnownHosts
  Indicates that
  .Xr ssh 1
+diff --git a/openssh/sshconnect.c b/openssh/sshconnect.c
+--- a/openssh/sshconnect.c
++++ b/openssh/sshconnect.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: sshconnect.c,v 1.386 2026/09/16 00:29:44 djm Exp $ */
++/* $OpenBSD: sshconnect.c,v 1.398 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Author: Tatu Ylonen <ylo@cs.hut.fi>
+  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
+@@ -1679,6 +1679,7 @@
+ 		KEY_ECDSA,
+ 		KEY_ED25519,
+ 		KEY_MLDSA44_ED25519,
++		KEY_MLDSA87_P384,
+ 		-1
+ 	};
+ 	int i, ret = 0;
 diff --git a/openssh/sshconnect2.c b/openssh/sshconnect2.c
 --- a/openssh/sshconnect2.c
 +++ b/openssh/sshconnect2.c
@@ -4798,7 +7597,37 @@ diff --git a/openssh/sshconnect2.c b/openssh/sshconnect2.c
 diff --git a/openssh/sshd-auth.c b/openssh/sshd-auth.c
 --- a/openssh/sshd-auth.c
 +++ b/openssh/sshd-auth.c
-@@ -479,7 +479,7 @@
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: sshd-auth.c,v 1.20 2026/09/16 00:29:44 djm Exp $ */
++/* $OpenBSD: sshd-auth.c,v 1.22 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * SSH2 implementation:
+  * Privilege Separation:
+@@ -250,6 +250,7 @@
+ 		case KEY_ECDSA:
+ 		case KEY_ED25519:
+ 		case KEY_MLDSA44_ED25519:
++		case KEY_MLDSA87_P384:
+ 		case KEY_ECDSA_SK:
+ 		case KEY_ED25519_SK:
+ 			append_hostkey_type(b, sshkey_ssh_name(key));
+@@ -270,6 +271,7 @@
+ 		case KEY_ECDSA_CERT:
+ 		case KEY_ED25519_CERT:
+ 		case KEY_MLDSA44_ED25519_CERT:
++		case KEY_MLDSA87_P384_CERT:
+ 		case KEY_ECDSA_SK_CERT:
+ 		case KEY_ED25519_SK_CERT:
+ 			append_hostkey_type(b, sshkey_ssh_name(key));
+@@ -295,6 +297,7 @@
+ 		case KEY_ECDSA_CERT:
+ 		case KEY_ED25519_CERT:
+ 		case KEY_MLDSA44_ED25519_CERT:
++		case KEY_MLDSA87_P384_CERT:
+ 		case KEY_ECDSA_SK_CERT:
+ 		case KEY_ED25519_SK_CERT:
+ 			key = host_certificates[i];
+@@ -479,7 +482,7 @@
 
  	/* Parse command-line arguments. */
  	while ((opt = getopt(ac, av,
@@ -4807,7 +7636,7 @@ diff --git a/openssh/sshd-auth.c b/openssh/sshd-auth.c
  		switch (opt) {
  		case '4':
  			/* ignore */
-@@ -503,6 +503,7 @@
+@@ -503,6 +506,7 @@
  		case 'D':
  		case 'E':
  		case 'e':
@@ -4815,7 +7644,7 @@ diff --git a/openssh/sshd-auth.c b/openssh/sshd-auth.c
  			/* ignore */
  			break;
  		case 'i':
-@@ -786,6 +787,40 @@
+@@ -786,6 +790,40 @@
 
  	free(hkalgs);
 
@@ -4856,7 +7685,7 @@ diff --git a/openssh/sshd-auth.c b/openssh/sshd-auth.c
  	if ((r = kex_exchange_identification(ssh, -1,
  	    options.version_addendum)) != 0)
  		sshpkt_fatal(ssh, r, "banner exchange");
-@@ -811,10 +846,22 @@
+@@ -811,10 +849,22 @@
  	kex->kex[KEX_DH_GEX_SHA256] = kexgex_server;
  	kex->kex[KEX_ECDH_SHA2] = kex_gen_server;
  	kex->kex[KEX_KEM_MLKEM768ECDH_SHA256] = kex_gen_server;
@@ -4882,6 +7711,12 @@ diff --git a/openssh/sshd-auth.c b/openssh/sshd-auth.c
 diff --git a/openssh/sshd-session.c b/openssh/sshd-session.c
 --- a/openssh/sshd-session.c
 +++ b/openssh/sshd-session.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: sshd-session.c,v 1.26 2026/09/16 00:13:58 djm Exp $ */
++/* $OpenBSD: sshd-session.c,v 1.32 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * SSH2 implementation:
+  * Privilege Separation:
 @@ -96,10 +96,17 @@
  #include "srclimit.h"
  #include "dh.h"
@@ -4903,7 +7738,15 @@ diff --git a/openssh/sshd-session.c b/openssh/sshd-session.c
 
  /* Privsep fds */
  #define PRIVSEP_MONITOR_FD		(STDERR_FILENO + 1)
-@@ -551,8 +558,8 @@
+@@ -426,6 +433,7 @@
+ 		case KEY_ECDSA_SK_CERT:
+ 		case KEY_ED25519_SK_CERT:
+ 		case KEY_MLDSA44_ED25519_CERT:
++		case KEY_MLDSA87_P384_CERT:
+ 			key = sensitive_data.host_certificates[i];
+ 			break;
+ 		default:
+@@ -551,8 +559,8 @@
  	}
  	debug3_f("sent %u hostkeys", nkeys);
  	if (nkeys == 0)
@@ -4914,7 +7757,7 @@ diff --git a/openssh/sshd-session.c b/openssh/sshd-session.c
  		sshpkt_fatal(ssh, r, "%s: send", __func__);
  	sshbuf_free(buf);
  }
-@@ -814,7 +821,7 @@
+@@ -814,7 +822,7 @@
 
  	/* Parse command-line arguments. */
  	while ((opt = getopt(ac, av,
@@ -4923,7 +7766,7 @@ diff --git a/openssh/sshd-session.c b/openssh/sshd-session.c
  		switch (opt) {
  		case '4':
  			options.address_family = AF_INET;
-@@ -917,6 +924,16 @@
+@@ -917,6 +925,16 @@
  			fprintf(stderr, "%s, %s\n",
  			    SSH_RELEASE, SSH_OPENSSL_VERSION);
  			exit(0);
@@ -4943,6 +7786,12 @@ diff --git a/openssh/sshd-session.c b/openssh/sshd-session.c
 diff --git a/openssh/sshd.c b/openssh/sshd.c
 --- a/openssh/sshd.c
 +++ b/openssh/sshd.c
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: sshd.c,v 1.635 2026/09/16 07:47:29 jsg Exp $ */
++/* $OpenBSD: sshd.c,v 1.638 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Copyright (c) 2000, 2001, 2002 Markus Friedl.  All rights reserved.
+  * Copyright (c) 2002 Niels Provos.  All rights reserved.
 @@ -29,6 +29,7 @@
  #include <sys/types.h>
  #include <sys/ioctl.h>
@@ -5242,7 +8091,15 @@ diff --git a/openssh/sshd.c b/openssh/sshd.c
 
  	/* Reserve fds we'll need later for reexec things */
  	if ((devnull = open(_PATH_DEVNULL, O_RDWR)) == -1)
-@@ -1702,7 +1858,8 @@
+@@ -1688,6 +1844,7 @@
+ 		case KEY_ECDSA:
+ 		case KEY_ED25519:
+ 		case KEY_MLDSA44_ED25519:
++		case KEY_MLDSA87_P384:
+ 		case KEY_ECDSA_SK:
+ 		case KEY_ED25519_SK:
+ 			if (have_agent || key != NULL)
+@@ -1702,7 +1859,8 @@
  		free(fp);
  	}
  	accumulate_host_timing_secret(cfg, NULL);
@@ -5252,7 +8109,7 @@ diff --git a/openssh/sshd.c b/openssh/sshd.c
  		logit("sshd: no hostkeys available -- exiting.");
  		exit(1);
  	}
-@@ -1801,7 +1958,8 @@
+@@ -1801,7 +1959,8 @@
  	/* Prepare arguments for sshd-session */
  	if (rexec_argc < 0)
  		fatal("rexec_argc %d < 0", rexec_argc);
@@ -5262,7 +8119,7 @@ diff --git a/openssh/sshd.c b/openssh/sshd.c
  	/* Point to the sshd-session binary instead of sshd */
  	rexec_argv[0] = options.sshd_session_path;
  	for (i = 1; i < (u_int)rexec_argc; i++) {
-@@ -1809,6 +1967,12 @@
+@@ -1809,6 +1968,12 @@
  		rexec_argv[i] = saved_argv[i];
  	}
  	rexec_argv[rexec_argc++] = "-R";
@@ -5337,7 +8194,24 @@ diff --git a/openssh/sshd_config.5 b/openssh/sshd_config.5
 diff --git a/openssh/sshkey.c b/openssh/sshkey.c
 --- a/openssh/sshkey.c
 +++ b/openssh/sshkey.c
-@@ -116,6 +116,9 @@
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: sshkey.c,v 1.165 2026/10/01 07:07:49 djm Exp $ */
++/* $OpenBSD: sshkey.c,v 1.169 2026/12/05 00:42:45 djm Exp $ */
+ /*
+  * Copyright (c) 2000, 2001 Markus Friedl.  All rights reserved.
+  * Copyright (c) 2008 Alexander von Gernler.  All rights reserved.
+@@ -95,6 +95,10 @@
+ # ifdef USE_MLDSA
+ extern const struct sshkey_impl sshkey_mldsa44_ed25519_impl;
+ extern const struct sshkey_impl sshkey_mldsa44_ed25519_cert_impl;
++#  ifdef WITH_OPENSSL
++extern const struct sshkey_impl sshkey_mldsa87_p384_impl;
++extern const struct sshkey_impl sshkey_mldsa87_p384_cert_impl;
++#  endif /* WITH_OPENSSL */
+ # endif /* USE_MLDSA */
+ #ifdef WITH_OPENSSL
+ # ifdef ENABLE_SK
+@@ -116,6 +120,9 @@
  extern const struct sshkey_impl sshkey_rsa_sha512_impl;
  extern const struct sshkey_impl sshkey_rsa_sha512_cert_impl;
  #endif /* WITH_OPENSSL */
@@ -5347,7 +8221,18 @@ diff --git a/openssh/sshkey.c b/openssh/sshkey.c
 
  const struct sshkey_impl * const keyimpls[] = {
  	&sshkey_ed25519_impl,
-@@ -148,6 +151,9 @@
+@@ -129,6 +136,10 @@
+ 	&sshkey_mldsa44_ed25519_cert_impl,
+ #endif /* USE_MLDSA */
+ #ifdef WITH_OPENSSL
++# ifdef USE_MLDSA
++	&sshkey_mldsa87_p384_impl,
++	&sshkey_mldsa87_p384_cert_impl,
++# endif /* USE_MLDSA */
+ 	&sshkey_ecdsa_nistp256_impl,
+ 	&sshkey_ecdsa_nistp256_cert_impl,
+ 	&sshkey_ecdsa_nistp384_impl,
+@@ -148,6 +159,9 @@
  	&sshkey_rsa_sha512_impl,
  	&sshkey_rsa_sha512_cert_impl,
  #endif /* WITH_OPENSSL */
@@ -5357,7 +8242,7 @@ diff --git a/openssh/sshkey.c b/openssh/sshkey.c
  	NULL
  };
 
-@@ -329,7 +335,7 @@
+@@ -329,7 +343,7 @@
 
  	for (i = 0; keyimpls[i] != NULL; i++) {
  		impl = keyimpls[i];
@@ -5366,14 +8251,67 @@ diff --git a/openssh/sshkey.c b/openssh/sshkey.c
  			continue;
  		if (!include_sigonly && impl->sigonly)
  			continue;
+@@ -443,6 +457,8 @@
+ 		return KEY_ED25519;
+ 	case KEY_MLDSA44_ED25519_CERT:
+ 		return KEY_MLDSA44_ED25519;
++	case KEY_MLDSA87_P384_CERT:
++		return KEY_MLDSA87_P384;
+ 	case KEY_ED25519_SK_CERT:
+ 		return KEY_ED25519_SK;
+ 	default:
+@@ -465,6 +481,8 @@
+ 		return KEY_ED25519_CERT;
+ 	case KEY_MLDSA44_ED25519:
+ 		return KEY_MLDSA44_ED25519_CERT;
++	case KEY_MLDSA87_P384:
++		return KEY_MLDSA87_P384_CERT;
+ 	case KEY_ED25519_SK:
+ 		return KEY_ED25519_SK_CERT;
+ 	default:
+@@ -3429,6 +3447,7 @@
+ 	case KEY_ECDSA_SK:
+ #endif /* WITH_OPENSSL */
+ 	case KEY_MLDSA44_ED25519:
++	case KEY_MLDSA87_P384:
+ 		return sshkey_private_to_blob2(key, blob, passphrase,
+ 		    comment, openssh_format_cipher, openssh_format_rounds);
+ 	default:
 diff --git a/openssh/sshkey.h b/openssh/sshkey.h
 --- a/openssh/sshkey.h
 +++ b/openssh/sshkey.h
-@@ -63,6 +63,7 @@
+@@ -1,4 +1,4 @@
+-/* $OpenBSD: sshkey.h,v 1.75 2026/09/16 00:31:27 djm Exp $ */
++/* $OpenBSD: sshkey.h,v 1.76 2026/12/05 00:42:45 djm Exp $ */
+
+ /*
+  * Copyright (c) 2000, 2001 Markus Friedl.  All rights reserved.
+@@ -63,6 +63,9 @@
  	KEY_ED25519_SK_CERT,
  	KEY_MLDSA44_ED25519,
  	KEY_MLDSA44_ED25519_CERT,
++	KEY_MLDSA87_P384,
++	KEY_MLDSA87_P384_CERT,
 +	KEY_NULL,
  	KEY_UNSPEC
  };
 
+@@ -123,6 +126,9 @@
+ 	/* KEY_MLDSA44_ED25519 */
+ 	u_char	*mldsa_ed25519_sk;
+ 	u_char	*mldsa_ed25519_pk;
++	/* KEY_MLDSA87_P384 */
++	u_char	*mldsa87_sk;
++	u_char	*mldsa87_pk;
+ 	/* KEY_ECDSA_SK and KEY_ED25519_SK */
+ 	char	*sk_application;
+ 	uint8_t	sk_flags;
+@@ -299,6 +305,8 @@
+
+ int sshkey_check_rsa_length(const struct sshkey *, int);
+ int	ssh_rsa_hash_id_from_keyname(const char *);
++int ssh_mldsa_composite_m_prime(uint8_t **, size_t *,
++    const char *, const uint8_t *, size_t, const uint8_t *, size_t);
+ const char *ssh_rsa_hash_alg_ident(int);
+ int	ssh_rsa_encode_store_sig(int, const u_char *, size_t,
+ 	    u_char **, size_t *);

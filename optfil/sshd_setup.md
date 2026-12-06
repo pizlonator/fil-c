@@ -57,9 +57,9 @@ if you already had a system OpenSSH installation the installer did not
 touch your local customizations.
 
 If any of the standard host keys (`ssh_host_rsa_key`,
-`ssh_host_ecdsa_key`, and `ssh_host_ed25519_key`, along with their `.pub`
-counterparts) were missing, the installer ran `/opt/fil/bin/ssh-keygen -A`
-to generate them. Existing host keys were preserved. The installer also
+`ssh_host_ecdsa_key`, `ssh_host_ed25519_key`, `ssh_host_mldsa44_ed25519_key`,
+and `ssh_host_mldsa87_p384_key`, along with their `.pub` counterparts) were
+missing, the installer ran `/opt/fil/bin/ssh-keygen -A` to generate them. Existing host keys were preserved. The installer also
 checked the permissions on the host private keys. If any key was mode
 `0640` and owned by the `ssh_keys` group, which is the old Red Hat
 convention, the installer changed it to mode `0600`, which is the
