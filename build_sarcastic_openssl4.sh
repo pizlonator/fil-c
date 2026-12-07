@@ -28,17 +28,6 @@
 set -e
 set -x
 
-# A re-run on a dirty tree (a previous run's built workdir: ~13.4k generated
-# files, including the ~60MB test binaries) must not feed those to `filc/projeny
-# setup`: projeny diffs the workdir against its manifest and OOMs (exit 137,
-# ~3.3GB peak) on the huge diff. Distclean the workdir FIRST, so setup sees a
-# pristine checkout (distclean also frees the build artifacts, which the
-# incremental build below rebuilds anyway).
-if test -d projects/sarcastic-openssl4 && test -f projects/sarcastic-openssl4/Makefile
-then
-    (cd projects/sarcastic-openssl4 && make distclean) || true
-fi
-
 filc/projeny setup projects/sarcastic-openssl4.projeny
 
 # Builds OpenSSL 4.0.4 (projeny checkout at projects/sarcastic-openssl4, so unlike
