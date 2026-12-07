@@ -160,7 +160,44 @@ void run_parallel(int nthreads, size_t ntasks, const std::function<void(size_t)>
 std::string read_file_bytes(const std::string& path);
 bool try_read_file_bytes(const std::string& path, std::string* out);
 void write_file_bytes(const std::string& path, const std::string& data);
+// Copy `src` to `dst` by STREAMING it in 64 KiB chunks: the bytes are never
+// in memory all at once, so a copy costs one fixed buffer no matter how big
+// the file is (the diff engine and the archive staging paths copy files that
+// can be gigabytes). Everything else matches the read-all-then-write
+// composition it replaces: the destination is written through the same
+// temp-file + rename protocol as write_file_bytes (unique temp name, umask
+// applies, a crash never leaves a half-written file), read failures die
+// with read_file_bytes' message and write failures with write_file_bytes'.
 void copy_file_bytes(const std::string& src, const std::string& dst);
+// True when the two paths do not hold byte-identical regular-file content.
+// Compares by streaming both files in 64 KiB chunks — never loading either
+// into RAM — after a size short-circuit, so it answers for files of any
+// size at a fixed memory cost. Either side being missing or unreadable is
+// fatal (a stat failure dies with collect's "cannot stat" message and a
+// read failure with read_file_bytes' message: callers invoke it only for
+// paths they have just seen on disk, so an error is a race), while a side
+// that exists but is not a regular file counts as "differs" — callers use
+// this only where both sides are expected to be regular files, so a
+// non-regular side means the trees genuinely disagree. The diff engine uses
+// it where the old code compared two in-memory contents; streaming keeps
+// that comparison flat in memory for files of any size.
+bool file_contents_differ(const std::string& a, const std::string& b);
+// Non-dying try-variant of file_contents_differ for status's live diff:
+// the same streaming compare (lstat both sides, size short-circuit, 64 KiB
+// chunk compare, EINTR-tolerant), but ANY lstat/open/read failure sets
+// *io_error and returns WITHOUT dying — the return value is meaningless
+// then, and the caller reconstructs the verdict it needs from the flag,
+// reproducing how status has always (silently) conflated an unreadable
+// side with an empty one. A side that exists but is not a regular file
+// counts as plain "differs" with no io_error, exactly like
+// file_contents_differ: callers pass paths collected as regular files, so
+// that can only mean the file was swapped between collect and compare.
+// The dying variant is deliberately not implemented in terms of this one
+// (nor this of it): its exact die messages are load-bearing for the diff
+// engine's modify-compare and rename-confirm reporting, so the two share
+// their shape but intentionally not their code.
+bool try_file_contents_differ(const std::string& a, const std::string& b,
+                              bool* io_error);
 // Try-variant of copy_file_bytes for best-effort callers: same
 // temp-file+rename protocol as write_file_bytes, but returns false
 // instead of dying (*err, when non-null, receives a strerror-style reason).

@@ -33,6 +33,8 @@
 
 #include "util.h"
 
+#include "blake3/blake3.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -103,11 +105,24 @@ std::string join_content(const std::vector<std::string>& lines, bool ends_nl)
     return out;
 }
 
+// One collected tree entry. LOUD WARNING about `content`: it holds bytes
+// ONLY for symlinks (the link target — tiny, and needed verbatim by the
+// unchanged test, rename pairing, and the escape refusal). Regular-file
+// content is NOT stored here. The maps hold EVERY entry of BOTH trees in
+// memory at once, so storing every file's bytes retained gigabytes for a
+// tree holding untracked build output — the retention that made setup blow
+// up RAM on in-place-built checkouts. Regular files therefore carry only
+// stat data: their content is loaded on demand (the hash pass hashes it
+// once for pairing; emission loads it transiently and frees it at scope
+// end), so a tree of any size costs one lstat per file to collect.
 struct Collected {
     bool is_symlink = false;
     bool is_exec = false; // regular files only
     bool is_binary = false; // regular files only: content holds NUL bytes.
-    std::string content;  // regular: raw bytes; symlink: link target
+                            // Filled by the diff's hash pass (hash_pending),
+                            // not at collect time — collection is stat-only.
+    std::string content;  // symlink: link target; regular: EMPTY (loaded on
+                          // demand, never retained)
     // Symlinks only: the target does not stay inside the tree (absolute, or
     // resolving above the root). Recorded instead of refused so trees that
     // legitimately hold such links — upstream tarball fixtures like
@@ -119,6 +134,16 @@ struct Collected {
     // storing a patch that setup would later have to refuse.
     bool link_escapes = false;
     std::string link_escape_resolved;
+    // Size in bytes: regular files get st_size at collect time (re-filled
+    // by the hash pass with the byte count actually read); symlinks get
+    // the target's length there. Pairing's first cheap rejection test.
+    uint64_t size = 0;
+    // blake3 of the content (regular: file bytes; symlink: link target),
+    // filled by the diff's hash pass and used to prefilter rename pairing's
+    // content-equality test. has_hash guards the prefilter against an
+    // unhashed entry's all-zero bytes (which would look like a real hash).
+    unsigned char hash[32] = {0};
+    bool has_hash = false;
 };
 
 void collect_into(const std::string& root, const std::string& rel,
@@ -162,12 +187,22 @@ void collect_into(const std::string& root, const std::string& rel,
         return;
     }
     if (S_ISREG(st.st_mode)) {
-        std::string data = read_file_bytes(full);
+        // STAT-ONLY collection: the bytes are deliberately not read here.
+        // Content is loaded on demand — the hash pass reads each pending
+        // deletion/addition exactly once to hash it for rename pairing, and
+        // each emitted block loads only the sides it renders — so a tree
+        // holding gigabytes of untracked build output costs exactly one
+        // lstat per file here instead of one full read. (Symlinks are the
+        // exception: their target is tiny and read eagerly below.)
         Collected c;
         c.is_symlink = false;
         c.is_exec = (st.st_mode & 0111) != 0;
-        c.is_binary = data.find(char(0)) != std::string::npos;
-        c.content = data;
+        // is_binary starts false and is filled by the hash pass (a NUL
+        // scan over the streamed bytes); content stays empty and the hash
+        // stays unfilled until something actually needs the bytes.
+        c.is_binary = false;
+        c.size = (uint64_t)st.st_size;
+        c.has_hash = false;
         out[rel] = c;
         return;
     }
@@ -437,17 +472,46 @@ std::vector<Hunk> build_hunks(const std::vector<Op>& script, int context = 3)
 
 namespace {
 
-// Lines of a collected entry for diffing: regular files split content;
-// symlinks are a single line (the target) without trailing newline.
-FileLines entry_lines(const Collected& c)
+// Lines of a collected entry for diffing. `content` is the side's content:
+// for a symlink it is the link target (callers pass the Collected's own
+// content string — symlinks keep their target there), for a regular file
+// the transiently loaded bytes. Regular files split content; symlinks are
+// a single line (the target) without trailing newline.
+FileLines entry_lines(const Collected& c, const std::string& content)
 {
     if (c.is_symlink) {
         FileLines fl;
-        fl.lines.push_back(c.content);
+        fl.lines.push_back(content);
         fl.ends_nl = false;
         return fl;
     }
-    return split_content(c.content);
+    return split_content(content);
+}
+
+// The escape refusal of emit_block's new side, factored out so the omit-
+// untracked-adds path can run the SAME refusal for add blocks it never
+// emits. Today the refusal runs inside emit_block, and emission happens
+// before the keep filter drops a block — so an untracked escape symlink has
+// always died at diff time even when its add block was about to be filtered
+// away. The omit path skips emission entirely, so it must call this first
+// to preserve exactly that: an omitted add is still refused when it would
+// create or retarget a link whose target leaves the tree. `new_c` may be
+// null (no new side, nothing to refuse), and the messages are emit_block's
+// verbatim (they read new_c->content, which stays legal here — symlinks
+// keep their target in Collected).
+void refuse_escaping_symlink_new_side(const std::string& old_rel,
+                                      const std::string& new_rel,
+                                      const Collected* new_c)
+{
+    if (new_c && new_c->is_symlink && new_c->link_escapes) {
+        std::string live = new_rel.empty() ? old_rel : new_rel;
+        if (new_c->content.empty() || new_c->content[0] == '/')
+            die("patch block sets symlink '" + live + "' to absolute target '" +
+                new_c->content + "'; refusing (symlink escape)");
+        die("patch block sets symlink '" + live + "' to '" + new_c->content +
+            "' (resolves to '" + new_c->link_escape_resolved +
+            "'); refusing (link target escapes the tree)");
+    }
 }
 
 std::string diff_label(const std::string& side, const std::string& wid,
@@ -458,8 +522,13 @@ std::string diff_label(const std::string& side, const std::string& wid,
 
 // Emit one file block. `old_rel`/`new_rel` are workdir-relative paths (one
 // may be empty for add/delete but not both). `old_c`/`new_c` are null when
-// the side is absent. `rename` marks a rename pair (old_rel != new_rel with
-// shared content lineage). `frozen` (usually the diff options'
+// the side is absent, and `old_content`/`new_content` carry that side's
+// bytes: each is non-null exactly when its Collected is, and for a symlink
+// side it points at the Collected's own target string (regular-file sides
+// point at bytes the caller loaded transiently). The engine no longer keeps
+// any file's content in memory, so emission receives just the bytes it
+// renders. `rename` marks a rename pair (old_rel != new_rel with shared
+// content lineage). `frozen` (usually the diff options'
 // frozen_mtimes map) adds the `frozen-mtime <ts>` extended header for a
 // frozen path, immediately after the `diff --git` line and before any
 // old/new mode lines — the same header region the parser scans for modes.
@@ -467,7 +536,9 @@ std::string diff_label(const std::string& side, const std::string& wid,
 // with identical content, mode, and path: those are skipped before dispatch.
 std::string emit_block(const std::string& wid, const std::string& old_rel,
                        const std::string& new_rel, const Collected* old_c,
-                       const Collected* new_c, bool rename, int similarity,
+                       const Collected* new_c, const std::string* old_content,
+                       const std::string* new_content, bool rename,
+                       int similarity,
                        const std::map<std::string, uint64_t>* frozen)
 {
     // A block whose new side is a symlink creates or retargets that link
@@ -479,15 +550,7 @@ std::string emit_block(const std::string& wid, const std::string& old_rel,
     // from the archive never reach this: unchanged pairs produce no block,
     // deletes carry no new side, and a rename of an escape link still
     // re-creates it at the new path, so it refuses too.
-    if (new_c && new_c->is_symlink && new_c->link_escapes) {
-        std::string live = new_rel.empty() ? old_rel : new_rel;
-        if (new_c->content.empty() || new_c->content[0] == '/')
-            die("patch block sets symlink '" + live + "' to absolute target '" +
-                new_c->content + "'; refusing (symlink escape)");
-        die("patch block sets symlink '" + live + "' to '" + new_c->content +
-            "' (resolves to '" + new_c->link_escape_resolved +
-            "'); refusing (link target escapes the tree)");
-    }
+    refuse_escaping_symlink_new_side(old_rel, new_rel, new_c);
     std::string out;
     // For adds and deletes the `diff --git` line repeats the live path on
     // both sides (like git); /dev/null appears only on the ---/+++ lines.
@@ -553,20 +616,29 @@ std::string emit_block(const std::string& wid, const std::string& old_rel,
     // `diff --git `, or marker line. Pure renames and mode-only changes of
     // binaries carry no payload (like git).
     {
-        bool ob = old_c && !old_c->is_symlink && old_c->is_binary;
-        bool nb = new_c && !new_c->is_symlink && new_c->is_binary;
+        // Binary detection reads the content pointers (the same
+        // whole-content NUL scan collect_into used to apply at read time):
+        // a side is binary when it is a present regular file whose bytes
+        // hold a NUL. Symlink sides never count (their target cannot hold
+        // a NUL — collect_into refuses that — and links are never encoded
+        // as binary literals).
+        bool ob = old_c && !old_c->is_symlink &&
+                  old_content->find(char(0)) != std::string::npos;
+        bool nb = new_c && !new_c->is_symlink &&
+                  new_content->find(char(0)) != std::string::npos;
         if (ob || nb) {
-            bool same_bytes = old_c && new_c &&
-                              old_c->is_symlink == new_c->is_symlink &&
-                              old_c->content == new_c->content;
+            // Equality compares the loaded bytes. Both sides in this branch
+            // are regular files, so the old type check is implied: a pair
+            // of equal contents with one side a symlink is impossible (the
+            // symlink target cannot hold the NUL that put the regular side
+            // in this branch).
+            bool same_bytes = old_c && new_c && *old_content == *new_content;
             if (same_bytes) {
                 // Pure rename or mode-only change of a binary: the mode and
                 // rename lines above already describe it (no ---/+++/payload,
                 // like git).
                 return out;
             }
-            std::string old_bytes = old_c ? old_c->content : "";
-            std::string new_bytes = new_c ? new_c->content : "";
             auto emit_literal = [&](const std::string& bytes) {
                 out += "literal " + std::to_string(bytes.size()) + "\n";
                 std::string b64 = base64_encode(bytes);
@@ -575,14 +647,15 @@ std::string emit_block(const std::string& wid, const std::string& old_rel,
                 out += "\n";
             };
             out += "GIT binary patch\n";
-            emit_literal(new_bytes);
-            emit_literal(old_bytes);
+            emit_literal(new_c ? *new_content : std::string());
+            emit_literal(old_c ? *old_content : std::string());
             return out;
         }
     }
     if (!old_c || !new_c) {
         // Add/delete of an empty file carries no ---/+++/hunks (like git).
-        FileLines fl = new_c ? entry_lines(*new_c) : entry_lines(*old_c);
+        FileLines fl = new_c ? entry_lines(*new_c, *new_content)
+                             : entry_lines(*old_c, *old_content);
         if (fl.lines.empty())
             return out;
     }
@@ -593,9 +666,12 @@ std::string emit_block(const std::string& wid, const std::string& old_rel,
         plus = quote_git_path("b/" + wid + "/" + new_rel);
     }
     // Mode-only change: no content hunks (like git).
-    if (old_c && new_c && entry_lines(*old_c).lines == entry_lines(*new_c).lines &&
+    if (old_c && new_c &&
+        entry_lines(*old_c, *old_content).lines ==
+            entry_lines(*new_c, *new_content).lines &&
         ((old_c->is_symlink == new_c->is_symlink) &&
-         entry_lines(*old_c).ends_nl == entry_lines(*new_c).ends_nl)) {
+         entry_lines(*old_c, *old_content).ends_nl ==
+             entry_lines(*new_c, *new_content).ends_nl)) {
         // Content identical: mode-only changes and pure renames emit no
         // hunks (like git). A fully identical pair should never reach here
         // (the caller skips it), so a header-only block is the fallback.
@@ -603,8 +679,8 @@ std::string emit_block(const std::string& wid, const std::string& old_rel,
     }
     out += "--- " + minus + "\n";
     out += "+++ " + plus + "\n";
-    FileLines ofl = old_c ? entry_lines(*old_c) : FileLines();
-    FileLines nfl = new_c ? entry_lines(*new_c) : FileLines();
+    FileLines ofl = old_c ? entry_lines(*old_c, *old_content) : FileLines();
+    FileLines nfl = new_c ? entry_lines(*new_c, *new_content) : FileLines();
     std::vector<Op> script = myers_lines(ofl.lines, nfl.lines);
     std::vector<Hunk> hunks = build_hunks(script, 3);
     for (auto& h : hunks) {
@@ -686,6 +762,85 @@ struct Pending {
     std::string rel;
     Collected c;
 };
+
+// Fill size/hash/is_binary for every entry of `pend` by streaming each file
+// once — no content is retained. Regular files: blake3 over the bytes plus
+// a NUL scan (is_binary, the same whole-content predicate collect_into used
+// to apply when it read everything at collect time); symlinks: blake3 over
+// the link target (pairing compares targets like content, and the target is
+// already in Collected). Read failures die with read_file_bytes' message.
+// The diff runs this over its pending deletions and additions only — rename
+// detection hashes both sides only when a deletion and an addition coexist,
+// so a workdir holding gigabytes of untracked files with nothing deleted
+// never reads a byte of them, and even when hashing does run it holds one
+// 64 KiB chunk in memory at a time instead of every file's bytes.
+void hash_pending(const std::string& root, std::vector<Pending>& pend)
+{
+    for (Pending& p : pend) {
+        Collected& c = p.c;
+        if (c.is_symlink) {
+            // The target is already collected; hash it where it lives.
+            c.size = c.content.size();
+            blake3_hasher hasher;
+            blake3_hasher_init(&hasher);
+            if (!c.content.empty())
+                blake3_hasher_update(&hasher, c.content.data(),
+                                     c.content.size());
+            blake3_hasher_finalize(&hasher, c.hash, BLAKE3_OUT_LEN);
+            c.has_hash = true;
+            continue;
+        }
+        std::string full = join_path(root, p.rel);
+        int fd = open(full.c_str(), O_RDONLY);
+        if (fd < 0)
+            die("cannot read file '" + full + "': " + strerror(errno));
+        blake3_hasher hasher;
+        blake3_hasher_init(&hasher);
+        char buf[65536];
+        bool binary = false;
+        uint64_t total = 0;
+        for (;;) {
+            ssize_t r = read(fd, buf, sizeof(buf));
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                int e = errno;
+                close(fd);
+                die("cannot read file '" + full + "': " + strerror(e));
+            }
+            if (r == 0)
+                break;
+            blake3_hasher_update(&hasher, buf, (size_t)r);
+            if (!binary && memchr(buf, 0, (size_t)r) != nullptr)
+                binary = true;
+            total += (uint64_t)r;
+        }
+        close(fd);
+        blake3_hasher_finalize(&hasher, c.hash, BLAKE3_OUT_LEN);
+        // The bytes actually read are the size the pairing prefilter
+        // compares (equal to the stat size unless the file changed under
+        // us, in which case the hash and the size stay consistent with
+        // each other).
+        c.size = total;
+        c.is_binary = binary;
+        c.has_hash = true;
+    }
+}
+
+// Load one collected entry's content on demand: symlinks keep their (tiny)
+// target in Collected, so it comes straight from there; regular files are
+// read from disk transiently — the returned string dies at the caller's
+// scope end, so the trees' contents never all live in memory at once. Read
+// failures die with read_file_bytes' message. Emission and the similarity
+// comparisons call this only for the handful of files they actually render
+// or compare, so a tree of any size diffs at a flat memory cost.
+std::string load_collected(const std::string& root, const std::string& rel,
+                           const Collected& c)
+{
+    if (c.is_symlink)
+        return c.content;
+    return read_file_bytes(join_path(root, rel));
+}
 
 } // namespace
 
@@ -845,12 +1000,29 @@ std::string vcs_diff_trees_ex(const std::string& base_tree,
         if (base.find(kv.first) == base.end())
             added.push_back({kv.first, kv.second});
     }
+    // Hash the pending sides for rename pairing. Pairing needs content
+    // equality only between deletions and additions, and only when both
+    // sets are non-empty (every pairing loop pairs one of each), so the
+    // hash pass runs only then: a workdir holding gigabytes of untracked
+    // files with nothing deleted never reads a byte of them. hash_pending
+    // streams each file once and retains nothing, so even when hashing does
+    // run it never holds more than one 64 KiB chunk of any file.
+    if (!deleted.empty() && !added.empty()) {
+        hash_pending(base_tree, deleted);
+        hash_pending(workdir, added);
+    }
     struct BlockJob {
         std::string sort_key;
         std::string text;
         char kind = 'm'; // 'm' modify/typechange, 'r' rename, 'd' delete, 'a' add
         std::string old_rel, new_rel; // rename sides (for keep filtering)
-        const Collected* old_c = nullptr; // rename sides' content (conversions)
+        // Rename sides' Collected pointers, kept for the keep filter's
+        // degradation re-emissions. Invariant: every old_c points into
+        // `deleted` (base-tree bytes) and every new_c into `added`
+        // (workdir bytes), so a degraded re-emission loads the side it
+        // renders from base_tree / workdir respectively (the Collected
+        // holds no regular-file content anymore).
+        const Collected* old_c = nullptr;
         const Collected* new_c = nullptr;
     };
     std::vector<BlockJob> jobs;
@@ -859,8 +1031,24 @@ std::string vcs_diff_trees_ex(const std::string& base_tree,
         const std::string& rel = kv.first;
         const Collected& ob = kv.second;
         const Collected& nw = common_work[rel];
-        if (ob.is_symlink == nw.is_symlink && ob.content == nw.content &&
-            mode_of(ob) == mode_of(nw)) {
+        // The unchanged test works from stat data plus a streaming byte
+        // compare, never from retained content: symlink-vs-symlink pairs
+        // compare targets (symlinks keep theirs in Collected), a typechange
+        // is never unchanged (as before), and regular-vs-regular pairs are
+        // unchanged when the modes match, the sizes match, and the two
+        // files hold identical bytes — exactly the verdict the old
+        // whole-content comparison produced, at a flat memory cost.
+        bool unchanged;
+        if (ob.is_symlink != nw.is_symlink) {
+            unchanged = false; // typechange: never unchanged
+        } else if (ob.is_symlink) {
+            unchanged = ob.content == nw.content && mode_of(ob) == mode_of(nw);
+        } else {
+            unchanged = mode_of(ob) == mode_of(nw) && ob.size == nw.size &&
+                        !file_contents_differ(join_path(base_tree, rel),
+                                              join_path(workdir, rel));
+        }
+        if (unchanged) {
             // Unchanged — except that a frozen path must still emit its
             // attribute: an attribute-only block (diff --git + frozen-mtime,
             // no ---/+++/hunks) keeps the header alive in a patch that commit
@@ -869,27 +1057,37 @@ std::string vcs_diff_trees_ex(const std::string& base_tree,
             // a frozen project still diffs empty.
             if (opts.frozen_attribute_blocks && opts.frozen_mtimes &&
                 !nw.is_symlink && opts.frozen_mtimes->count(rel)) {
+                // Even this header-only block needs both contents (the
+                // mode-only test inside emit_block compares them), loaded
+                // transiently and freed at scope end.
+                std::string oc = load_collected(base_tree, rel, ob);
+                std::string nc = load_collected(workdir, rel, nw);
                 BlockJob j;
                 j.sort_key = rel;
-                j.text = emit_block(wid, rel, rel, &ob, &nw, false, 0,
-                                    opts.frozen_mtimes);
+                j.text = emit_block(wid, rel, rel, &ob, &nw, &oc, &nc, false,
+                                    0, opts.frozen_mtimes);
                 jobs.push_back(std::move(j));
             }
             continue; // unchanged: identical pairs never reach emit_block
         }
+        // A changed pair is about to be rendered: load both sides
+        // transiently. The strings die at this scope end, so only one
+        // modified file's worth of content is in memory at a time.
+        std::string oc = load_collected(base_tree, rel, ob);
+        std::string nc = load_collected(workdir, rel, nw);
         if (ob.is_symlink != nw.is_symlink) {
             // Typechange: emit as delete+add hunks in one block (mode lines
             // record the transition; hunks carry old->new content).
             BlockJob j;
             j.sort_key = rel;
-            j.text = emit_block(wid, rel, rel, &ob, &nw, false, 0,
+            j.text = emit_block(wid, rel, rel, &ob, &nw, &oc, &nc, false, 0,
                                 opts.frozen_mtimes);
             jobs.push_back(std::move(j));
             continue;
         }
         BlockJob j;
         j.sort_key = rel;
-        j.text = emit_block(wid, rel, rel, &ob, &nw, false, 0,
+        j.text = emit_block(wid, rel, rel, &ob, &nw, &oc, &nc, false, 0,
                             opts.frozen_mtimes);
         jobs.push_back(std::move(j));
     }
@@ -971,8 +1169,17 @@ std::string vcs_diff_trees_ex(const std::string& base_tree,
             if (oc.is_symlink != nc.is_symlink)
                 return;
             int sim = 100;
-            if (!oc.is_symlink && !oc.is_binary && !nc.is_binary)
-                sim = line_similarity(oc.content, nc.content);
+            if (!oc.is_symlink && !oc.is_binary && !nc.is_binary) {
+                // The is_binary flags are authoritative here: a found pair
+                // implies both sets were non-empty, so the hash pass ran.
+                // The similarity reads both contents transiently, in the
+                // same (old, new) argument order as before.
+                std::string occ =
+                    load_collected(base_tree, deleted[di->second].rel, oc);
+                std::string ncc =
+                    load_collected(workdir, added[ai->second].rel, nc);
+                sim = line_similarity(occ, ncc);
+            }
             used_d[di->second] = true;
             used_a[ai->second] = true;
             chosen.push_back({di->second, ai->second, sim});
@@ -1001,9 +1208,31 @@ std::string vcs_diff_trees_ex(const std::string& base_tree,
         for (size_t j = 0; j < added.size(); ++j) {
             if (deleted[i].c.is_symlink != added[j].c.is_symlink)
                 continue;
-            if (deleted[i].c.content == added[j].c.content) {
-                renames.push_back({i, j, 100});
+            // Content equality, prefilters first. The hash pass filled
+            // size/hash on both sides (this loop only runs when both sets
+            // are non-empty, and the die below is the guard for an
+            // impossible state): sizes are free, the 32-byte hash avoids
+            // reading, and only pairs that pass both are CONFIRMED with
+            // real bytes — symlinks compare their targets (kept in
+            // Collected) and regular files are stream-compared — so the
+            // pairing predicate stays exactly "content equality" as before,
+            // with the hash as a prefilter that avoids reading the files.
+            if (!deleted[i].c.has_hash || !added[j].c.has_hash)
+                die("internal: unhashed entry reached rename pairing");
+            if (deleted[i].c.size != added[j].c.size)
+                continue;
+            if (memcmp(deleted[i].c.hash, added[j].c.hash, 32) != 0)
+                continue;
+            bool equal;
+            if (deleted[i].c.is_symlink) {
+                equal = deleted[i].c.content == added[j].c.content;
+            } else {
+                equal = !file_contents_differ(
+                    join_path(base_tree, deleted[i].rel),
+                    join_path(workdir, added[j].rel));
             }
+            if (equal)
+                renames.push_back({i, j, 100});
         }
     }
     // Greedy exact pairing in sorted order for determinism.
@@ -1019,21 +1248,82 @@ std::string vcs_diff_trees_ex(const std::string& base_tree,
             chosen.push_back(r);
         }
     }
-    // Similarity pairing for the rest (regular files only).
+    // Similarity pairing for the rest (regular files only). Two passes over
+    // the SAME candidate set the single loop used to walk: pass 1 computes
+    // the similarities (each ADDED file is loaded once for all of its
+    // deleted counterparts instead of once per deleted candidate, and each
+    // deleted text candidate is loaded once into a cache — bounded by the
+    // tracked base tree, exactly what the pre-streaming engine kept in RAM
+    // for the whole diff); pass 2 walks the original i-major/j-major order
+    // and pushes the candidates in EXACTLY the sequence the original loop
+    // pushed them, because the sort below is UNSTABLE and its tie behavior
+    // depends on that input order.
     struct Cand {
         size_t di, ai;
         int sim;
     };
     std::vector<Cand> cands;
-    for (size_t i = 0; i < deleted.size(); ++i) {
-        if (used_d[i] || deleted[i].c.is_symlink || deleted[i].c.is_binary)
-            continue;
+    // No added text candidate, no similarity comparison: skip every load
+    // (the old engine kept both contents in RAM regardless).
+    bool any_added_cand = false;
+    for (size_t j = 0; j < added.size(); ++j) {
+        if (!used_a[j] && !added[j].c.is_symlink && !added[j].c.is_binary) {
+            any_added_cand = true;
+            break;
+        }
+    }
+    if (any_added_cand && !deleted.empty()) {
+        // One transient load per deleted text candidate, cached for the
+        // whole pass: the deleted side is the tracked base tree, so this
+        // cache is bounded by it (and smaller than what the old engine
+        // retained for every tree at once). The !deleted.empty() guard
+        // makes the no-deletions case skip every load outright: the pass
+        // compares added files against deleted candidates, so with no
+        // deletions it can never produce a candidate — and without the
+        // hash pass (which also needs a deletion to be worth running) the
+        // added sides' is_binary flags are unfilled, so the candidate scan
+        // would treat every untracked binary as text and read it whole.
+        // Setup's re-setup of a built checkout (gigabytes of untracked
+        // files, nothing deleted) hits exactly that shape.
+        std::vector<std::string> dcontent(deleted.size());
+        for (size_t i = 0; i < deleted.size(); ++i) {
+            const Collected& c = deleted[i].c;
+            if (used_d[i] || c.is_symlink || c.is_binary)
+                continue;
+            dcontent[i] = load_collected(base_tree, deleted[i].rel, c);
+        }
+        // Pass 1, added-major: each added file is loaded once and compared
+        // against every deleted candidate (same line_similarity argument
+        // order — old content first — as before). Only sims worth pairing
+        // are remembered, keyed by (deleted index, added index).
+        std::map<std::pair<size_t, size_t>, int> sims;
         for (size_t j = 0; j < added.size(); ++j) {
             if (used_a[j] || added[j].c.is_symlink || added[j].c.is_binary)
                 continue;
-            int sim = line_similarity(deleted[i].c.content, added[j].c.content);
-            if (sim >= 50)
-                cands.push_back({i, j, sim});
+            std::string acontent =
+                load_collected(workdir, added[j].rel, added[j].c);
+            for (size_t i = 0; i < deleted.size(); ++i) {
+                if (used_d[i] || deleted[i].c.is_symlink ||
+                    deleted[i].c.is_binary)
+                    continue;
+                int sim = line_similarity(dcontent[i], acontent);
+                if (sim >= 50)
+                    sims[{i, j}] = sim;
+            }
+        }
+        // Pass 2, deleted-major: the original loop's exact order, so the
+        // unstable sort's tie resolution is unchanged.
+        for (size_t i = 0; i < deleted.size(); ++i) {
+            if (used_d[i] || deleted[i].c.is_symlink || deleted[i].c.is_binary)
+                continue;
+            for (size_t j = 0; j < added.size(); ++j) {
+                if (used_a[j] || added[j].c.is_symlink || added[j].c.is_binary)
+                    continue;
+                auto it = sims.find({i, j});
+                if (it == sims.end())
+                    continue;
+                cands.push_back({i, j, it->second});
+            }
         }
     }
     std::sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) {
@@ -1051,6 +1341,11 @@ std::string vcs_diff_trees_ex(const std::string& base_tree,
         const std::string& nrel = added[r.ai].rel;
         const Collected& ob = deleted[r.di].c;
         const Collected& nw = added[r.ai].c;
+        // Both sides' contents are loaded transiently: a rename block can
+        // carry text hunks or binary literals, so emission needs them, but
+        // they die at this scope end.
+        std::string obc = load_collected(base_tree, orel, ob);
+        std::string nwc = load_collected(workdir, nrel, nw);
         BlockJob j;
         j.sort_key = nrel;
         j.kind = 'r';
@@ -1058,32 +1353,107 @@ std::string vcs_diff_trees_ex(const std::string& base_tree,
         j.new_rel = nrel;
         j.old_c = &ob;
         j.new_c = &nw;
-        j.text = emit_block(wid, orel, nrel, &ob, &nw, true, r.sim,
-                            opts.frozen_mtimes);
+        j.text = emit_block(wid, orel, nrel, &ob, &nw, &obc, &nwc, true,
+                            r.sim, opts.frozen_mtimes);
         jobs.push_back(std::move(j));
     }
     for (size_t i = 0; i < deleted.size(); ++i) {
         if (used_d[i])
             continue;
+        // Delete blocks DO carry the old content (as hunks or a binary
+        // literal), so the load is required — bounded by the tracked base
+        // tree, which is what the old engine kept in RAM anyway.
+        std::string old_content =
+            load_collected(base_tree, deleted[i].rel, deleted[i].c);
         BlockJob j;
         j.sort_key = deleted[i].rel;
         j.kind = 'd';
         j.old_rel = deleted[i].rel;
         j.old_c = &deleted[i].c;
         j.text = emit_block(wid, deleted[i].rel, "", &deleted[i].c, nullptr,
-                            false, 0, opts.frozen_mtimes);
+                            &old_content, nullptr, false, 0,
+                            opts.frozen_mtimes);
         jobs.push_back(std::move(j));
+    }
+    // Probe EVERY regular-file add before any add-side die, whatever the
+    // caller plans to do with the blocks. HEAD's plain diff read every
+    // file's bytes at collect time and died loudly on an unreadable regular
+    // file no matter which caller ran the diff or what the caller planned
+    // to do with the blocks; stat-only collection removed the only reader
+    // such a file had, and a diff that quietly drops a file it could not
+    // read turns a loud error into a silent wrong report. The probe
+    // preserves both the die and its ORDER: it runs before the escape-
+    // symlink refusals in the add loop below, keeping HEAD's
+    // collect-then-emit ordering where a readability die always preceded
+    // any add-side refusal — which is why the covered adds (kept because a
+    // pending op registered them) probe too, even though their own content
+    // load below dies identically: without the probe, a later-sorted
+    // covered unreadable regular file would die AFTER an earlier-sorted
+    // untracked escape symlink's refusal, reversing the order HEAD's
+    // collect established. Adds that will be omitted need the probe (they
+    // would otherwise vanish silently) and adds that will be emitted need
+    // it for the ordering alone; either way the cost is one open() per
+    // added regular file — zero content reads, so a built checkout's junk
+    // still costs only syscalls — and a permission-denied regular file dies
+    // with read_file_bytes' exact message, exactly like HEAD's collect did.
+    // Rename-consumed adds stay unprobed: they exist only when something
+    // was deleted, and with a deletion in the air the hash pass has already
+    // streamed every add (open + full read, dying with this exact message
+    // on an unreadable one) before this probe could run, so re-opening them
+    // here would only double-open files the hash pass already streamed;
+    // with nothing deleted, no add can be rename-consumed (no deleted side
+    // to pair), so the skip never hides a live file. Only regular files are
+    // probed: HEAD never opened a symlink (its target was read with
+    // readlink) or a directory (its children are their own entries), so
+    // those must not die here either; a file that vanished or changed type
+    // since collection is the same mid-run race class as the stat data the
+    // collect already recorded. One hole remains, deliberately: a file that
+    // opens but fails mid-read cannot be probed without reading it —
+    // hardware-class, not reproducible by caller shape — and the emit/load
+    // paths keep HEAD's die for the reads they make.
+    for (size_t j = 0; j < added.size(); ++j) {
+        if (used_a[j])
+            continue; // rename-paired: the hash pass already streamed them
+        std::string full = join_path(workdir, added[j].rel);
+        struct stat st;
+        if (lstat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+        int fd = open(full.c_str(), O_RDONLY);
+        if (fd < 0)
+            die("cannot read file '" + full + "': " + strerror(errno));
+        close(fd);
     }
     for (size_t j = 0; j < added.size(); ++j) {
         if (used_a[j])
             continue;
+        // The escape refusal must fire even for adds that will be omitted:
+        // today the refusal runs inside emit_block, and emission happened
+        // before the keep filter dropped a block, so an untracked escape
+        // symlink died at diff time regardless of the keep lists. Preserve
+        // that exactly: refuse first, omit second.
+        refuse_escaping_symlink_new_side("", added[j].rel, &added[j].c);
+        bool covered =
+            opts.add_keep && vcs_covers_keep_path(*opts.add_keep, added[j].rel);
+        if (opts.omit_untracked_add_blocks && !covered) {
+            // Omitted add: record its path (sorted/uniqued below) and read
+            // nothing — this is the whole point of the flag. The later keep
+            // filter would have dropped this block anyway (with add_keep
+            // non-null, !covered is exactly its add-drop predicate); with
+            // add_keep null every unpaired add lands here.
+            if (opts.untracked_adds)
+                opts.untracked_adds->push_back(added[j].rel);
+            continue;
+        }
+        // The add block is being rendered: load its content transiently.
+        std::string content =
+            load_collected(workdir, added[j].rel, added[j].c);
         BlockJob b;
         b.sort_key = added[j].rel;
         b.kind = 'a';
         b.new_rel = added[j].rel;
         b.new_c = &added[j].c;
         b.text = emit_block(wid, "", added[j].rel, nullptr, &added[j].c,
-                            false, 0, opts.frozen_mtimes);
+                            nullptr, &content, false, 0, opts.frozen_mtimes);
         jobs.push_back(std::move(b));
     }
     // Keep-list filtering (pending-aware callers only: both pointers null
@@ -1091,7 +1461,10 @@ std::string vcs_diff_trees_ex(const std::string& base_tree,
     // untracked anything (text, symlink, or binary) is dropped; an
     // unregistered deletion is dropped; a rename stands only when its
     // covered sides justify it, degrading to the surviving side's
-    // delete/add so the tracked half of the move is still recorded.
+    // delete/add so the tracked half of the move is still recorded —
+    // unless degrade_partially_covered_renames is false, which keeps
+    // every rename whole, exactly like the null-keep plain diff that
+    // callers such as setup historically ran (see VcsDiffOpts).
     if (opts.add_keep || opts.delete_keep) {
         std::vector<BlockJob> kept;
         kept.reserve(jobs.size());
@@ -1102,7 +1475,8 @@ std::string vcs_diff_trees_ex(const std::string& base_tree,
             if (j.kind == 'd' && opts.delete_keep &&
                 !delete_covered(j.old_rel))
                 continue; // unregistered deletion: not part of this diff
-            if (j.kind == 'r' && (opts.add_keep || opts.delete_keep)) {
+            if (j.kind == 'r' && (opts.add_keep || opts.delete_keep) &&
+                opts.degrade_partially_covered_renames) {
                 bool o_ok =
                     !opts.delete_keep || delete_covered(j.old_rel);
                 bool n_ok =
@@ -1112,14 +1486,29 @@ std::string vcs_diff_trees_ex(const std::string& base_tree,
                     continue; // neither side tracked: drop the move
                 if (!n_ok) {
                     // Only the old side is tracked: render as a delete.
+                    // Re-emit with the old side's content loaded transiently
+                    // (old_c points into `deleted`, so the bytes come from
+                    // base_tree — see the BlockJob invariant).
+                    std::string degraded =
+                        load_collected(base_tree, j.old_rel, *j.old_c);
                     j.text = emit_block(wid, j.old_rel, "", j.old_c, nullptr,
-                                        false, 0, opts.frozen_mtimes);
+                                        &degraded, nullptr, false, 0,
+                                        opts.frozen_mtimes);
                     j.sort_key = j.old_rel;
                     j.kind = 'd';
                 } else if (!o_ok) {
                     // Only the new side is tracked: render as an add.
+                    // Re-emit with the new side's content loaded transiently
+                    // (new_c points into `added`, so the bytes come from the
+                    // workdir). Degraded adds are not pure adds: they ride a
+                    // rename whose surviving side justifies the block, so
+                    // omit_untracked_add_blocks does not touch them — the
+                    // keep filter's own decision stands, unchanged.
+                    std::string degraded =
+                        load_collected(workdir, j.new_rel, *j.new_c);
                     j.text = emit_block(wid, "", j.new_rel, nullptr, j.new_c,
-                                        false, 0, opts.frozen_mtimes);
+                                        nullptr, &degraded, false, 0,
+                                        opts.frozen_mtimes);
                     j.kind = 'a';
                 }
             }
@@ -1150,6 +1539,17 @@ std::string vcs_diff_trees_ex(const std::string& base_tree,
             std::unique(opts.disappeared->begin(), opts.disappeared->end()),
             opts.disappeared->end());
     }
+    // The omitted adds, in the same normalized form as `disappeared`:
+    // sorted and uniqued before return (the diff walks `added` in sorted
+    // map order, so duplicates cannot occur today, but the invariant is the
+    // caller's to rely on).
+    if (opts.untracked_adds) {
+        std::sort(opts.untracked_adds->begin(), opts.untracked_adds->end());
+        opts.untracked_adds->erase(
+            std::unique(opts.untracked_adds->begin(),
+                        opts.untracked_adds->end()),
+            opts.untracked_adds->end());
+    }
     std::sort(jobs.begin(), jobs.end(), [](const BlockJob& x, const BlockJob& y) {
         return x.sort_key < y.sort_key;
     });
@@ -1167,6 +1567,64 @@ std::string vcs_diff_trees(const std::string& base_tree, const std::string& work
     // implementation (2-dir diff, setup's U-diff, and rebase rely on it).
     VcsDiffOpts opts;
     return vcs_diff_trees_ex(base_tree, workdir, wid, opts);
+}
+
+std::string vcs_emit_add_block(const std::string& wid, const std::string& tree_root,
+                               const std::string& rel)
+{
+    // Collect just `rel` (one entry for a regular file or symlink) and
+    // re-materialize the exact block the pending-aware diff emits for an
+    // unpaired add: /dev/null old side, live-path labels, "new file mode",
+    // and the same content encoding (text hunks or a base64 binary
+    // literal). The escape-symlink refusal fires inside emit_block — the
+    // same die the diff's add emission dies with — and an unsupported file
+    // type dies in collect_into ("untracked file"), exactly like the diff's
+    // own walk. Regular-file content is loaded transiently; symlink sides
+    // point straight at the Collected's target.
+    std::map<std::string, Collected> one;
+    collect_into(tree_root, rel, one, "untracked file");
+    auto it = one.find(rel);
+    if (it == one.end())
+        die("internal: vcs_emit_add_block collected no single entry for '" +
+            rel + "'");
+    const Collected& c = it->second;
+    if (c.is_symlink)
+        return emit_block(wid, "", rel, nullptr, &c, nullptr, &c.content,
+                          false, 0, nullptr);
+    std::string content = read_file_bytes(join_path(tree_root, rel));
+    return emit_block(wid, "", rel, nullptr, &c, nullptr, &content, false, 0,
+                      nullptr);
+}
+
+std::string vcs_emit_add_block_header(const std::string& wid,
+                                      const std::string& tree_root,
+                                      const std::string& rel)
+{
+    // The header of the pure-add block, without the content region: collect
+    // just `rel` (stat-only for a regular file — no byte of any file is
+    // read here, not even a binary probe, since binary-ness only decides
+    // the payload region this never builds; a symlink reads only its link
+    // target), refuse escape links (the same die emit_block would fire, and
+    // the diff already refused escape links before omitting the add — belt
+    // and braces), then the two lines emit_block begins every pure-add
+    // block with: the `diff --git` line, where the null old side makes both
+    // labels name the live path (like git), followed by the `new file mode`
+    // line. What follows in a full block — ---/+++/hunks for text, the
+    // `GIT binary patch` literal for binary, nothing for an empty file, the
+    // target hunks for a symlink — is payload the report's consumer never
+    // reads, so it is never built. See vcs.h for the consumer contract and
+    // the header-only rule (block appliers keep vcs_emit_add_block).
+    std::map<std::string, Collected> one;
+    collect_into(tree_root, rel, one, "untracked file");
+    auto it = one.find(rel);
+    if (it == one.end())
+        die("internal: vcs_emit_add_block_header collected no single entry "
+            "for '" + rel + "'");
+    const Collected& c = it->second;
+    refuse_escaping_symlink_new_side("", rel, &c);
+    return "diff --git " + diff_label("a", wid, rel) + " " +
+           diff_label("b", wid, rel) + "\n" +
+           "new file mode " + mode_of(c) + "\n";
 }
 
 namespace {

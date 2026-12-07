@@ -1,4 +1,28 @@
 #!/bin/bash
+#
+# Copyright (c) 2026 Filip Pizlo. All Rights Reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions
+# are met:
+# 1. Redistributions of source code must retain the above copyright
+#    notice, this list of conditions and the following disclaimer.
+# 2. Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer in the
+#    documentation and/or other materials provided with the distribution.
+#
+# THIS SOFTWARE IS PROVIDED BY FILIP PIZLO ``AS IS'' AND ANY
+# EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+# PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL FILIP PIZLO OR
+# CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+# EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+# PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+# PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+# OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+# (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 # projeny test suite: fixture-based shell tests over tiny fake-project
 # tarballs v1/v2. Covers fresh setup, edit+commit roundtrips, setup-again
 # noops, divergent merges (clean + conflicting, the latter exiting nonzero),
@@ -29477,6 +29501,874 @@ expect_file_not_contains "the discarded edit did not ride along" \
     "$T419/fake/README" "a local edit"
 expect_file_contains "the fresh status records the current archive's hash" \
     "$T419/.fake.projeny.status" "Archive-hash: $h419b"
+
+# ------------------- 420. untracked files survive a re-setup byte-exact
+# The setup diff omits every untracked add block (their content never
+# enters the patch) and setup carries the omitted files into the fresh
+# tree by copy. Text, executable, binary (NULs), and symlink untracked
+# files must all survive byte-exact with their modes, the report must
+# still count them ("kept 4 untracked file(s)" — the omitted set is
+# exactly the set the old classification loop counted), and the patch
+# must not grow (the files stay untracked through commit too).
+T420="$ROOT/t420"
+make_project "$T420" w 1.0
+run_in "$T420" expect_ok "untracked-carry setup" "$PROJENY" setup w.projeny
+printf 'untracked text\n' > "$T420/w/note.txt"
+printf '#!/bin/sh\necho run\n' > "$T420/w/tool.sh"
+chmod 755 "$T420/w/tool.sh"
+python3 -c "open('$T420/w/blob.bin','wb').write(b'a\x00b\x00c')"
+ln -s src/a.c "$T420/w/link"
+cp "$T420/w/note.txt" "$ROOT/t420-expect-note.txt"
+cp "$T420/w/tool.sh" "$ROOT/t420-expect-tool.sh"
+cp "$T420/w/blob.bin" "$ROOT/t420-expect-blob.bin"
+out="$(cd "$T420" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"kept 4 untracked file(s)"*)
+    if [ $rc -eq 0 ]; then
+        ok "re-setup with 4 untracked files exits 0 and counts them"
+    else
+        fail "re-setup with 4 untracked files exits 0 and counts them" \
+             "message matched but exit=$rc"
+    fi
+    ;;
+*)
+    fail "re-setup with 4 untracked files exits 0 and counts them" \
+         "exit=$rc out: $out"
+    ;;
+esac
+if cmp -s "$T420/w/note.txt" "$ROOT/t420-expect-note.txt"; then
+    ok "untracked text file survives re-setup byte-exact"
+else
+    fail "untracked text file survives re-setup byte-exact" \
+         "$(cat "$T420/w/note.txt" 2>&1)"
+fi
+if cmp -s "$T420/w/tool.sh" "$ROOT/t420-expect-tool.sh" &&
+   [ -x "$T420/w/tool.sh" ]; then
+    ok "untracked script survives re-setup byte-exact and executable"
+else
+    fail "untracked script survives re-setup byte-exact and executable" \
+         "$(ls -l "$T420/w/tool.sh" 2>&1)"
+fi
+if cmp -s "$T420/w/blob.bin" "$ROOT/t420-expect-blob.bin"; then
+    ok "untracked binary survives re-setup byte-exact"
+else
+    fail "untracked binary survives re-setup byte-exact" \
+         "$(xxd "$T420/w/blob.bin" 2>&1 | head -2)"
+fi
+if [ -L "$T420/w/link" ] &&
+   [ "$(readlink "$T420/w/link")" = "src/a.c" ] &&
+   [ -f "$T420/w/src/a.c" ]; then
+    ok "untracked symlink survives re-setup with its target"
+else
+    fail "untracked symlink survives re-setup with its target" \
+         "$(ls -l "$T420/w/link" 2>&1)"
+fi
+run_in "$T420" expect_ok "commit stays clean over carried untracked files" \
+    "$PROJENY" commit w.projeny
+if grep -q "note.txt\|tool.sh\|blob.bin\|link" "$T420/w.projeny"; then
+    fail "carried untracked files stay out of the patch" \
+         "$(grep "note.txt\|tool.sh\|blob.bin\|link" "$T420/w.projeny")"
+else
+    ok "carried untracked files stay out of the patch"
+fi
+
+# ------------------- 421. an untracked-only checkout re-setups as a noop
+# A checkout holding ONLY untracked files (no tracked modification) has an
+# empty patch against the recorded base — but it must take the merge path
+# (not the pristine fresh setup, which replaces the workdir) so the files
+# are carried, and the report must say so.
+T421="$ROOT/t421"
+make_project "$T421" w 1.0
+run_in "$T421" expect_ok "untracked-only setup" "$PROJENY" setup w.projeny
+printf 'loose\n' > "$T421/w/loose.txt"
+mkdir -p "$T421/w/loosedir"
+printf 'nested\n' > "$T421/w/loosedir/inner.txt"
+out="$(cd "$T421" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"(no local changes; kept 2 untracked file(s))"*)
+    if [ $rc -eq 0 ]; then
+        ok "the untracked-only checkout reports the noop wording"
+    else
+        fail "the untracked-only checkout reports the noop wording" \
+             "message matched but exit=$rc"
+    fi
+    ;;
+*)
+    fail "the untracked-only checkout reports the noop wording" \
+         "exit=$rc out: $out"
+    ;;
+esac
+if [ "$(cat "$T421/w/loose.txt" 2>&1)" = "loose" ] &&
+   [ "$(cat "$T421/w/loosedir/inner.txt" 2>&1)" = "nested" ]; then
+    ok "the untracked-only checkout's files survive, nested file included"
+else
+    fail "the untracked-only checkout's files survive, nested file included" \
+         "ls: $(ls -R "$T421/w" 2>&1)"
+fi
+
+# ------------------- 422. a real change merges alongside untracked files
+# A tracked modification plus untracked junk: the merged report names the
+# modified file (untracked adds are never in the report — they ride), and
+# the untracked files survive the merge.
+T422="$ROOT/t422"
+make_project "$T422" w 1.0
+run_in "$T422" expect_ok "merge-plus-junk setup" "$PROJENY" setup w.projeny
+python3 - "$T422/w/src/a.c" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("int alpha = 1.0;", "int alpha = 42;")
+open(p, "w").write(s)
+EOF
+printf 'build junk\n' > "$T422/w/build.log"
+mkdir -p "$T422/w/obj"
+printf 'more junk\n' > "$T422/w/obj/x.o"
+out="$(cd "$T422" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"projeny: merged local changes onto 'w':"*"  merged: src/a.c"*)
+    if [ $rc -eq 0 ]; then
+        ok "the merged report names the modified file"
+    else
+        fail "the merged report names the modified file" \
+             "message matched but exit=$rc"
+    fi
+    ;;
+*)
+    fail "the merged report names the modified file" "exit=$rc out: $out"
+    ;;
+esac
+case "$out" in
+*"added: build.log"*|*"added: obj/x.o"*|*"added: obj"*)
+    fail "untracked files are never reported as adds" "out: $out"
+    ;;
+*)
+    ok "untracked files are never reported as adds"
+    ;;
+esac
+expect_file_contains "the tracked edit merged" "$T422/w/src/a.c" \
+    "int alpha = 42;"
+if [ "$(cat "$T422/w/build.log" 2>&1)" = "build junk" ] &&
+   [ "$(cat "$T422/w/obj/x.o" 2>&1)" = "more junk" ]; then
+    ok "the untracked files survived the merge"
+else
+    fail "the untracked files survived the merge" \
+         "ls: $(ls -R "$T422/w" 2>&1)"
+fi
+
+# ------------------- 423. an untracked file colliding with the new setup's
+# The workdir holds an untracked file at a path the CURRENT .projeny now
+# also provides (the base moved between setups, the way a git pull brings
+# a new file). The add block must be re-materialized so the applier sees
+# the collision exactly as it did when the block rode inside the user
+# diff: divergent bytes 3-way merge into markers plus a "conflict:" report
+# line; identical bytes hit the already-applied path, which skips and
+# repairs the mode from the user's add block.
+T423="$ROOT/t423"
+make_project "$T423" w 1.0
+run_in "$T423" expect_ok "collision setup" "$PROJENY" setup w.projeny
+printf 'mine\n' > "$T423/w/src/new.c"
+printf 'local edit\n' >> "$T423/w/README"
+cat > "$T423/w.projeny" <<'PJEOF'
+Archive: w-1.0.tar.gz
+Origname: w-1.0
+Name: w
+
+    Collision.
+
+diff --git a/w/src/new.c b/w/src/new.c
+new file mode 100644
+--- /dev/null
++++ b/w/src/new.c
+@@ -0,0 +1 @@
++upstream
+PJEOF
+leftconf423='projeny: setup left conflicts (exit 1); fix them, then `resolve` each file and `commit`'
+out="$(cd "$T423" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"projeny: merged local changes onto 'w':"*"  conflict: src/new.c"*)
+    ok "the divergent collision flags a conflict"
+    ;;
+*)
+    fail "the divergent collision flags a conflict" "out: $out"
+    ;;
+esac
+case "$out" in
+*"$leftconf423"*)
+    ok "the divergent collision tells the user how to proceed"
+    ;;
+*)
+    fail "the divergent collision tells the user how to proceed" "out: $out"
+    ;;
+esac
+if [ $rc -eq 1 ]; then
+    ok "the divergent collision setup exits 1"
+else
+    fail "the divergent collision setup exits 1" "exit=$rc out: $out"
+fi
+expect_file_contains "the divergent collision opens the marker region" \
+    "$T423/w/src/new.c" "<<<<<<< projeny (new setup)"
+expect_file_contains "the collision's ours side is the new setup's file" \
+    "$T423/w/src/new.c" "upstream"
+expect_file_contains "the collision's theirs side is the untracked file" \
+    "$T423/w/src/new.c" "mine"
+expect_file_contains "the divergent collision closes the marker region" \
+    "$T423/w/src/new.c" ">>>>>>> projeny (local changes)"
+expect_file_contains "the tracked edit still merged alongside" \
+    "$T423/w/README" "local edit"
+# Identical bytes: the untracked file is executable, the new setup's own
+# add is 100644. The already-applied path skips the block and enforces the
+# mode from the USER's add block (100755), so a 755 result proves the
+# block was re-materialized — without it the fresh tree's 644 would win.
+T423B="$ROOT/t423b"
+make_project "$T423B" v 1.0
+run_in "$T423B" expect_ok "identical-collision setup" "$PROJENY" \
+    setup v.projeny
+printf 'same\n' > "$T423B/v/src/same.c"
+chmod 755 "$T423B/v/src/same.c"
+cat > "$T423B/v.projeny" <<'PJEOF'
+Archive: v-1.0.tar.gz
+Origname: v-1.0
+Name: v
+
+    Identical collision.
+
+diff --git a/v/src/same.c b/v/src/same.c
+new file mode 100644
+--- /dev/null
++++ b/v/src/same.c
+@@ -0,0 +1 @@
++same
+PJEOF
+out="$(cd "$T423B" && "$PROJENY" setup v.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"(no local changes; kept 1 untracked file(s))"*)
+    if [ $rc -eq 0 ]; then
+        ok "the identical collision re-setups clean as a noop"
+    else
+        fail "the identical collision re-setups clean as a noop" \
+             "message matched but exit=$rc"
+    fi
+    ;;
+*)
+    fail "the identical collision re-setups clean as a noop" \
+         "exit=$rc out: $out"
+    ;;
+esac
+if [ "$(stat -c %a "$T423B/v/src/same.c" 2>&1)" = "755" ]; then
+    ok "the identical collision repairs the mode to the user's 0755"
+else
+    fail "the identical collision repairs the mode to the user's 0755" \
+         "$(stat -c %a "$T423B/v/src/same.c" 2>&1)"
+fi
+if [ "$(cat "$T423B/v/src/same.c" 2>&1)" = "same" ]; then
+    ok "the identical collision keeps the shared bytes"
+else
+    fail "the identical collision keeps the shared bytes" \
+         "$(cat "$T423B/v/src/same.c" 2>&1)"
+fi
+
+# ------------------- 424. an untracked escape symlink still refuses
+# The diff's symlink-escape refusal fires before the omit decision, so an
+# untracked link pointing outside the tree dies at setup time exactly like
+# it did when its add block was emitted — never silently carried by copy.
+T424="$ROOT/t424"
+make_project "$T424" w 1.0
+run_in "$T424" expect_ok "escape-symlink setup" "$PROJENY" setup w.projeny
+ln -s ../outside "$T424/w/esc"
+out="$(cd "$T424" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+if [ $rc -ne 0 ]; then
+    ok "the untracked escape symlink refuses (nonzero exit)"
+else
+    fail "the untracked escape symlink refuses (nonzero exit)" "out: $out"
+fi
+case "$out" in
+*"refusing (link target escapes the tree)"*)
+    ok "the untracked escape symlink names the escape refusal"
+    ;;
+*)
+    fail "the untracked escape symlink names the escape refusal" "out: $out"
+    ;;
+esac
+if [ -L "$T424/w/esc" ] &&
+   [ "$(readlink "$T424/w/esc")" = "../outside" ]; then
+    ok "the refused link is still in the untouched workdir"
+else
+    fail "the refused link is still in the untouched workdir" \
+         "$(ls -l "$T424/w" 2>&1)"
+fi
+
+# ------------------- 425. a tracked delete plus a matching untracked add
+# Deleting a tracked file without `projeny rm` and creating an untracked
+# file holding its exact former bytes still pairs as a rename: the report
+# shows one "renamed:" line, the new tree holds the renamed file with
+# those bytes, and the old path is gone (not restored by the fresh tree).
+T425="$ROOT/t425"
+make_project "$T425" w 1.0
+run_in "$T425" expect_ok "manual-rename setup" "$PROJENY" setup w.projeny
+cp "$T425/w/src/b.c" "$ROOT/t425-expect-b.c"
+rm "$T425/w/src/b.c"
+cp "$ROOT/t425-expect-b.c" "$T425/w/src/renamed.c"
+out="$(cd "$T425" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"renamed: src/b.c -> src/renamed.c"*)
+    if [ $rc -eq 0 ]; then
+        ok "the manual rename still reports as renamed"
+    else
+        fail "the manual rename still reports as renamed" \
+             "message matched but exit=$rc"
+    fi
+    ;;
+*)
+    fail "the manual rename still reports as renamed" "exit=$rc out: $out"
+    ;;
+esac
+case "$out" in
+*"deleted: src/b.c"*|*"added: src/renamed.c"*)
+    fail "the paired move is not reported as delete+add" "out: $out"
+    ;;
+*)
+    ok "the paired move is not reported as delete+add"
+    ;;
+esac
+if [ ! -e "$T425/w/src/b.c" ]; then
+    ok "the old path stayed deleted"
+else
+    fail "the old path stayed deleted" "ls: $(ls "$T425/w/src" 2>&1)"
+fi
+if cmp -s "$T425/w/src/renamed.c" "$ROOT/t425-expect-b.c"; then
+    ok "the renamed file holds the old bytes"
+else
+    fail "the renamed file holds the old bytes" "$(cat "$T425/w/src/renamed.c" 2>&1)"
+fi
+
+# ------------------- 426. a tracked directory swapped for an untracked file
+# Replacing a tracked DIRECTORY with an untracked file is the other half of
+# the file/dir swap pair: the delete of the directory's contents must ride
+# in U (kept even though it is an unregistered deletion) so the merge can
+# perform the swap, the replacement file lands in the new tree, and the
+# report shows both the deletion and the swap conflict — exactly the
+# behavior the kept-delete exception gave the swap when both sides rode in
+# the patch.
+T426="$ROOT/t426"
+make_project "$T426" w 1.0
+run_in "$T426" expect_ok "dir-to-file swap setup" "$PROJENY" setup w.projeny
+mkdir -p "$T426/w/src/sub"
+printf 'inner\n' > "$T426/w/src/sub/old.c"
+run_in "$T426" expect_ok "fixture: stage the nested file" "$PROJENY" \
+    add w.projeny w/src/sub/old.c
+run_in "$T426" expect_ok "fixture: grow the tracked tree" "$PROJENY" \
+    commit w.projeny
+rm -rf "$T426/w/src/sub"
+printf 'flipped file\n' > "$T426/w/src/sub"
+out="$(cd "$T426" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"deleted: src/sub/old.c"*"conflict: src/sub"*)
+    ok "the dir-to-file swap reports the deletion and the conflict"
+    ;;
+*)
+    fail "the dir-to-file swap reports the deletion and the conflict" \
+         "out: $out"
+    ;;
+esac
+if [ $rc -eq 1 ]; then
+    ok "the dir-to-file swap exits 1 like the kept-delete swap did"
+else
+    fail "the dir-to-file swap exits 1 like the kept-delete swap did" \
+         "exit=$rc out: $out"
+fi
+if [ "$(cat "$T426/w/src/sub" 2>&1)" = "flipped file" ]; then
+    ok "the replacement file survives the swap"
+else
+    fail "the replacement file survives the swap" \
+         "$(ls -la "$T426/w/src" 2>&1)"
+fi
+expect_file_contains "the untouched sibling survives" "$T426/w/src/a.c" \
+    "int alpha = 1.0;"
+
+
+
+# ------------------- 427. a pending add rides alongside a manual rename
+# With ANY pending op in the status, setup diffs with a non-null keep list —
+# and the engine's rename degradation (a rename with only one side covered
+# by the keeps rendering as that side's pure delete) must stay off: deleting
+# a tracked file without `projeny rm` while an untracked file holds its
+# exact bytes still pairs as a rename (425's shape, now with a pending
+# `projeny add` in the status). The renamed file lands in the new tree with
+# those bytes, the old path stays gone, and the pending add rides as a real
+# local change — in the report and still pending in the status.
+T427="$ROOT/t427"
+make_project "$T427" w 1.0
+run_in "$T427" expect_ok "pending-add rename setup" "$PROJENY" setup w.projeny
+cp "$T427/w/src/b.c" "$ROOT/t427-expect-b.c"
+printf 'unrelated bytes\n' > "$T427/w/src/extra.c"
+run_in "$T427" expect_ok "fixture: stage the pending add" "$PROJENY" \
+    add w.projeny w/src/extra.c
+rm "$T427/w/src/b.c"
+cp "$ROOT/t427-expect-b.c" "$T427/w/src/renamed.c"
+out="$(cd "$T427" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"renamed: src/b.c -> src/renamed.c"*)
+    if [ $rc -eq 0 ]; then
+        ok "the manual rename still reports as renamed with a pending add"
+    else
+        fail "the manual rename still reports as renamed with a pending add" \
+             "message matched but exit=$rc"
+    fi
+    ;;
+*)
+    fail "the manual rename still reports as renamed with a pending add" \
+         "exit=$rc out: $out"
+    ;;
+esac
+case "$out" in
+*"added: src/extra.c"*)
+    ok "the pending add rides in the report"
+    ;;
+*)
+    fail "the pending add rides in the report" "out: $out"
+    ;;
+esac
+case "$out" in
+*"deleted: src/b.c"*|*"added: src/renamed.c"*)
+    fail "the paired move is not reported as delete+add" "out: $out"
+    ;;
+*)
+    ok "the paired move is not reported as delete+add"
+    ;;
+esac
+if [ ! -e "$T427/w/src/b.c" ]; then
+    ok "the old path stayed deleted"
+else
+    fail "the old path stayed deleted" "ls: $(ls "$T427/w/src" 2>&1)"
+fi
+if cmp -s "$T427/w/src/renamed.c" "$ROOT/t427-expect-b.c"; then
+    ok "the renamed file holds the old bytes"
+else
+    fail "the renamed file holds the old bytes" "$(cat "$T427/w/src/renamed.c" 2>&1)"
+fi
+expect_file_contains "the pending add survived the setup" "$T427/w/src/extra.c" \
+    "unrelated bytes"
+expect_file_contains "the status keeps the pending add" \
+    "$T427/.w.projeny.status" "Added: src/extra.c"
+
+
+
+# ------------------- 428. a divergent manual rename still pairs with a
+# pending add in the status: the untracked file holds the deleted tracked
+# file's bytes plus one trailing line (~99% similar, above the pairing
+# threshold), so setup must still report the move as ONE rename — carrying
+# the merged content into the new tree — and never as a delete (which the
+# disappearance filter would drop, restoring the old path and dropping the
+# renamed file) or as separate delete+add blocks.
+T428="$ROOT/t428"
+make_project "$T428" w 1.0
+run_in "$T428" expect_ok "divergent-rename setup" "$PROJENY" setup w.projeny
+cp "$T428/w/src/b.c" "$ROOT/t428-expect-b.c"
+{ cat "$ROOT/t428-expect-b.c"; printf 'trailing extra line\n'; } \
+    > "$ROOT/t428-expect-merged.c"
+printf 'unrelated bytes\n' > "$T428/w/src/extra.c"
+run_in "$T428" expect_ok "fixture: stage the pending add" "$PROJENY" \
+    add w.projeny w/src/extra.c
+rm "$T428/w/src/b.c"
+cp "$ROOT/t428-expect-merged.c" "$T428/w/src/renamed.c"
+out="$(cd "$T428" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"renamed: src/b.c -> src/renamed.c"*)
+    if [ $rc -eq 0 ]; then
+        ok "the divergent rename still reports as renamed"
+    else
+        fail "the divergent rename still reports as renamed" \
+             "message matched but exit=$rc"
+    fi
+    ;;
+*)
+    fail "the divergent rename still reports as renamed" "exit=$rc out: $out"
+    ;;
+esac
+case "$out" in
+*"deleted: src/b.c"*|*"added: src/renamed.c"*)
+    fail "the divergent move is not reported as delete+add" "out: $out"
+    ;;
+*)
+    ok "the divergent move is not reported as delete+add"
+    ;;
+esac
+if [ ! -e "$T428/w/src/b.c" ]; then
+    ok "the old path stayed deleted"
+else
+    fail "the old path stayed deleted" "ls: $(ls "$T428/w/src" 2>&1)"
+fi
+if cmp -s "$T428/w/src/renamed.c" "$ROOT/t428-expect-merged.c"; then
+    ok "the renamed file holds the merged content"
+else
+    fail "the renamed file holds the merged content" \
+         "$(cat "$T428/w/src/renamed.c" 2>&1)"
+fi
+
+
+
+# ------------------- 429. commit still degrades a rename with an untracked
+# side: a pending `projeny rm` whose file's bytes reappear in an untracked
+# file pairs as a rename in the diff, but commit's keep filter renders it as
+# the delete the pending rm registered — the untracked counterpart must
+# never enter the stored patch (it stays untracked on disk, and a re-setup
+# carries it while the stored delete keeps the old path gone).
+T429="$ROOT/t429"
+make_project "$T429" w 1.0
+run_in "$T429" expect_ok "degrade-commit setup" "$PROJENY" setup w.projeny
+cp "$T429/w/src/b.c" "$ROOT/t429-expect-b.c"
+run_in "$T429" expect_ok "fixture: register the rm" "$PROJENY" \
+    rm w.projeny w/src/b.c
+cp "$ROOT/t429-expect-b.c" "$T429/w/src/renamed.c"
+run_in "$T429" expect_ok "commit of the paired move" "$PROJENY" commit w.projeny
+if grep -q "deleted file mode" "$T429/w.projeny" && \
+   grep -q "src/b.c" "$T429/w.projeny"; then
+    ok "the commit stores the delete the pending rm registered"
+else
+    fail "the commit stores the delete the pending rm registered" \
+         "patch: $(grep -E '^diff --git|^rename |^deleted file mode' \
+             "$T429/w.projeny" 2>&1)"
+fi
+if grep -q "rename from" "$T429/w.projeny" || \
+   grep -q "renamed.c" "$T429/w.projeny"; then
+    fail "the untracked counterpart stays out of the patch" \
+         "$(grep -n "rename from\|renamed.c" "$T429/w.projeny" 2>&1)"
+else
+    ok "the untracked counterpart stays out of the patch"
+fi
+if cmp -s "$T429/w/src/renamed.c" "$ROOT/t429-expect-b.c"; then
+    ok "the untracked counterpart survived the commit on disk"
+else
+    fail "the untracked counterpart survived the commit on disk" \
+         "$(cat "$T429/w/src/renamed.c" 2>&1)"
+fi
+run_in "$T429" expect_ok "re-setup after the degraded commit" "$PROJENY" \
+    setup w.projeny
+if [ ! -e "$T429/w/src/b.c" ] && \
+   cmp -s "$T429/w/src/renamed.c" "$ROOT/t429-expect-b.c"; then
+    ok "the re-setup keeps the delete and carries the untracked file"
+else
+    fail "the re-setup keeps the delete and carries the untracked file" \
+         "ls: $(ls "$T429/w/src" 2>&1)"
+fi
+
+
+# ------------------- 430. a file-to-dir swap whose flip point upstream
+# deleted
+# The sharp file/dir swap (72/426 cover the upstream-untouched and locally
+# divergent shapes): the workdir replaces tracked src/gen.c with a
+# directory of untracked files while the rewritten archive DELETES
+# src/gen.c upstream. The kept delete of the flip point must run before
+# the untracked files land under it — the untracked carry's make_dirs
+# would otherwise create a directory at the flip point, the delete would
+# fail on it, and a clean merge would turn into a recorded conflict (the
+# plain diff that ran before the carry existed ordered the delete before
+# the add blocks by path, so it merged cleanly). The setup reports the
+# deletion, exits 0, carries the untracked files byte-exact, and records
+# no conflicts.
+T430="$ROOT/t430"
+mkdir -p "$T430/w-1.0/src"
+printf 'int alpha = 1.0;\n' > "$T430/w-1.0/src/a.c"
+printf 'generated\n' > "$T430/w-1.0/src/gen.c"
+printf 'hello v1\n' > "$T430/w-1.0/README"
+(cd "$T430" && tar -czf w-1.0.tar.gz w-1.0 && rm -rf w-1.0)
+printf 'Archive: w-1.0.tar.gz\nOrigname: w-1.0\nName: w\n\n    Fake project.\n\n' > "$T430/w.projeny"
+run_in "$T430" expect_ok "deleted-flip-point swap setup" "$PROJENY" \
+    setup w.projeny
+# The swap: the flip point becomes a directory holding untracked files
+# (text and binary), and upstream deletes it (archive rewritten in place).
+rm "$T430/w/src/gen.c"
+mkdir "$T430/w/src/gen.c"
+printf 'untracked text\n' > "$T430/w/src/gen.c/inner.txt"
+printf 'BIN\0DATA\0HERE\n' > "$T430/w/src/gen.c/blob.bin"
+cp "$T430/w/src/gen.c/inner.txt" "$ROOT/t430-expect-inner.txt"
+cp "$T430/w/src/gen.c/blob.bin" "$ROOT/t430-expect-blob.bin"
+(cd "$T430" && tar -xzf w-1.0.tar.gz)
+rm "$T430/w-1.0/src/gen.c"
+(cd "$T430" && tar -czf w-1.0.tar.gz w-1.0 && rm -rf w-1.0)
+out="$(cd "$T430" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"deleted: src/gen.c"*)
+    if [ $rc -eq 0 ]; then
+        ok "the upstream-deleted flip point merges cleanly"
+    else
+        fail "the upstream-deleted flip point merges cleanly" \
+             "message matched but exit=$rc"
+    fi
+    ;;
+*)
+    fail "the upstream-deleted flip point merges cleanly" "out: $out"
+    ;;
+esac
+expect_file_eq "the untracked text rides under the deleted flip point" \
+    "$T430/w/src/gen.c/inner.txt" "$ROOT/t430-expect-inner.txt"
+expect_file_eq "the untracked binary rides under the deleted flip point" \
+    "$T430/w/src/gen.c/blob.bin" "$ROOT/t430-expect-blob.bin"
+expect_file_not_contains "no conflict recorded for the swap" \
+    "$T430/.w.projeny.status" "Conflict:"
+
+
+# ------------------- 431. a file-to-dir swap whose deletion is a pending
+# rm
+# The sibling corner of 430: the flip point's deletion is a pending
+# `projeny rm` (a covered delete — upstream still provides the file), and
+# the workdir replaces the removed file with a directory of untracked
+# files. The kept delete still runs before the untracked files land under
+# it (the prefix rule covers covered-rm deletes too), so the setup merges
+# cleanly: the delete reports, the directory rides byte-exact, exit 0, no
+# conflicts.
+T431="$ROOT/t431"
+mkdir -p "$T431/w-1.0/src"
+printf 'int alpha = 1.0;\n' > "$T431/w-1.0/src/a.c"
+printf 'generated\n' > "$T431/w-1.0/src/gen.c"
+printf 'hello v1\n' > "$T431/w-1.0/README"
+(cd "$T431" && tar -czf w-1.0.tar.gz w-1.0 && rm -rf w-1.0)
+printf 'Archive: w-1.0.tar.gz\nOrigname: w-1.0\nName: w\n\n    Fake project.\n\n' > "$T431/w.projeny"
+run_in "$T431" expect_ok "covered-rm swap setup" "$PROJENY" setup w.projeny
+run_in "$T431" expect_ok "fixture: pend the flip point's rm" "$PROJENY" \
+    rm w.projeny w/src/gen.c
+# The rm removed the file; the workdir now holds an untracked directory in
+# its place.
+mkdir "$T431/w/src/gen.c"
+printf 'untracked text\n' > "$T431/w/src/gen.c/inner.txt"
+printf 'BIN\0DATA\0HERE\n' > "$T431/w/src/gen.c/blob.bin"
+cp "$T431/w/src/gen.c/inner.txt" "$ROOT/t431-expect-inner.txt"
+cp "$T431/w/src/gen.c/blob.bin" "$ROOT/t431-expect-blob.bin"
+out="$(cd "$T431" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"deleted: src/gen.c"*)
+    if [ $rc -eq 0 ]; then
+        ok "the covered-rm flip point merges cleanly"
+    else
+        fail "the covered-rm flip point merges cleanly" \
+             "message matched but exit=$rc"
+    fi
+    ;;
+*)
+    fail "the covered-rm flip point merges cleanly" "out: $out"
+    ;;
+esac
+expect_file_eq "the untracked text rides under the removed flip point" \
+    "$T431/w/src/gen.c/inner.txt" "$ROOT/t431-expect-inner.txt"
+expect_file_eq "the untracked binary rides under the removed flip point" \
+    "$T431/w/src/gen.c/blob.bin" "$ROOT/t431-expect-blob.bin"
+expect_file_not_contains "no conflict recorded for the covered-rm swap" \
+    "$T431/.w.projeny.status" "Conflict:"
+
+
+# ------------------- 432. journal-only recovery reports the untracked
+# riders
+# The T100 journal convention with NO status file (the interrupted setup's
+# status never landed, or was lost) over a workdir holding untracked files:
+# the recovery completes the merge and the report must name the untracked
+# riders as "added:" lines. The report's rider blocks are re-emitted from
+# the ORIGINAL workdir, so the splice that builds them must run before the
+# write phase consumes that workdir — a regression here completed the merge
+# (byte-identical tree) and then died "cannot stat" while trying to
+# describe it. Assert the full shape: exit 0, both riders named, the merged
+# tree holds them byte-exact, the upstream side checked out, the local edit
+# merged in, and no conflicts recorded.
+T432="$ROOT/t432"
+mkdir -p "$T432"
+cp "$T81/w-1.0.tar.gz" "$T432/"
+cp "$ROOT/t81-local.projeny" "$T432/w.projeny"
+run_in "$T432" expect_ok "fixture: fresh setup for the journal recovery" \
+    "$PROJENY" setup w.projeny
+# The upstream side: same archive, an added file — a real conflict region
+# for the markers, a clean merge for the content.
+U432="$ROOT/t432up"
+mkdir -p "$U432"
+cp "$T81/w-1.0.tar.gz" "$U432/"
+printf 'Archive: w-1.0.tar.gz\nOrigname: w-1.0\nName: w\n\n    C.\n' > "$U432/w.projeny"
+run_in "$U432" expect_ok "fixture: upstream side setup" "$PROJENY" setup w.projeny
+printf 'upstream added file\n' > "$U432/w/upfile.txt"
+run_in "$U432" expect_ok "fixture: pend the upstream add" "$PROJENY" \
+    add w.projeny w/upfile.txt
+run_in "$U432" expect_ok "fixture: commit the upstream side" "$PROJENY" \
+    commit w.projeny
+cp "$U432/w.projeny" "$ROOT/t432-up.projeny"
+# Untracked junk in the workdir: text and binary, neither ever `projeny
+# add`ed — the riders the report must name.
+mkdir -p "$T432/w/build/obj"
+printf 'untracked text rider\nsecond line\n' > "$T432/w/build/obj/u_rider.txt"
+printf 'BIN\0RIDER\0DATA\0HERE\n' > "$T432/w/build/obj/u_rider.bin"
+cp "$T432/w/build/obj/u_rider.txt" "$ROOT/t432-expect-rider.txt"
+cp "$T432/w/build/obj/u_rider.bin" "$ROOT/t432-expect-rider.bin"
+# The interrupted-setup state per the T100 convention: conflict markers in
+# the .projeny and the hand-written journal beside it; the status file is
+# gone (that is the point — no keep list, so the riders are the report's
+# business).
+make_conflicted "$ROOT/t81-local.projeny" "$ROOT/t432-up.projeny" "$T432/w.projeny"
+python3 - "$T432/w.projeny" "$T432/w.projeny.setup-journal" <<'PYEOF'
+import sys
+raw = open(sys.argv[1]).read()
+journal = "projeny setup journal v1\nupstream: theirs\n--- conflicted .projeny ---\n" + raw
+open(sys.argv[2], "w").write(journal)
+PYEOF
+rm -f "$T432/.w.projeny.status"
+out="$(cd "$T432" && "$PROJENY" setup w.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"found setup journal"*"added: build/obj/u_rider.txt"*)
+    if [ $rc -eq 0 ]; then
+        ok "journal-only recovery reports the untracked riders, exits 0"
+    else
+        fail "journal-only recovery reports the untracked riders, exits 0" \
+             "message matched but exit=$rc"
+    fi
+    ;;
+*)
+    fail "journal-only recovery reports the untracked riders, exits 0" \
+        "out: $out"
+    ;;
+esac
+case "$out" in
+*"added: build/obj/u_rider.bin"*)
+    ok "the binary rider is named too"
+    ;;
+*)
+    fail "the binary rider is named too" "out: $out"
+    ;;
+esac
+case "$out" in
+*"merged: a.c"*)
+    ok "the local edit is reported as merged"
+    ;;
+*)
+    fail "the local edit is reported as merged" "out: $out"
+    ;;
+esac
+expect_file_eq "the text rider lands byte-exact" \
+    "$T432/w/build/obj/u_rider.txt" "$ROOT/t432-expect-rider.txt"
+expect_file_eq "the binary rider lands byte-exact" \
+    "$T432/w/build/obj/u_rider.bin" "$ROOT/t432-expect-rider.bin"
+expect_file_contains "the upstream side's file checked out" \
+    "$T432/w/upfile.txt" "upstream added file"
+expect_file_contains "the local edit merged into the workdir" \
+    "$T432/w/a.c" "beta LOCAL"
+if cmp -s "$T432/w.projeny" "$ROOT/t432-up.projeny"; then
+    ok "recovered setup keeps upstream bytes"
+else
+    fail "recovered setup keeps upstream bytes" "$(cat "$T432/w.projeny")"
+fi
+expect_file_not_contains "no conflict recorded by the recovery" \
+    "$T432/.w.projeny.status" "Conflict:"
+if [ -e "$T432/w.projeny.setup-journal" ]; then
+    fail "recovery removes the journal" "$(ls "$T432" 2>&1)"
+else
+    ok "recovery removes the journal"
+fi
+
+# ------------------- 433. status over multi-MiB untracked riders
+# status's live diff classifies the workdir STAT-ONLY (no file bytes are
+# ever held in memory), so a checkout carrying multi-MiB untracked riders
+# must produce the exact same report as before — the riders are named as
+# Untracked:, the tracked edit as Modified:, and the erase-setup check
+# phase (which reuses the same computation) refuses on the tracked edit
+# alone — and the riders must still ride through commit+setup byte-exact.
+# Deterministic payloads: sha256-chained bytes with forced NUL runs, and
+# line-packed text, so the assertions are stable.
+T433="$ROOT/t433"
+make_project "$T433" w 1.0
+run_in "$T433" expect_ok "big-rider fixture: setup" "$PROJENY" setup w.projeny
+mkdir -p "$T433/w/build/obj"
+python3 - "$T433/w/build/obj" <<'EOF'
+import hashlib, os, sys
+d = sys.argv[1]
+def det_bytes(n, salt):
+    out = bytearray()
+    i = 0
+    while len(out) < n:
+        out += hashlib.sha256(b"%s-%d" % (salt, i)).digest() * 1024
+        i += 1
+    del out[n:]
+    for k in range(0, n, 4093):
+        out[k] = 0
+    return bytes(out)
+def det_text(n, salt):
+    lines = bytearray()
+    i = 0
+    while len(lines) < n:
+        lines += (b"line %08d of deterministic big text rider for the "
+                  b"status suite\n" % i)
+        i += 1
+    del lines[n:]
+    return bytes(lines)
+with open(os.path.join(d, "big.bin"), "wb") as f:
+    f.write(det_bytes(4 * 1024 * 1024, b"t433-bin"))
+with open(os.path.join(d, "big.txt"), "wb") as f:
+    f.write(det_text(4 * 1024 * 1024, b"t433-txt"))
+with open(os.path.join(d, "big2.bin"), "wb") as f:
+    f.write(det_bytes(2 * 1024 * 1024, b"t433-bin2"))
+EOF
+cp "$T433/w/build/obj/big.bin" "$ROOT/t433-expect-big.bin"
+cp "$T433/w/build/obj/big.txt" "$ROOT/t433-expect-big.txt"
+cp "$T433/w/build/obj/big2.bin" "$ROOT/t433-expect-big2.bin"
+printf 'int alpha = 1;\nLOCAL EDIT\n' >> "$T433/w/src/a.c"
+cat > "$ROOT/t433-expected-status.txt" <<'EOF'
+Status: setup
+Modified: src/a.c
+Untracked: build/obj/big.bin
+Untracked: build/obj/big.txt
+Untracked: build/obj/big2.bin
+EOF
+run_in "$T433" "$PROJENY" status w.projeny > "$ROOT/t433-status.out" 2>&1
+if cmp -s "$ROOT/t433-status.out" "$ROOT/t433-expected-status.txt"; then
+    ok "status over multi-MiB riders reports exactly the riders + the edit"
+else
+    fail "status over multi-MiB riders reports exactly the riders + the edit" \
+         "$(cat "$ROOT/t433-status.out")"
+fi
+run_in "$T433" "$PROJENY" erase-setup w.projeny > "$ROOT/t433-erase.out" \
+    2>&1
+_rc=$?
+if [ "$_rc" -ne 0 ] && grep -qF "modified: 'src/a.c'" "$ROOT/t433-erase.out"; then
+    ok "erase-setup check refuses on the tracked edit alone"
+else
+    fail "erase-setup check refuses on the tracked edit alone" \
+         "rc=$_rc out: $(cat "$ROOT/t433-erase.out")"
+fi
+if [ -d "$T433/w/build/obj" ]; then
+    ok "the refused erase left the checkout (and riders) in place"
+else
+    fail "the refused erase left the checkout (and riders) in place" \
+         "$(ls "$T433" 2>&1)"
+fi
+run_in "$T433" expect_ok "commit over the riders" "$PROJENY" commit w.projeny
+run_in "$T433" expect_ok "re-setup carries the multi-MiB riders" \
+    "$PROJENY" setup w.projeny
+if cmp -s "$T433/w/build/obj/big.bin" "$ROOT/t433-expect-big.bin" &&
+   cmp -s "$T433/w/build/obj/big.txt" "$ROOT/t433-expect-big.txt" &&
+   cmp -s "$T433/w/build/obj/big2.bin" "$ROOT/t433-expect-big2.bin"; then
+    ok "the multi-MiB riders survive re-setup byte-exact"
+else
+    fail "the multi-MiB riders survive re-setup byte-exact" \
+         "$(ls -l "$T433/w/build/obj" 2>&1)"
+fi
+cat > "$ROOT/t433-expected-status2.txt" <<'EOF'
+Status: setup
+Untracked: build/obj/big.bin
+Untracked: build/obj/big.txt
+Untracked: build/obj/big2.bin
+EOF
+run_in "$T433" "$PROJENY" status w.projeny > "$ROOT/t433-status2.out" 2>&1
+if cmp -s "$ROOT/t433-status2.out" "$ROOT/t433-expected-status2.txt"; then
+    ok "post-commit status is clean over the carried riders"
+else
+    fail "post-commit status is clean over the carried riders" \
+         "$(cat "$ROOT/t433-status2.out")"
+fi
 
 
 echo "passed: $PASS, failed: $FAIL"

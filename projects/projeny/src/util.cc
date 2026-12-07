@@ -542,6 +542,16 @@ bool try_read_file_bytes(const std::string& path, std::string* out)
 
 namespace {
 
+// Process-wide counter that makes every temp write name unique: several
+// helpers (write_file_bytes_try, try_copy_file_bytes, the streaming
+// copy_file_bytes below) write through one temp-file + rename protocol, and
+// two concurrent writers of the SAME target path must never share a temp
+// name — a fixed name would let one writer's rename move the shared temp
+// out from under the other, whose own rename would then fail with ENOENT
+// (TSAN and stress probes both caught exactly that). One shared sequence
+// keeps every temp name unique no matter which helper minted it.
+std::atomic<unsigned long long> g_tmp_write_counter(0);
+
 // Try-variant of write_file_bytes: the same write-temp + rename
 // protocol (a crash never leaves a half-written file), but reports failure
 // via the return value (strerror reason in *err when non-null) instead of
@@ -555,16 +565,15 @@ bool write_file_bytes_try(const std::string& path, const std::string& data,
         return false;
     };
     // Write-then-rename so a crash never leaves a half-written file behind.
-    // The temp name is unique per write (pid plus a process-wide counter):
+    // The temp name is unique per write (pid plus the shared counter above):
     // parallel workers of one multi-project command can write the same
     // target path concurrently (the shared snapshot of two projects that
     // use one archive, say), and a fixed ".tmp" suffix would let one
     // worker's rename move the shared temp out from under another, whose
     // own rename would then fail with ENOENT (TSAN and stress probes both
     // caught exactly that).
-    static std::atomic<unsigned long long> tmp_counter(0);
     std::string tmp = path + ".tmp." + std::to_string(getpid()) + "." +
-                      std::to_string(tmp_counter.fetch_add(1));
+                      std::to_string(g_tmp_write_counter.fetch_add(1));
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0)
         return fail(errno);
@@ -605,7 +614,81 @@ void write_file_bytes(const std::string& path, const std::string& data)
 
 void copy_file_bytes(const std::string& src, const std::string& dst)
 {
-    write_file_bytes(dst, read_file_bytes(src));
+    // STREAMING copy of the read-all-then-write composition this function
+    // used to be (write_file_bytes(dst, read_file_bytes(src))): the source
+    // is read in 64 KiB chunks and each chunk is written as it arrives, so
+    // a copy of an arbitrarily large file costs one fixed buffer instead of
+    // the whole file in RAM (archive staging and the diff engine both copy
+    // files that can be gigabytes). Everything observable is identical to
+    // the composition: the source is opened first, so a read failure still
+    // dies with read_file_bytes' message and wins over a write failure just
+    // like the old read-then-write order; the destination is written
+    // through the same temp-file + rename protocol as write_file_bytes_try
+    // (unique temp name from the shared counter, 0666 open so umask applies
+    // identically, EINTR-tolerant loops, unlink of the temp on any failure,
+    // rename over the destination only after a successful close), so write
+    // failures still die "cannot write file '<dst>': <err>" and a crash
+    // never leaves a half-written destination behind.
+    int in_fd = open(src.c_str(), O_RDONLY);
+    if (in_fd < 0)
+        die("cannot read file '" + src + "': " + strerror(errno));
+    std::string tmp = dst + ".tmp." + std::to_string(getpid()) + "." +
+                      std::to_string(g_tmp_write_counter.fetch_add(1));
+    int out_fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (out_fd < 0) {
+        int e = errno;
+        close(in_fd);
+        die("cannot write file '" + dst + "': " + strerror(e));
+    }
+    char buf[65536];
+    for (;;) {
+        // Fill one 64 KiB chunk from the source before writing it: short
+        // reads are legal at any time, and filling first keeps each write
+        // a full chunk (only the final chunk is short).
+        size_t n = 0;
+        while (n < sizeof(buf)) {
+            ssize_t r = read(in_fd, buf + n, sizeof(buf) - n);
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                int e = errno;
+                close(in_fd);
+                close(out_fd);
+                unlink(tmp.c_str());
+                die("cannot read file '" + src + "': " + strerror(e));
+            }
+            if (r == 0)
+                break;
+            n += (size_t)r;
+        }
+        if (n == 0)
+            break; // EOF: the whole file has been streamed
+        size_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out_fd, buf + off, n - off);
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                int e = errno;
+                close(in_fd);
+                close(out_fd);
+                unlink(tmp.c_str());
+                die("cannot write file '" + dst + "': " + strerror(e));
+            }
+            off += (size_t)w;
+        }
+    }
+    close(in_fd);
+    if (close(out_fd) != 0) {
+        int e = errno;
+        unlink(tmp.c_str());
+        die("cannot write file '" + dst + "': " + strerror(e));
+    }
+    if (rename(tmp.c_str(), dst.c_str()) != 0) {
+        int e = errno;
+        unlink(tmp.c_str());
+        die("cannot write file '" + dst + "': " + strerror(e));
+    }
 }
 
 bool try_copy_file_bytes(const std::string& src, const std::string& dst,
@@ -618,6 +701,179 @@ bool try_copy_file_bytes(const std::string& src, const std::string& dst,
         return false;
     }
     return write_file_bytes_try(dst, data, err);
+}
+
+// Byte-compare two regular files without ever holding either in memory:
+// the size short-circuit answers most calls with two stats, and the rest
+// streams both sides in 64 KiB chunks, comparing each pair of chunks as it
+// arrives. Both sides are always read the same way (one fill-to-64-KiB loop
+// per side per round) so identical files can never produce misaligned chunk
+// boundaries: a single read() is allowed to return less than requested even
+// before EOF, and only a fill loop makes the two sides' chunk sizes
+// comparable. A stat failure dies with collect's message (callers pass
+// paths they have just collected by lstat, so an error is a race); an open
+// or read failure dies with read_file_bytes' message. A side that exists
+// but is not a regular file counts as "differs": callers use this only
+// where both sides are expected to be regular files, so a non-regular side
+// means the trees genuinely disagree.
+bool file_contents_differ(const std::string& a, const std::string& b)
+{
+    struct stat sa, sb;
+    if (lstat(a.c_str(), &sa) != 0)
+        die("cannot stat '" + a + "': " + strerror(errno));
+    if (lstat(b.c_str(), &sb) != 0)
+        die("cannot stat '" + b + "': " + strerror(errno));
+    if (!S_ISREG(sa.st_mode) || !S_ISREG(sb.st_mode))
+        return true;
+    if ((uint64_t)sa.st_size != (uint64_t)sb.st_size)
+        return true; // size short-circuit: no bytes are read
+    int fa = open(a.c_str(), O_RDONLY);
+    if (fa < 0)
+        die("cannot read file '" + a + "': " + strerror(errno));
+    int fb = open(b.c_str(), O_RDONLY);
+    if (fb < 0) {
+        int e = errno;
+        close(fa);
+        die("cannot read file '" + b + "': " + strerror(e));
+    }
+    char buf_a[65536], buf_b[65536];
+    bool differ = false;
+    for (;;) {
+        // One fill-to-64-KiB round per side, then compare the two chunks:
+        // equal sizes at stat time mean equal chunk counts unless a chunk
+        // comparison says otherwise, and both sides hitting EOF together
+        // (n == 0 for both) ends the compare with "identical".
+        size_t na = 0, nb = 0;
+        while (na < sizeof(buf_a)) {
+            ssize_t r = read(fa, buf_a + na, sizeof(buf_a) - na);
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                int e = errno;
+                close(fa);
+                close(fb);
+                die("cannot read file '" + a + "': " + strerror(e));
+            }
+            if (r == 0)
+                break;
+            na += (size_t)r;
+        }
+        while (nb < sizeof(buf_b)) {
+            ssize_t r = read(fb, buf_b + nb, sizeof(buf_b) - nb);
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                int e = errno;
+                close(fa);
+                close(fb);
+                die("cannot read file '" + b + "': " + strerror(e));
+            }
+            if (r == 0)
+                break;
+            nb += (size_t)r;
+        }
+        if (na != nb || memcmp(buf_a, buf_b, na) != 0) {
+            differ = true;
+            break;
+        }
+        if (na == 0)
+            break; // both sides at EOF: identical content
+    }
+    close(fa);
+    close(fb);
+    return differ;
+}
+
+// Non-dying try-variant of file_contents_differ for status's live diff
+// (compute_live_diff's live_regulars_same): the same streaming compare —
+// lstat both sides, size short-circuit, 64 KiB chunk compare,
+// EINTR-tolerant — but ANY lstat/open/read failure sets *io_error and
+// returns without dying. Status has always been silent about unreadable
+// files (its old collect read with try_read_file_bytes and so conflated an
+// unreadable side with an empty one), and the caller reproduces exactly
+// that conflation when *io_error is set; the return value is meaningless
+// while the flag is set (true is returned, the conservative reading). A
+// side that exists but is not a regular file still counts as plain
+// "differs" with no io_error, exactly like file_contents_differ: the
+// caller passes paths it collected as regular files, so a non-regular
+// side means the file was swapped between collect and compare — a race
+// the caller's verdict table treats as an ordinary difference, which is
+// what a fresh collect would classify as a kind change. The dying variant
+// is deliberately not shared with this one: its exact die messages are
+// load-bearing for the diff engine's modify-compare and rename-confirm
+// reporting, so the two keep the same shape but not the same code (a
+// little loop duplication is the price of not perturbing either caller).
+bool try_file_contents_differ(const std::string& a, const std::string& b,
+                              bool* io_error)
+{
+    *io_error = false;
+    struct stat sa, sb;
+    if (lstat(a.c_str(), &sa) != 0 || lstat(b.c_str(), &sb) != 0) {
+        *io_error = true;
+        return true;
+    }
+    if (!S_ISREG(sa.st_mode) || !S_ISREG(sb.st_mode))
+        return true;
+    if ((uint64_t)sa.st_size != (uint64_t)sb.st_size)
+        return true; // size short-circuit: no bytes are read
+    int fa = open(a.c_str(), O_RDONLY);
+    if (fa < 0) {
+        *io_error = true;
+        return true;
+    }
+    int fb = open(b.c_str(), O_RDONLY);
+    if (fb < 0) {
+        close(fa);
+        *io_error = true;
+        return true;
+    }
+    char buf_a[65536], buf_b[65536];
+    bool differ = false;
+    for (;;) {
+        // One fill-to-64-KiB round per side, then compare the two chunks —
+        // the same alignment argument as file_contents_differ: equal sizes
+        // at stat time mean equal chunk counts unless a chunk comparison
+        // says otherwise, and both sides hitting EOF together (n == 0 for
+        // both) ends the compare with "identical".
+        size_t na = 0, nb = 0;
+        while (na < sizeof(buf_a)) {
+            ssize_t r = read(fa, buf_a + na, sizeof(buf_a) - na);
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                close(fa);
+                close(fb);
+                *io_error = true;
+                return true;
+            }
+            if (r == 0)
+                break;
+            na += (size_t)r;
+        }
+        while (nb < sizeof(buf_b)) {
+            ssize_t r = read(fb, buf_b + nb, sizeof(buf_b) - nb);
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                close(fa);
+                close(fb);
+                *io_error = true;
+                return true;
+            }
+            if (r == 0)
+                break;
+            nb += (size_t)r;
+        }
+        if (na != nb || memcmp(buf_a, buf_b, na) != 0) {
+            differ = true;
+            break;
+        }
+        if (na == 0)
+            break; // both sides at EOF: identical content
+    }
+    close(fa);
+    close(fb);
+    return differ;
 }
 
 // FNV-1a 64-bit content hash (streamed, binary-safe). Used only to detect

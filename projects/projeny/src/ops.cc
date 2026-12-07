@@ -1908,7 +1908,16 @@ void sort_unique(std::vector<std::string>* v)
 }
 
 // True when `path` exists as a regular file whose bytes contain a NUL.
-// Missing paths and non-regular files are not binary.
+// Missing paths and non-regular files are not binary. The scan streams the
+// file in 64 KiB chunks (one chunk in memory at a time, like the diff
+// engine's own NUL probe), so a multi-GB untracked binary costs a scan
+// instead of its whole size in RAM: reconcile_binaries probes every
+// workdir file on the setup/rebase carry paths, and a built checkout's
+// untracked build output must never be read whole just to classify it.
+// An open or read failure on an lstat-confirmed regular file dies with
+// read_file_bytes' message: an unreadable file must not pass for
+// non-binary, which would also silently skip its carry across a
+// setup/rebase workdir replacement.
 bool is_binary_file(const std::string& path)
 {
     struct stat st;
@@ -1916,7 +1925,32 @@ bool is_binary_file(const std::string& path)
         return false;
     if (!S_ISREG(st.st_mode))
         return false;
-    return read_file_bytes(path).find(char(0)) != std::string::npos;
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0)
+        die("cannot read file '" + path + "': " + strerror(errno));
+    char buf[65536];
+    bool found = false;
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            // Save errno before close(): close can clobber it, and the die
+            // below must report the read's failure, not the close's (the
+            // same pattern as the diff engine's hash pass).
+            int e = errno;
+            close(fd);
+            die("cannot read file '" + path + "': " + strerror(e));
+        }
+        if (r == 0)
+            break;
+        if (memchr(buf, 0, (size_t)r) != nullptr) {
+            found = true;
+            break;
+        }
+    }
+    close(fd);
+    return found;
 }
 
 // Binary-file policy for workdir replacement (setup/rebase) and commit.
@@ -2927,6 +2961,139 @@ std::vector<std::string> merge_report_lines(
     return lines;
 }
 
+// Carry the untracked files the diff omitted (`untracked_adds`, workdir-
+// relative) from the old workdir `src_root` into the fresh tree `dst_tree`
+// by copy: the diff no longer emits their add blocks (their content —
+// gigabytes on a built checkout — never enters the patch), so without this
+// the workdir replacement would delete them. Each branch recreates exactly
+// the end state the applier's add-block write produced back when the block
+// still rode inside the user diff:
+//   - symlink: make_dirs + symlink, dying like write_target's symlink path
+//     (no time preservation; the target was already validated — the diff
+//     refuses an escaping link before it omits the add);
+//   - regular file: a streaming copy (a multi-GB untracked file must not
+//     be read into RAM) plus the applier's write_target mode rule (any
+//     exec bit -> 0755, else 0644);
+//   - anything else: unreachable — the diff's collect refuses such a file
+//     before the omit decision can record it.
+// Two shapes cannot be carried by copy and instead re-materialize the add
+// block onto *patch, so the caller's merge still sees it and the applier
+// performs the swap exactly as it did when the block rode inside the user
+// diff:
+//   - `dst_tree` holds a non-directory at a proper ancestor of rel (a
+//     tracked file the workdir replaced with the directory holding this
+//     untracked file, or a path the new setup provides where the workdir
+//     has a directory): the applier's file/dir-swap branch does the
+//     replace, cleanly or as a recorded conflict exactly as before;
+//   - `dst_tree` already holds rel itself (the new setup ALSO provides
+//     the file): the applier must see the add block so it still skips
+//     (identical bytes, plus the already-applied mode repair) or conflicts
+//     (divergent bytes, or a directory/symlink in the way).
+// `kept_deletes` (the workdir-relative deleted paths of the pure-deletion
+// blocks surviving in the caller's user diff) feeds one more
+// re-materialization rule: a kept delete that is a proper component-prefix
+// of rel must run BEFORE the untracked file lands under it — the delete
+// expects the flip point to still be a file or already gone, never the
+// directory a carry's make_dirs would create first. Upstream deleting the
+// flip point is the sharp case: dst_tree lacks the path, so the ancestor
+// walk above sees nothing in the way, and copying would make the kept
+// delete fail on a directory. The plain diff that preceded the stat-only
+// engine ran the delete before the add by patch order ("src/gen.c" sorts
+// before "src/gen.c/inner.txt"), and re-materializing reproduces that: the
+// appended add block runs after every block already in the caller's patch,
+// so the kept delete precedes it exactly as it did. Rename blocks are
+// excluded from kept_deletes deliberately (vcs_deleted_paths skips them): a
+// rename whose old path prefixes a carried rel is NOT blocked — the rename
+// moves dst_tree's file INTO the carried directory (the pre-carried
+// directory is what the earlier-sorted add block created back then too),
+// and when upstream deleted the source the rename fails on the missing
+// source identically with or without the carry.
+// `wid` is the user diff's label: the re-emitted blocks join that patch and
+// the applier parses it with the same wid.
+void carry_untracked_adds(const std::string& src_root,
+                          const std::string& dst_tree, const std::string& wid,
+                          const std::vector<std::string>& untracked_adds,
+                          const std::vector<std::string>& kept_deletes,
+                          std::string* patch)
+{
+    for (const std::string& rel : untracked_adds) {
+        std::string src = join_path(src_root, rel);
+        std::string dst = join_path(dst_tree, rel);
+        // A non-directory ancestor cannot host a copy: re-materialize the
+        // add block instead (see above).
+        bool blocked = false;
+        {
+            std::string p = rel;
+            for (;;) {
+                size_t slash = p.rfind('/');
+                if (slash == std::string::npos)
+                    break; // reached the root: nothing above to block
+                p = p.substr(0, slash);
+                struct stat pst;
+                if (lstat(join_path(dst_tree, p).c_str(), &pst) == 0 &&
+                    !S_ISDIR(pst.st_mode)) {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        // A kept delete below which this add lands blocks the copy too:
+        // the delete must run first (see above).
+        if (!blocked) {
+            for (const std::string& d : kept_deletes) {
+                if (rel.size() > d.size() &&
+                    rel.compare(0, d.size(), d) == 0 && rel[d.size()] == '/') {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        if (!blocked && !path_exists(dst)) {
+            struct stat st;
+            if (lstat(src.c_str(), &st) != 0)
+                die("cannot stat '" + src + "': " + strerror(errno));
+            make_dirs(dirname_of(dst));
+            if (S_ISLNK(st.st_mode)) {
+                std::string target = read_link_target(src);
+                if (symlink(target.c_str(), dst.c_str()) != 0)
+                    die("cannot create symlink '" + dst + "': " +
+                        strerror(errno));
+            } else if (S_ISREG(st.st_mode)) {
+                copy_file_bytes(src, dst);
+                if (chmod(dst.c_str(), (st.st_mode & 0111) ? 0755 : 0644) != 0)
+                    die("cannot set permissions on '" + dst + "': " +
+                        strerror(errno));
+            } else {
+                die("workdir: '" + rel +
+                    "' has unsupported file type; only regular files, "
+                    "symlinks and directories are supported");
+            }
+        } else {
+            *patch += vcs_emit_add_block(wid, src_root, rel);
+        }
+    }
+}
+
+// One re-emitted untracked add block for the harder report, reduced to its
+// header. merge_report_lines reads a block's paths and its header region
+// (block_is_pure_add/block_is_pure_delete scan header lines for the mode
+// marker, stopping at the first hunk — which a header-only block never
+// reaches) and nothing else, so the block is emitted header-only:
+// vcs_emit_add_block_header builds the two lines every pure-add block
+// begins with while reading no byte of any regular file (collection is
+// stat-only; binary-ness is a payload-region property, and the payload is
+// never built). A recovery over a checkout holding gigabytes of untracked
+// build output must not read — let alone re-encode as base64 — any of it
+// just to print "added:" lines. Consumers that need the full block (the
+// carry loop's applier-bound collision/blocked re-materialization) keep
+// vcs_emit_add_block.
+std::string emit_report_add_header(const std::string& wid,
+                                   const std::string& tree_root,
+                                   const std::string& rel)
+{
+    return vcs_emit_add_block_header(wid, tree_root, rel);
+}
+
 // Shared conflicted-merge core used by setup_conflicted (fresh conflict)
 // and setup_recover (journal-guided rerun after a crash). All inputs are
 // read-only until the write phase; `union_status` supplies the
@@ -3060,6 +3227,13 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
     std::string snap;
     std::string Etree;
     bool harder = false;
+    // Untracked adds the diff omits (see below), and the keep list the
+    // pending ops build (hoisted from the harder report at the end, which
+    // reads the same list): pending adds and rename destinations. It feeds
+    // the diff's add_keep so pending adds still ride in U_unc as real
+    // local changes.
+    std::vector<std::string> untracked_adds;
+    std::vector<std::string> harder_keep;
     if (have_workdir && harder_base != nullptr) {
         // harder_base is status- or journal-derived, so its archive may
         // have been deleted from git since the last setup: use the
@@ -3103,9 +3277,51 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
                 harder_base->origname, harder_base->name, harder_base->patch,
                 "embedded patch in '" + ctx.statusfile + "'");
         }
-        U_unc = diff_trees(Etree, actual_workdir, harder_base->name);
+        // add_keep is handed over only when it is non-empty: with no
+        // pending ops at all the old call site ran a plain diff with no
+        // keep filtering, and a null add_keep preserves that while the
+        // omit flag below still omits every pure add.
+        if (union_status != nullptr) {
+            for (const auto& a : union_status->added)
+                harder_keep.push_back(a);
+            for (const auto& rn : union_status->renamed)
+                harder_keep.push_back(rn.second);
+        }
+        // Uncommitted diff U_unc = workdir vs E. Note diff direction:
+        // diff_trees(base, workdir) so applying U_unc to a tree reproduces
+        // the workdir. Same stat-only treatment as setup_impl's user diff:
+        // pending adds (harder_keep) still ride in U_unc as real local
+        // changes; every UNTRACKED add is omitted — its content (gigabytes
+        // on a built checkout) never enters the patch — and is recorded in
+        // untracked_adds so the carry below can bring it in by copy.
+        // Rename blocks never degrade (the flag below): this path's
+        // historical plain diff kept every rename whole, and a degraded
+        // move would become a pure delete that the drop-deletes pass below
+        // then drops, losing the file.
+        {
+            VcsDiffOpts dopts;
+            dopts.add_keep = harder_keep.empty() ? nullptr : &harder_keep;
+            dopts.omit_untracked_add_blocks = true;
+            dopts.degrade_partially_covered_renames = false;
+            dopts.untracked_adds = &untracked_adds;
+            U_unc = vcs_diff_trees_ex(Etree, actual_workdir, harder_base->name,
+                                      dopts);
+        }
         // Same accidental-deletion rule as normal setup: files that vanished
-        // without an explicit rm/rename are restored, not deleted.
+        // without an explicit rm/rename are restored, not deleted — plus
+        // file/dir swap points, derived from the trees exactly like
+        // setup_impl's: the workdir replaced a tracked FILE with a directory
+        // holding an untracked file, or replaced a tracked DIRECTORY with an
+        // untracked file. The old plain diff kept both sides in U_unc and
+        // vcs_drop_deletes_not_in's swap exception (a delete whose path is
+        // prefix-related to another touched path) kept the delete so the
+        // merge could perform the swap — dropping it would strand the add
+        // behind an ENOTDIR failure. With the adds omitted from the patch
+        // the exception can no longer see them, so derive the same keep
+        // entries from the trees: the flipped Etree file at a prefix of an
+        // untracked add, or an untracked add sitting AT an Etree directory
+        // (the add is the flip point, and keep entries cover everything
+        // under them).
         {
             std::vector<std::string> keep;
             if (union_status != nullptr) {
@@ -3114,9 +3330,40 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
                 for (const auto& rn : union_status->renamed)
                     keep.push_back(rn.first);
             }
+            for (const std::string& rel : untracked_adds) {
+                struct stat st;
+                if (lstat(join_path(Etree, rel).c_str(), &st) == 0 &&
+                    S_ISDIR(st.st_mode)) {
+                    // Tracked directory replaced by an untracked file: every
+                    // file it held was deleted, and carrying the replacement
+                    // needs them gone (the merge's file/dir-swap branch does
+                    // the replace). rel itself in keep covers them all.
+                    keep.push_back(rel);
+                    continue;
+                }
+                // Tracked file (or symlink) replaced by a directory holding
+                // the untracked file: keep the delete of that flip point.
+                std::string p = rel;
+                for (;;) {
+                    size_t slash = p.rfind('/');
+                    if (slash == std::string::npos)
+                        break; // reached the root: no tracked file above
+                    p = p.substr(0, slash);
+                    if (lstat(join_path(Etree, p).c_str(), &st) != 0)
+                        continue; // untracked here too: the flip may sit higher
+                    if (!S_ISDIR(st.st_mode))
+                        keep.push_back(p);
+                    break; // tracked (dir or file): the flip point is settled
+                }
+            }
             U_unc = vcs_drop_deletes_not_in(U_unc, harder_base->name, keep);
         }
-        harder = !normalize_patch_text(U_unc).empty();
+        // A workdir holding ONLY untracked files must still take the harder
+        // path: U_unc is empty, but stage 2 plus the carry are what bring
+        // the untracked files into the new tree — dropping this would
+        // silently lose them.
+        harder = !normalize_patch_text(U_unc).empty() ||
+                 !untracked_adds.empty();
         if (harder) {
             snap = join_path(tS.path, "snap");
             copy_recursive(actual_workdir, snap);
@@ -3245,14 +3492,99 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
     std::vector<std::string> conflicts;
     merge_user_diff_onto(Btree, Ntree, Otree, Ntree, cur.name, local.name,
                          local.patch, ctx.pdir, ctx.filebase, &conflicts);
-    // Stage 2 (harder case): apply the uncommitted workdir-vs-base diff
-    // on top of the conflicted checkout.
+    // Stage 2 (harder case): carry the omitted untracked adds into the
+    // fresh tree (by copy, or re-materialized onto the stage-2 patch when
+    // the applier must see the block — see carry_untracked_adds; the kept
+    // deletes that prefix a carried add must run first, which the
+    // re-materialization arranges), then apply the rest of the uncommitted
+    // workdir-vs-base diff on top of the conflicted checkout. The carry
+    // feeds a copy of U_unc so the report below sees U_unc exactly as the
+    // diff produced it: untracked adds ride only through the report's own
+    // re-emission, never twice.
     if (harder) {
+        std::string stage2_patch = U_unc;
+        carry_untracked_adds(actual_workdir, Ntree, harder_base->name,
+                             untracked_adds,
+                             vcs_deleted_paths(U_unc, harder_base->name, ""),
+                             &stage2_patch);
         merge_user_diff_onto(Etree, Ntree, snap, Ntree, cur.name,
-                             harder_base->name, U_unc, ctx.pdir, ctx.filebase,
-                             &conflicts);
+                             harder_base->name, stage2_patch, ctx.pdir,
+                             ctx.filebase, &conflicts);
     }
     sort_unique(&conflicts);
+
+    // The harder report's blocks, computed here — before the write phase —
+    // because one ingredient still needs the ORIGINAL workdir: with no
+    // status file (journal recovery, or a conflicted setup that never made
+    // one) the report splices back the headers of the adds the diff omitted,
+    // and each header is re-emitted from that add's entry in the workdir
+    // (stat-only collection — no file bytes are read). Everything below
+    // this point consumes the workdir
+    // (reconcile_binaries, then remove_recursive of it and of the stale
+    // candidates, then move_path of the merged tree into place), so a splice
+    // built in the report section after the write phase would collect from a
+    // path that no longer exists — the merge completes and then dies
+    // "cannot stat" while trying to describe what it did. At this point
+    // actual_workdir is still intact and every splice input is final: U_unc,
+    // untracked_adds, and the omit guard are set by the harder diff above,
+    // harder by everything up through stage 2, and the guard (no status file
+    // and at least one omitted add) can no longer change. merge_report_lines
+    // touches no filesystem, so the report section below only renders these
+    // blocks.
+    std::vector<FileDiff> harder_ubs;
+    if (harder) {
+        if (union_status == nullptr && !untracked_adds.empty()) {
+            // The report blocks: U_unc's own — plus the re-emitted untracked
+            // add blocks spliced in at their diff-order positions. HEAD's
+            // plain-diff report named untracked riders as "added:" lines in
+            // patch order, and the report needs those blocks' headers, never
+            // their content: each re-emission is header-only
+            // (emit_report_add_header), so the
+            // spliced report costs a few hundred bytes per untracked file
+            // instead of its whole size (with a status file, keep =
+            // harder_keep skips the untracked adds and U_unc alone reports
+            // byte-identically — no splicing at all). Each block's sort key
+            // is its new path — the old path for a pure delete — which
+            // reproduces the diff engine's sort_key for every block shape
+            // (deletes key on the old path, everything else, renames
+            // included, on the new path); the keys are wid-stripped so
+            // U_unc's blocks compare against the carried rels on equal
+            // terms, and the sort therefore reproduces exactly the patch
+            // order the plain diff produced (keys are unique: an untracked
+            // rel can never equal a U_unc block's key, since that would make
+            // the same path both tracked and untracked in one diff).
+            std::vector<std::pair<std::string, FileDiff>> keyed;
+            for (FileDiff& b : split_file_diffs(U_unc)) {
+                keyed.push_back(
+                    {wid_rel(b.b_path.empty() ? b.a_path : b.b_path,
+                             harder_base->name),
+                     std::move(b)});
+            }
+            for (const std::string& rel : untracked_adds) {
+                std::vector<FileDiff> one = split_file_diffs(
+                    emit_report_add_header(harder_base->name, actual_workdir,
+                                           rel));
+                if (one.empty())
+                    die("internal: re-emitted add block for '" + rel +
+                        "' does not parse as a diff block");
+                keyed.push_back({rel, std::move(one.front())});
+            }
+            std::sort(keyed.begin(), keyed.end(),
+                      [](const std::pair<std::string, FileDiff>& x,
+                         const std::pair<std::string, FileDiff>& y) {
+                          return x.first < y.first;
+                      });
+            harder_ubs.reserve(keyed.size());
+            for (auto& kv : keyed)
+                harder_ubs.push_back(std::move(kv.second));
+        } else {
+            // No splicing: the blocks are U_unc's own, already in patch
+            // order (the diff engine sorts jobs by their sort key, and with
+            // no splice there is nothing to interleave, so the keyed re-sort
+            // this path used to run was an identity).
+            harder_ubs = split_file_diffs(U_unc);
+        }
+    }
 
     // Write phase: everything computed, now replace the checkout.
     //
@@ -3347,15 +3679,14 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
         split_file_diffs(local.patch), local.name, nullptr, sd.conflicts,
         union_status != nullptr ? &union_status->renamed : nullptr);
     if (harder) {
-        std::vector<std::string> harder_keep;
-        if (union_status != nullptr) {
-            for (const auto& a : union_status->added)
-                harder_keep.push_back(a);
-            for (const auto& rn : union_status->renamed)
-                harder_keep.push_back(rn.second);
-        }
+        // The blocks were computed before the write phase (see the
+        // harder_ubs construction above): with no status file they carry the
+        // re-emitted untracked add headers, which had to be read from the
+        // original workdir while it still existed. merge_report_lines only
+        // renders parsed blocks — no filesystem access — so the report can
+        // run safely now that the workdir is the merged tree.
         std::vector<std::string> more = merge_report_lines(
-            split_file_diffs(U_unc), harder_base->name,
+            harder_ubs, harder_base->name,
             union_status != nullptr ? &harder_keep : nullptr, sd.conflicts,
             union_status != nullptr ? &union_status->renamed : nullptr);
         // The two stages dedup only within themselves, and each names every
@@ -4254,48 +4585,118 @@ int setup_impl(const Ctx& ctx)
         actual_workdir = old_workdir;
         actual_wid = oldpf.name;
     }
-    std::string U = diff_trees(Etree, actual_workdir, oldpf.name);
+    // The keep list the pending ops build (hoisted from the classification
+    // below, which only reads the already-parsed status): pending adds and
+    // rename destinations. It feeds the diff's add_keep below so pending
+    // adds still ride in U as real local changes.
+    std::vector<std::string> add_keep;
+    for (const auto& a : old.added)
+        add_keep.push_back(a);
+    for (const auto& rn : old.renamed)
+        add_keep.push_back(rn.second);
+    // User diff U = workdir vs E. Note diff direction: diff_trees(base,
+    // workdir) so applying U to a fresh tree reproduces the workdir.
+    // Pending adds (add_keep) still ride in U as real local changes; every
+    // UNTRACKED add is omitted — its content (gigabytes on a built
+    // checkout) never enters the patch — and is recorded in
+    // untracked_adds so setup can count it and carry it by copy below.
+    // The emitted patch is exactly what the old plain diff produced minus
+    // the untracked add blocks. add_keep is handed over only when it is
+    // non-empty: with no pending ops at all the old call site ran a plain
+    // diff with no keep filtering, and a null add_keep preserves that
+    // while the omit flag still omits every pure add. Rename blocks never
+    // degrade either way (the flag below): setup's historical plain diff
+    // kept every rename whole — e.g. a tracked file deleted without
+    // `projeny rm` whose bytes reappear in an untracked file pairs as a
+    // rename that must survive — because a degraded move becomes a pure
+    // delete that the vcs_drop_deletes_not_in pass below then drops,
+    // losing the file.
+    std::vector<std::string> untracked_adds;
+    std::string U;
+    {
+        VcsDiffOpts dopts;
+        dopts.add_keep = add_keep.empty() ? nullptr : &add_keep;
+        dopts.omit_untracked_add_blocks = true;
+        // Setup's historical null-keep diff never degraded renames; the
+        // omit flag handles untracked adds instead.
+        dopts.degrade_partially_covered_renames = false;
+        dopts.untracked_adds = &untracked_adds;
+        U = vcs_diff_trees_ex(Etree, actual_workdir, oldpf.name, dopts);
+    }
     // Files that vanished from the workdir without an explicit `projeny rm`
     // (or rename source) are accidental loss — a deleted build artifact, a
     // make bug removing a file, a stray `rm` — not intended deletions. Drop
     // those delete blocks so setup restores the files to fresh-setup state
     // (tarball + patch) instead of deleting them from the new tree. Only
-    // pending removals and pending rename sources survive as deletions.
+    // pending removals and pending rename sources survive as deletions —
+    // plus file/dir swap points: the workdir replaced a tracked FILE with
+    // a directory holding an untracked file, or replaced a tracked
+    // DIRECTORY with an untracked file. The old plain diff kept both sides
+    // in U and vcs_drop_deletes_not_in's swap exception (a delete whose
+    // path is prefix-related to another touched path) kept the delete so
+    // the merge could perform the swap — dropping it would strand the add
+    // behind an ENOTDIR failure. With the adds omitted from the patch the
+    // exception can no longer see them, so derive the same keep entries
+    // from the trees: the flipped Etree file at a prefix of an untracked
+    // add, or an untracked add sitting AT an Etree directory (the add is
+    // the flip point, and keep entries cover everything under them).
     {
         std::vector<std::string> keep;
         for (const auto& r : old.removed)
             keep.push_back(r);
         for (const auto& rn : old.renamed)
             keep.push_back(rn.first);
+        for (const std::string& rel : untracked_adds) {
+            struct stat st;
+            if (lstat(join_path(Etree, rel).c_str(), &st) == 0 &&
+                S_ISDIR(st.st_mode)) {
+                // Tracked directory replaced by an untracked file: every
+                // file it held was deleted, and carrying the replacement
+                // needs them gone (the merge's file/dir-swap branch does
+                // the replace). rel itself in keep covers them all.
+                keep.push_back(rel);
+                continue;
+            }
+            // Tracked file (or symlink) replaced by a directory holding the
+            // untracked file: keep the delete of that flip point.
+            std::string p = rel;
+            for (;;) {
+                size_t slash = p.rfind('/');
+                if (slash == std::string::npos)
+                    break; // reached the root: no tracked file above
+                p = p.substr(0, slash);
+                if (lstat(join_path(Etree, p).c_str(), &st) != 0)
+                    continue; // untracked here too: the flip may sit higher
+                if (!S_ISDIR(st.st_mode))
+                    keep.push_back(p);
+                break; // tracked (dir or file): the flip point is settled
+            }
+        }
         U = vcs_drop_deletes_not_in(U, oldpf.name, keep);
     }
 
-    // Classify U's blocks: which are real local changes, and how many are
-    // just untracked files that will ride along. A pure addition whose path
-    // the pending ops never registered (never `projeny add`ed, not a rename
-    // destination) is untracked; everything else — a pending add, a
-    // deletion, a rename, a modification — is a real local change.
-    std::vector<std::string> add_keep;
-    for (const auto& a : old.added)
-        add_keep.push_back(a);
-    for (const auto& rn : old.renamed)
-        add_keep.push_back(rn.second);
+    // Classify U's blocks: every block left in U is a real local change —
+    // pending adds (covered by add_keep), deletions, renames, modifications
+    // — because the diff omitted the untracked adds entirely. Untracked
+    // files are counted from untracked_adds instead (the omitted set is
+    // exactly the set the old classification loop counted as untracked).
     std::vector<FileDiff> ubs = split_file_diffs(U);
-    size_t untracked = 0;
+    size_t untracked = untracked_adds.size();
     bool have_changes = false;
     for (const auto& b : ubs) {
-        if (block_is_pure_add(b) &&
-            !vcs_covers_keep_path(add_keep, wid_rel(b.b_path, oldpf.name))) {
-            ++untracked;
-            continue;
-        }
+        (void)b; // any block at all is a real local change
         have_changes = true;
         break;
     }
 
-    if (ubs.empty()) {
-        // No local changes at all (a pristine checkout of base+patch is
-        // empty against itself, whether or not the patch is empty): plain
+    if (ubs.empty() && untracked_adds.empty()) {
+        // No local changes at all — and no untracked files to carry. (A
+        // checkout holding only untracked files, e.g. pure build output,
+        // still has nothing to merge, but those files must be carried, so
+        // it takes the merge path below like today rather than the fresh
+        // setup that would replace the workdir and drop them.) A pristine
+        // checkout of base+patch is empty against itself, whether or not
+        // the patch is empty: plain
         // fresh setup from CURRENT .projeny. Keep pending add/rm/mv ops
         // (documented choice); previously recorded conflicts are unioned,
         // never silently dropped (like the conflicted-.projeny path
@@ -4418,6 +4819,36 @@ int setup_impl(const Ctx& ctx)
             cur.origname, cur.name, cur.patch,
             "patch in '" + ctx.projeny_arg + "'");
     }
+    // Kept deletes that prefix a carried add must run first — the delete
+    // expects the flip point to still be a file or already gone, never the
+    // directory a carry's make_dirs would create first. Upstream deleting
+    // the flip point is the sharp case: Ntree lacks the path, so the carry's
+    // blocked walk sees nothing in the way, and copying would make the kept
+    // delete fail on a directory (a spurious conflict where the plain diff
+    // that preceded the stat-only engine merged cleanly — it ran the delete
+    // before the add by patch order, "src/gen.c" sorting before
+    // "src/gen.c/inner.txt", and re-materializing the add reproduces that:
+    // the appended add block runs after every block already in U, so the
+    // kept delete precedes it exactly as it did). vcs_deleted_paths excludes
+    // rename blocks deliberately: a rename whose old path prefixes a
+    // carried rel is NOT blocked — the rename moves Ntree's file INTO the
+    // carried directory (the pre-carried dir is what the earlier-sorted add
+    // block created back then too), and when upstream deleted the source
+    // the rename fails on the missing source identically with or without
+    // the carry. treedir "" is right: U is projeny-generated, and the paths
+    // come back wid-stripped, exactly what the carry compares against.
+    std::vector<std::string> kept_deletes;
+    if (!untracked_adds.empty())
+        kept_deletes = vcs_deleted_paths(U, oldpf.name, "");
+    // Carry the omitted untracked adds into the fresh tree (by copy, or
+    // re-materialized onto U when the applier must see the block — see
+    // carry_untracked_adds). This runs after ubs was classified, so a
+    // collision never sets have_changes, matching the old code where a
+    // colliding add was a pure untracked add that the classification loop
+    // skipped. reconcile_binaries below then finds carried binaries already
+    // present in Ntree and skips them — no double work.
+    carry_untracked_adds(actual_workdir, Ntree, oldpf.name, untracked_adds,
+                         kept_deletes, &U);
     std::vector<std::string> conflicts;
     merge_user_diff_onto(Etree, Ntree, actual_workdir, Ntree, cur.name,
                          oldpf.name, U, ctx.pdir, ctx.filebase, &conflicts);
@@ -4833,6 +5264,11 @@ int cmd_commit(const std::string& projeny_arg)
     dopts.add_keep = &keep;
     dopts.frozen_mtimes = &frozen;
     dopts.frozen_attribute_blocks = true;
+    // The keep filter drops uncovered adds anyway, so the committed patch
+    // is byte-identical; the flag just stops the engine from reading and
+    // base64-encoding untracked files' content — which on a built checkout
+    // is gigabytes — before dropping it.
+    dopts.omit_untracked_add_blocks = true;
     std::string raw_patch = vcs_diff_trees_ex(base, workdir, cur.name, dopts);
     std::string new_patch = normalize_patch_text(raw_patch);
 
@@ -5944,10 +6380,20 @@ int cmd_rebase(const std::string& projeny_arg,
         if (built) {
             // Replay recorded pending ops onto the expected tree, then
             // require the workdir to match exactly: any other delta is
-            // uncommitted work.
+            // uncommitted work. Untracked adds are omitted from the diff
+            // (a built checkout's untracked junk makes this check read
+            // nothing and allocate nothing) and arrive as paths instead,
+            // so they count as a mismatch here exactly like the add blocks
+            // they used to be: the disjunction is equivalent to the old
+            // non-emptiness test, and only emptiness is consulted below.
             replay_pending_ops(st, workdir, expect, "check for uncommitted work");
-            std::string U = diff_trees(expect, workdir, cur.name);
-            if (!normalize_patch_text(U).empty()) {
+            std::vector<std::string> untracked_adds;
+            VcsDiffOpts dopts;
+            dopts.omit_untracked_add_blocks = true;
+            dopts.untracked_adds = &untracked_adds;
+            std::string U =
+                vcs_diff_trees_ex(expect, workdir, cur.name, dopts);
+            if (!normalize_patch_text(U).empty() || !untracked_adds.empty()) {
                 if (!cur.is_projeny_based()) {
                     // Archive- and URL-based projects keep the classic
                     // clean-tree law: their base bytes are frozen (the
@@ -6984,6 +7430,104 @@ struct LiveDiff {
     std::vector<std::string> modified, disappeared, untracked;
 };
 
+// One path's record for status's live diff, used for the expected tree and
+// the workdir alike. STAT-ONLY BY DESIGN: collect never reads file bytes,
+// so the maps hold only the trees' file LISTS — a few dozen bytes per path
+// (name, kind, exec bit, size, symlink target) no matter how many
+// gigabytes those files carry. Content is never stored: common-path
+// regular-file equality is decided afterwards by streaming both sides from
+// disk on demand (live_regulars_same below), and untracked and disappeared
+// paths are never read at all — they are classified purely from the two
+// path sets. Status only prints names and the erase-setup check phase only
+// asks whether the lists are empty, so no consumer ever needed the bytes.
+// Kind-2 entries (FIFO, socket, device, ...) are likewise recorded from
+// lstat alone: HEAD's collect also read nothing for them (its try-read was
+// gated on S_ISREG), so the verdict is unchanged — and the stat-only
+// design now makes that structural, with no read path a special file could
+// ever stall (the on-demand compare and its readability probe open with
+// O_NONBLOCK care; see live_regulars_same below).
+//
+//   kind 0 (regular): exec is the lstat execute bit HEAD compared, size is
+//     the collect-time st_size (used only by the unreadable-file
+//     conflation in live_regulars_same; no bytes are read).
+//   kind 1 (symlink): target is the readlink target (tiny, as always).
+//   kind 2 (other — FIFO, socket, device, ...): recorded without reading.
+struct Entry {
+    int kind = 0; // 0=regular, 1=symlink, 2=other
+    bool exec = false;   // regular: any lstat execute bit
+    uint64_t size = 0;   // regular: st_size at collect time
+    std::string target;  // symlink: readlink target
+};
+
+// Minimal readability probe for the unreadable-file conflation below: can
+// this path be opened for reading right now? It never reads, so it cannot
+// be stalled by a FIFO's data, and O_NONBLOCK keeps even a raced-in FIFO's
+// open from blocking (a non-regular side is classified as an ordinary
+// difference by try_file_contents_differ before any probe could run
+// anyway). "Openable" is exactly the part of the old try_read_file_bytes'
+// success that the conflation table needs; EACCES on a chmod-000 file is
+// the expected outcome here, not an error.
+bool regular_file_openable(const std::string& path)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    close(fd);
+    return true;
+}
+
+// Content equality for a pair of kind-0 (regular) entries at the same
+// relative path; afull/bfull are the two sides' full paths. Streams both
+// files from disk in chunks (never loading either into memory), so the
+// verdict costs no RAM for files of any size. Besides being flat, this
+// must reproduce HEAD's verdict table EXACTLY, including the
+// unreadable-file conflation HEAD's collect had: it read each side with
+// try_read_file_bytes, so a side that could not be read held content ""
+// exactly like a readable EMPTY file — and status has always been SILENT
+// about that. This is deliberately NOT the diff engine's collect, which
+// dies on unreadable files; status never died here and parity keeps it
+// silent (documented asymmetry). The table, with U = unreadable side (an
+// I/O error on open or read) and Rn = readable with n bytes:
+//
+//   Rn vs Rm   -> byte equality (size short-circuit first, then stream)
+//   U  vs U    -> same                        (HEAD: "" == "")
+//   U  vs R0   -> same                        (HEAD: "" == "")
+//   U  vs Rn>0 -> different                   (HEAD: "" != bytes)
+//
+// try_file_contents_differ reports one io_error flag for both sides, and
+// its size short-circuit can report plain "differs" for two UNREADABLE
+// files of different sizes (where HEAD compared "" with ""), so whenever
+// the compare reports an I/O error OR a difference, this re-probes each
+// side's readability and applies the table; the probe results are also
+// what distinguishes "both sides errored" from "one side errored". When
+// both sides probe openable but an I/O error was still reported (a mid-
+// stream read() failure — EIO-class, exotic), HEAD's try-read would have
+// conflated the read-failing side to "" as well; which side failed is
+// unknowable here, so the verdict falls back to "same iff either stored
+// size is 0", which matches HEAD for every single-sided read failure.
+// The probes and the fallback only run for pairs that already look
+// errored or different, so the common clean case pays nothing beyond the
+// streamed compare.
+bool live_regulars_same(const Entry& a, const std::string& afull,
+                        const Entry& b, const std::string& bfull)
+{
+    bool io_error = false;
+    bool differ = try_file_contents_differ(afull, bfull, &io_error);
+    if (!io_error && !differ)
+        return true; // byte-identical: the common clean-checkout case
+    bool a_open = regular_file_openable(afull);
+    bool b_open = regular_file_openable(bfull);
+    if (!a_open && !b_open)
+        return true; // U vs U: HEAD compared "" with ""
+    if (!a_open)
+        return b.size == 0; // U vs Rn: same iff the readable side is empty
+    if (!b_open)
+        return a.size == 0;
+    if (io_error)
+        return a.size == 0 || b.size == 0; // read() failed on one side
+    return !differ; // both readable, genuinely different bytes
+}
+
 LiveDiff compute_live_diff(const std::string& pdir, const StatusData& st,
                            const ProjenyFile& emb,
                            const std::string& workdir,
@@ -7164,11 +7708,6 @@ LiveDiff compute_live_diff(const std::string& pdir, const StatusData& st,
                                           "'");
     }
 
-    struct Entry {
-        int kind = 0; // 0=regular, 1=symlink, 2=other
-        std::string content; // regular: bytes; symlink: target
-        bool exec = false;
-    };
     std::function<void(const std::string&, const std::string&,
                        std::map<std::string, Entry>&)>
         collect = [&](const std::string& root, const std::string& rel,
@@ -7192,13 +7731,13 @@ LiveDiff compute_live_diff(const std::string& pdir, const StatusData& st,
             Entry e;
             if (S_ISLNK(lst.st_mode)) {
                 e.kind = 1;
-                e.content = read_link_target(full);
+                e.target = read_link_target(full);
             } else if (S_ISREG(lst.st_mode)) {
+                // Stat only — never read (see Entry above): the byte
+                // comparison happens on demand in live_regulars_same.
                 e.kind = 0;
                 e.exec = (lst.st_mode & 0111) != 0;
-                std::string data;
-                if (try_read_file_bytes(full, &data))
-                    e.content = data;
+                e.size = (uint64_t)lst.st_size;
             } else {
                 e.kind = 2;
             }
@@ -7235,8 +7774,27 @@ LiveDiff compute_live_diff(const std::string& pdir, const StatusData& st,
         } else {
             const Entry& a = kv.second;
             const Entry& b = it->second;
-            bool same = (a.kind == b.kind && a.content == b.content &&
-                         a.exec == b.exec);
+            // Same verdict shape as HEAD: kind, then exec, then content.
+            // Content by kind: regulars stream from disk on demand
+            // (live_regulars_same — nothing was read at collect time),
+            // symlinks compare the recorded targets, and kind-2 entries
+            // recorded no content on either side — HEAD compared "" with
+            // "" there, i.e. always equal.
+            bool same;
+            if (a.kind != b.kind)
+                same = false;
+            else if (a.kind == 0)
+                same =
+                    a.exec == b.exec &&
+                    live_regulars_same(
+                        a, kv.first.empty() ? Etree
+                                            : join_path(Etree, kv.first),
+                        b, it->first.empty() ? workdir
+                                             : join_path(workdir, it->first));
+            else if (a.kind == 1)
+                same = a.exec == b.exec && a.target == b.target;
+            else
+                same = a.exec == b.exec;
             if (!same && !covered_by(rm_cover, kv.first))
                 live.modified.push_back(kv.first);
         }
@@ -7435,6 +7993,9 @@ int cmd_diff_projeny(const std::string& projeny_arg)
     dopts.delete_keep = &del_keep;
     dopts.disappeared = &disappeared;
     dopts.frozen_mtimes = &frozen;
+    // The printed uncommitted diff already excluded untracked adds via the
+    // keep filter; byte-identical output, no untracked content read.
+    dopts.omit_untracked_add_blocks = true;
     std::string raw = vcs_diff_trees_ex(Etree, workdir, cur.name, dopts);
 
     // Files that vanished without `projeny rm` are unregistered deletions:

@@ -104,6 +104,19 @@ struct VcsDiffOpts {
     // directory is therefore unregistered — warned and left out — like a
     // plain rm anywhere else.
     const std::vector<std::string>* delete_keep = nullptr;
+    // When true (the default), the keep filter degrades rename blocks the
+    // way `add_keep`/`delete_keep` describe above: one covered side
+    // renders as that side's pure delete/add, neither side drops the
+    // block — what commit needs, since an untracked side must never enter
+    // the stored patch, and a degraded block carries no trace of the
+    // uncovered side. A caller that must see renames whole regardless of
+    // keep coverage — setup, whose historical plain diff ran with null
+    // keeps and never filtered — sets this false: every rename block then
+    // stands as a rename (matching a null-keep diff for rename blocks),
+    // while unpaired adds still obey `add_keep` and
+    // `omit_untracked_add_blocks`. Only meaningful when a keep list is
+    // non-null: with both null the filter does not run at all.
+    bool degrade_partially_covered_renames = true;
     // Filled (sorted, uniqued) with the base-tree file paths missing from
     // the workdir and not covered by `delete_keep`: files that vanished
     // locally without `projeny rm`. Computed from the trees themselves, so
@@ -130,6 +143,45 @@ struct VcsDiffOpts {
     // frozen project still diffs empty (a frozen mtime is not a local
     // change) and only modified frozen files carry the header there.
     bool frozen_attribute_blocks = false;
+    // When true, pure-add blocks that the keep filtering would drop are
+    // never emitted at all, and the omitted files' content is never read:
+    // the engine diffs from stat data and loads content only for blocks it
+    // actually emits (an omitted add costs one lstat plus one open probe,
+    // never one read). Which
+    // adds are omitted depends on `add_keep`: when it is non-null, exactly
+    // the adds the keep filter would drop (the uncovered ones) are omitted,
+    // so the returned patch is byte-identical to this flag being false —
+    // the later filter's add-drop branch merely finds nothing left to drop;
+    // when `add_keep` is null, EVERY pure-add block is omitted, and a caller
+    // that only asks whether the diff holds anything (rebase's
+    // uncommitted-work check) must then consult `untracked_adds`, because
+    // the patch alone no longer answers that. Rename blocks that the keep
+    // filter degrades to a pure add are NOT affected: they are not
+    // pure-add blocks, so they are loaded and emitted as before, and the
+    // flag cannot make the keep filter's own decision — the filter runs
+    // exactly as it does without the flag. The escape-symlink refusal for
+    // an unpaired add fires BEFORE the omit decision, exactly like the
+    // unflagged diff (where emission — and its refusal — precede the keep
+    // filter), so an untracked escape symlink dies at diff time either way.
+    // The probe is the other thing the flag adds: before any add block is
+    // emitted, every add the omit branch will skip gets one open() on its
+    // file (no reads), so an unreadable REGULAR file still dies at diff
+    // time with read_file_bytes' message instead of silently vanishing
+    // from the diff — HEAD's plain diff read every file at collect time
+    // and died loudly there regardless of caller, and omitting the block
+    // must not turn that loud error into a silent pass. Symlinks and
+    // directories are not probed (HEAD never opened those), and adds that
+    // will be emitted — or that a rename consumed — need no probe either:
+    // their own content loads die identically.
+    bool omit_untracked_add_blocks = false;
+    // Filled (sorted, uniqued before return, like `disappeared`) with the
+    // workdir-relative new paths of the pure-add blocks omitted through
+    // `omit_untracked_add_blocks`. Null: not collected. Only meaningful
+    // together with that flag (nothing is omitted without it). Collected
+    // from the pairing decision itself (the adds the engine chose not to
+    // emit), so it answers for every untracked add regardless of how large
+    // its content is — the content is never read for an omitted add.
+    std::vector<std::string>* untracked_adds = nullptr;
 };
 
 // vcs_diff_trees with pending-op awareness (see VcsDiffOpts): forced
@@ -404,3 +456,43 @@ std::map<std::string, uint64_t> vcs_frozen_mtimes(const std::string& patch,
 // patch text (callers normalize it like any other generated patch).
 std::string vcs_set_frozen_mtimes(const std::string& patch, const std::string& wid,
                                   const std::map<std::string, uint64_t>& frozen);
+
+// Emit the single pure-add block for `rel` (a workdir-relative regular file
+// or symlink under `tree_root`) exactly as vcs_diff_trees_ex emits an
+// unpaired add: same labels, mode line, and content encoding. Used by setup
+// to re-materialize an add block for an untracked file that collides with a
+// file the new setup provides — a collision must reach the applier so it
+// still skips (identical bytes), repairs the mode, or conflicts (divergent
+// bytes) exactly as it did when the block rode inside the user diff. Dies
+// on the same conditions the diff's add emission dies (escaping symlink
+// target, unsupported file type).
+std::string vcs_emit_add_block(const std::string& wid, const std::string& tree_root,
+                               const std::string& rel);
+
+// Emit just the HEADER of the pure-add block for `rel` (a workdir-relative
+// regular file or symlink under `tree_root`) — exactly the two lines
+// vcs_emit_add_block begins one with, the `diff --git` line (both labels
+// name the live path, like git) plus the `new file mode` line — WITHOUT
+// ever building the block's content region. Collection is stat-only: no
+// byte of any regular file is read (not even a binary probe, since
+// binary-ness only decides the payload region, which is never built), and
+// a symlink reads only its link target. The same escape-symlink refusal
+// vcs_emit_add_block dies with fires here too — belt and braces, since the
+// diff that omitted the add already refused escape links before omitting.
+// This is the report-sufficient prefix for every add shape: the harder
+// setup report's consumer reads a block's paths and its header region only
+// (block_is_pure_add scans header lines for "new file mode " and
+// parse_diff_git_line needs only the "diff --git" line), while the payload
+// region (---/+++/hunks for text, "GIT binary patch" plus the base64
+// literal for binary) is what costs the read. For binary adds the report's
+// old truncation already stopped AT the "GIT binary patch" line, and for
+// empty files the full emitter itself stops after the mode line, so these
+// two lines carry everything the report needs for text, binary, empty, and
+// symlink adds. HEADER-ONLY by contract: consumers that apply blocks (the
+// carry loop's collision/blocked re-materialization, which feeds the
+// applier) must keep using vcs_emit_add_block, whose full block reaches
+// the applier. Dies on the same conditions vcs_emit_add_block dies
+// (escaping symlink target, unsupported file type).
+std::string vcs_emit_add_block_header(const std::string& wid,
+                                      const std::string& tree_root,
+                                      const std::string& rel);
