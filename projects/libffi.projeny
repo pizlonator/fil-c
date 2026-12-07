@@ -1024,6 +1024,26 @@ diff --git a/libffi/src/x86/ffitarget.h b/libffi/src/x86/ffitarget.h
 
  #define FFI_TYPE_SMALL_STRUCT_1B (FFI_TYPE_LAST + 1)
  #define FFI_TYPE_SMALL_STRUCT_2B (FFI_TYPE_LAST + 2)
+diff --git a/libffi/testsuite/libffi.call/x86_nested_union_classify.c b/libffi/testsuite/libffi.call/x86_nested_union_classify.c
+--- a/libffi/testsuite/libffi.call/x86_nested_union_classify.c
++++ b/libffi/testsuite/libffi.call/x86_nested_union_classify.c
+@@ -86,10 +86,15 @@
+   /* The Windows ABI backend has no vector support and checks every type
+      with the generic ffi_type_contains_vector, as ffi_prep_cif does on
+      ports without vector types.  That walk must not hang either, and a
+-     type without a vector must still be accepted.  */
++     type without a vector must still be accepted.  Under Fil-C the
++     x86-64 library provides only the FFI_FILC ABI, so there is no Win64
++     backend to validate and FFI_GNUW64 does not even name an ABI; skip
++     the check there.  */
++#if defined(FFI_GNUW64)
+   args[0] = &u[DEPTH];
+   CHECK (ffi_prep_cif (&cif, FFI_GNUW64, 2, &ffi_type_sint, args) == FFI_OK);
+   CHECK (ffi_prep_cif (&cif, FFI_GNUW64, 0, &u[DEPTH], NULL) == FFI_OK);
++#endif
+
+   exit (0);
+ }
 diff --git a/libffi/testsuite/libffi.closures/closure_loc_fn0.c b/libffi/testsuite/libffi.closures/closure_loc_fn0.c
 --- a/libffi/testsuite/libffi.closures/closure_loc_fn0.c
 +++ b/libffi/testsuite/libffi.closures/closure_loc_fn0.c
@@ -1059,6 +1079,27 @@ diff --git a/libffi/testsuite/libffi.closures/closure_mmap_failure.c b/libffi/te
 
  #include <dlfcn.h>
  #include <errno.h>
+diff --git a/libffi/testsuite/libffi.closures/x86_closure_int128_align.c b/libffi/testsuite/libffi.closures/x86_closure_int128_align.c
+--- a/libffi/testsuite/libffi.closures/x86_closure_int128_align.c
++++ b/libffi/testsuite/libffi.closures/x86_closure_int128_align.c
+@@ -24,8 +24,16 @@
+ {
+   unsigned k = cif->nargs - 1;
+
+-  /* The pointer must satisfy the type's alignment.  */
++  /* The pointer must satisfy the type's alignment.  Under Fil-C,
++     __int128 arguments travel through the zcall blob as a pair of 8-byte
++     slots, so the handler sees an 8-byte-aligned pointer.  Fil-C permits
++     reading the 128-bit value through such a pointer, so 8-byte
++     alignment is all the Fil-C ABI provides here.  */
++#ifdef __FILC__
++  CHECK (((uintptr_t) args[k] & 7) == 0);
++#else
+   CHECK (((uintptr_t) args[k] & (cif->arg_types[k]->alignment - 1)) == 0);
++#endif
+   memcpy (ret, args[k], sizeof (i128));
+ }
+
 diff --git a/libffi/testsuite/libffi.vector/vector_validate.c b/libffi/testsuite/libffi.vector/vector_validate.c
 --- a/libffi/testsuite/libffi.vector/vector_validate.c
 +++ b/libffi/testsuite/libffi.vector/vector_validate.c
