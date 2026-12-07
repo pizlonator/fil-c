@@ -998,13 +998,61 @@ function M.make(ctx)
 			if scale and scale > 1 then build.withShift(idxOp, "lsl", math.floor(math.log(scale) / math.log(2))) end
 			emit(build.insn("add", { rt(dst), rt(base), idxOp }, { defs = {dst}, uses = {base, idx} }))
 		elseif off and off ~= 0 then
-			local op = off > 0 and "add" or "sub"
-			emit(build.insn(op, { rt(dst), rt(base), build.imm(math.abs(off)) }, { defs = {dst}, uses = {base} }))
+			cg.addSubImmWidened(off > 0 and "add" or "sub", dst, base, math.abs(off),
+				{ defs = {dst}, uses = {base} })
 		else
 			cg.move(dst, base)
 		end
 	end
-	function cg.addImm(dst, src, imm) emit(build.insn("add", { rt(dst), rt(src), build.imm(imm) }, { defs = {dst}, uses = {src} })) end
+	-- dst = src ± imm for an arbitrary signed immediate: `add/sub xD, xS, #imm`
+	-- takes imm12 (0..4095, optionally `lsl #12`), which the assembler folds
+	-- further — the negative spellings assemble as the flipped op (`add x0, x1,
+	-- #-8` encodes `sub x0, x1, #8`) and 4096-multiples as the shifted form
+	-- (`add x0, x1, #4096` encodes `add x0, x1, #1, lsl #12`) — but it cannot
+	-- split anything past that. The bounds-check address for a far memory operand
+	-- needs the split: `ldr q0, [x1, #4112]` (issue #389; wolfSSL's ML-DSA NEON
+	-- matrix-vector multiply hits 508 such loads) is a valid scaled q access
+	-- (offsets go to 4095*16 = 65520), yet the check address `add x0, x4, #4112`
+	-- fits neither imm12 form, so the rewritten file failed to assemble. Split
+	-- the same way the frame prologue (arm64_render's emitAddSub) and
+	-- cmpImmBranchWidened split their own immediates — the shifted-high op into
+	-- dst, then the low op on top:
+	--   effOp dst, src, #(m >> 12), lsl #12
+	--   effOp dst, dst, #(m & 4095)
+	-- where m = |imm| and effOp is add/sub per the direction src ± m (a `sub`
+	-- with a negative immediate, for instance, adds). In the split regime both
+	-- addends are non-zero and individually encodable, so two ops always suffice
+	-- for m <= 4095*4096 + 4095; the farthest offset a valid arm64 memory operand
+	-- can express is the 65520 scaled-q ceiling, deep inside that. Anything
+	-- beyond fails closed (no add/sub immediate sequence can express it — and an
+	-- instruction whose check address cannot be materialized could not have
+	-- encoded the offset itself). Everything the assembler already accepts emits
+	-- VERBATIM as the single `op dst, src, #imm` the caller would have emitted
+	-- before this helper existed, so output is byte-identical for every offset
+	-- that used to assemble.
+	function cg.addSubImmWidened(op, dst, src, imm, opts, stmt)
+		imm = math.floor(tonumber(imm)
+			or err.plain("internal error: bad add/sub immediate " .. tostring(imm)))
+		local m = math.abs(imm)
+		if m <= 4095 or (m % 4096 == 0 and math.floor(m / 4096) <= 4095) then
+			emit(build.insn(op, { rt(dst), rt(src), build.imm(imm) }, opts))
+		elseif m <= 4095 * 4096 + 4095 then
+			local effOp = ((op == "add") == (imm >= 0)) and "add" or "sub"
+			emit(build.insn(effOp, { rt(dst), rt(src),
+				build.withShift(build.imm(math.floor(m / 4096)), "lsl", 12) }, opts))
+			emit(build.insn(effOp, { rt(dst), rt(dst), build.imm(m % 4096) },
+				{ defs = opts.defs, uses = { dst } }))
+		elseif stmt then
+			err.at(stmt, "memory operand offset " .. tostring(imm)
+				.. " is too far for any add/sub immediate sequence: " .. (stmt.raw or "?"))
+		else
+			err.plain("internal error: add/sub immediate " .. tostring(imm)
+				.. " does not fit the add/sub immediate encodings")
+		end
+	end
+	function cg.addImm(dst, src, imm)
+		cg.addSubImmWidened("add", dst, src, imm, { defs = {dst}, uses = {src} })
+	end
 	-- RDVL X8, #mult (SVE): the runtime SVE vector length in bytes, times mult,
 	-- into the dedicated scratch register x8 (never a web home, so the raw word's
 	-- fixed Rd=8 always matches where regalloc keeps the value). Encoding
@@ -1020,7 +1068,9 @@ function M.make(ctx)
 				defs = { t } }))
 		return t
 	end
-	function cg.subImm(dst, src, imm) emit(build.insn("sub", { rt(dst), rt(src), build.imm(imm) }, { defs = {dst}, uses = {src} })) end
+	function cg.subImm(dst, src, imm)
+		cg.addSubImmWidened("sub", dst, src, imm, { defs = {dst}, uses = {src} })
+	end
 	function cg.subReg(dst, a, b) emit(build.insn("sub", { rt(dst), rt(a), rt(b) }, { defs = {dst}, uses = {a, b} })) end
 	function cg.addReg(dst, a, b) emit(build.insn("add", { rt(dst), rt(a), rt(b) }, { defs = {dst}, uses = {a, b} })) end
 	function cg.andReg(dst, a, b) emit(build.insn("and", { rt(dst), rt(a), rt(b) }, { defs = {dst}, uses = {a, b} })) end
@@ -1308,8 +1358,12 @@ function M.make(ctx)
 			local off = mem.index.value or tonumber(mem.index.text) or 0
 			if off ~= 0 then
 				effTemp = allocTemp({ role = "eff" })
-				local op = off > 0 and "add" or "sub"
-				emit(build.insn(op, { rt(effTemp), rt(baseTemp), build.imm(math.abs(off)) }, { defs = {effTemp}, uses = {baseTemp} }))
+				-- The bounds-check address must mirror the memory operand's offset,
+				-- which the scaled load/store forms scale far past imm12 (q: up to
+				-- 65520) — addSubImmWidened splits the materialization so the
+				-- rewritten file assembles (issue #389).
+				cg.addSubImmWidened(off > 0 and "add" or "sub", effTemp, baseTemp, math.abs(off),
+					{ defs = {effTemp}, uses = {baseTemp} }, node.stmt)
 			end
 		elseif indexTemp then
 			effTemp = allocTemp({ role = "eff" })

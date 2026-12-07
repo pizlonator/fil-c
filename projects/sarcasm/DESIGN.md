@@ -3501,6 +3501,28 @@ tests):
   `add x29, sp, #imm` establishment overrides it. The proven shapes
   (`sarcasm-fp-pop-arm`) all `ret` right after the pop and are unaffected.
 
+- **Split check-address immediates for far memory operands** (`cg.addSubImmWidened`,
+  issue #389): the bounds-check address for a memory operand with an immediate
+  offset (`cg.computeAddr`'s imm-index branch, and the other arm64
+  add/sub-immediate emitters `cg.addImm`/`cg.subImm`/`cg.effAddr`) used to emit a
+  single `add/sub xD, xS, #imm`, but imm12 only holds 0..4095 (optionally
+  `lsl #12`), while the SCALED load/store forms reach far past that — `ldr q0,
+  [x1, #4112]` is valid (byte offsets to 4095*16 = 65520), so the rewritten file
+  failed to assemble with "immediate out of range" (wolfSSL's ML-DSA NEON
+  matrix-vector multiply: 508 such loads). The emitter now splits the same way
+  the frame prologue (`emitAddSub`) and `cmpImmBranchWidened` split their own
+  immediates: `add xD, xB, #(off >> 12), lsl #12` + `add xD, xD, #(off & 4095)`.
+  Everything the assembler already encodes emits verbatim (single op, unchanged
+  text — the negative spellings assemble as the flipped op and 4096-multiples
+  ride the `lsl #12` fold), so pre-existing output is byte-identical; offsets
+  past the two-op split ceiling (4095*4096 + 4095) fail closed (no valid arm64
+  memory operand expresses them). Pinned by `sarcasm-faroff-arm` (the issue's
+  exact repro shape, the q/d/w scaled ceilings 65520/32760/16380, the 4095/4096
+  imm12 boundary, the unscaled negative form, a far store — all runtime
+  verified) and `sarcasm-faroff-oob-arm` (the far-offset check traps on an
+  object ending exactly at base+4112, pinning that the check address carries
+  the FULL split offset).
+
 ### Verification status (arm64)
 
 - `filc/run-tests -f sarcasm` — SUCCESS (the whole suite; the arm64 corpus is
