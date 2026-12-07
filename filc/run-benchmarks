@@ -44,8 +44,8 @@ $hasAVX512 = $?.exitstatus == 0
 
 # The fannkuch-redux, n-body, and spectralnorm benchmarks use x86_64 SIMD
 # intrinsics, so the filc/benchmarks Makefile only builds them on x86_64.
-# Mirror that here so that we only run benchmarks that were built.
-$hasX86SIMD = `uname -m`.chomp == "x86_64"
+# Also, jsc is only built on X86_64 for now.
+$hasX86 = `uname -m`.chomp == "x86_64"
 
 GetoptLong.new(
     [ '--repeat', '-r', GetoptLong::REQUIRED_ARGUMENT ],
@@ -75,7 +75,7 @@ GetoptLong.new(
     end
 }
 
-if $hasX86SIMD
+if $hasX86
     $benchmarkName += "-X86_64"
 end
 if $hasAVX512
@@ -381,10 +381,12 @@ $benchmarks << Benchmark.new(
     "benchmarkData/richards.js",
     [])
 
-$benchmarks << Benchmark.new(
-    "bin/jsc",
-    "benchmarkData/richards.js",
-    [])
+if $hasX86
+    $benchmarks << Benchmark.new(
+        "bin/jsc",
+        "benchmarkData/richards.js",
+        [])
+end
 
 $benchmarks << Benchmark.new(
     "bin/bzip3",
@@ -405,7 +407,7 @@ $benchmarks << Benchmark.new(
     "20",
     [])
 
-if $hasX86SIMD
+if $hasX86
     $benchmarks << Benchmark.new(
         "benchmarks/fannkuch-redux",
         "12",
@@ -417,7 +419,7 @@ $benchmarks << Benchmark.new(
     "11",
     [])
 
-if $hasX86SIMD
+if $hasX86
     $benchmarks << Benchmark.new(
         "benchmarks/n-body",
         "10000000",
@@ -429,7 +431,7 @@ $benchmarks << Benchmark.new(
     "10000000",
     [])
 
-if $hasX86SIMD
+if $hasX86
     $benchmarks << Benchmark.new(
         "benchmarks/spectralnorm",
         "3000",
