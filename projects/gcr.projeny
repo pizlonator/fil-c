@@ -4,6 +4,40 @@ Origname: gcr-4.3.0
 Name: gcr
 
     gcr 4.3.0 (GCR, cryptographic UI + certificate widgets; gcr-4 API needed by gnome-shell 46). Newest stable 4.3.x line at GNOME 46 time (4.3.90+/4.4 are GNOME 47 dev releases).
+diff --git a/gcr/egg/meson.build b/gcr/egg/meson.build
+--- a/gcr/egg/meson.build
++++ b/gcr/egg/meson.build
+@@ -40,6 +40,30 @@
+   libegg_sources,
+   dependencies: libegg_deps,
+   include_directories: config_h_dir,
++  # Fil-C: the egg code must stay library-private.  Upstream achieves that
++  # with the "local: *" catch-all in libgck.map/libgcr.map, which hides the
++  # egg_* symbols (they match no gck_*/SECMEM_* global pattern).  The Fil-C
++  # pizlonated build re-exports everything through the pizlonated* wildcard
++  # (needed so consumers can dlsym the pizlonated_ aliases of the real public
++  # API), which accidentally re-exports pizlonated_egg_* too.  Multiple
++  # libraries (libgck-2, libgcr-4, and also libsecret-1) then all define the
++  # same egg symbols, and under the Fil-C toolchain some intra-library egg
++  # call sites bind directly to the local copy while others go through the
++  # PLT and get interposed by the first-loaded library's copy.  Each copy
++  # keeps its own static all_blocks list, so a buffer allocated from one
++  # copy's secure pool gets freed by another copy's egg_secure_free_full,
++  # which does not know the block: the g_realloc(p, 0) "free" fallback then
++  # runs on a pointer inside another copy's mmap'd block and Fil-C refuses to
++  # free an mmap object (epiphany's save-password popup: egg_hkdf_perform
++  # allocating and freeing inside libsecret while libgck-2.so.2 won the
++  # interposition).  Hiding the egg symbols here restores upstream's intended
++  # visibility: every library's egg code binds internally and allocates and
++  # frees consistently within its own secure pool.  Nothing outside these
++  # libraries references egg_* (checked: no undefined egg_* symbol anywhere
++  # in the installed tree), and the SECMEM_* globals deliberately stay
++  # exported (gcr-4's libgcr-4 resolves them from libgck-2, per upstream
++  # design).
++  c_args: ['-fvisibility=hidden'],
+ )
+
+ libegg_dep = declare_dependency(
 diff --git a/gcr/gck/libgck.map b/gcr/gck/libgck.map
 --- a/gcr/gck/libgck.map
 +++ b/gcr/gck/libgck.map
