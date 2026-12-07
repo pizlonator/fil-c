@@ -47,7 +47,8 @@ mkdir -p openssl-build
 ../filc/projeny extract zunsafe-openssl4.projeny openssl-build/extracted-source
 cd openssl-build/extracted-source
 OPENSSL_ARGS="zlib"
-CC="$PWD/../../../build/bin/clang -g -O2 -yolo-assembler" ./Configure \
+FILC_CC="$PWD/../../../build/bin/clang -g -O2 -yolo-assembler"
+CC="$FILC_CC" ./Configure \
     $OPENSSL_ARGS --prefix=$PWD/../../../pizfix --libdir=lib
 make -j $NCPU
 
@@ -57,9 +58,17 @@ make -j $NCPU
 # Retry the suite once if it fails: 70-test_quic_radix.t (check_pc_flood) has a flaky
 # wall-clock timeout ("timed out while executing op 33" in test/radix/terp.c) when the
 # whole suite runs with full parallelism; it passes reliably on a re-run.
+#
+# The test suite runs with the Fil-C compiler exported as CC. The
+# 94-test_cmake_config.t recipe builds its consumer project with cmake, which
+# picks its C compiler from the CC environment variable on first configure. A
+# Fil-C-built libcrypto.so/libssl.so only export pizlonated_-prefixed symbols,
+# so a host-compiler consumer link fails with undefined references. Building
+# the consumer project with the Fil-C compiler keeps the test exercising the
+# exported cmake config, which is how any Fil-C downstream would consume it.
 if test -e ../../../pizfix/lib/libc.so.6666
 then
-    HARNESS_JOBS=$NCPU make test || HARNESS_JOBS=$NCPU make test
+    CC="$FILC_CC" HARNESS_JOBS=$NCPU make test || CC="$FILC_CC" HARNESS_JOBS=$NCPU make test
 fi
 
 make -j $NCPU install_sw

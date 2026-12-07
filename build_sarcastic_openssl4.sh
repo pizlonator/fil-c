@@ -78,7 +78,8 @@ fi
 # `#!' comments that x86_64-xlate.pl just carries through.
 export SARCASM=1
 
-CC="$PWD/../../build/bin/clang -g -O2" ./Configure \
+FILC_CC="$PWD/../../build/bin/clang -g -O2"
+CC="$FILC_CC" ./Configure \
     zlib --prefix=$PWD/../../pizfix --libdir=lib
 make -j $NCPU
 
@@ -91,10 +92,17 @@ make -j $NCPU
 # "shutdown time exceeded 5sec" at test/quic_multistream_test.c:1257 in
 # script 88 op 17; 70-test_quic_radix.t has a similar wall-clock flake in
 # test/radix/terp.c). They pass reliably on a re-run.
+#
+# The test suite runs with the Fil-C compiler exported as CC for the same
+# reason as build_zunsafe_openssl4.sh: 94-test_cmake_config.t builds its
+# consumer project with cmake, which picks its C compiler from the CC
+# environment variable, and the Fil-C-built libcrypto.so/libssl.so only
+# export pizlonated_-prefixed symbols, so a host-compiler consumer link
+# fails with undefined references.
 PIZFIX_LIB=../../pizfix/lib
 if test -e "$PIZFIX_LIB/libc.so.6666"
 then
-    HARNESS_JOBS=${HARNESS_JOBS:-$NCPU} make test || HARNESS_JOBS=${HARNESS_JOBS:-$NCPU} make test
+    CC="$FILC_CC" HARNESS_JOBS=${HARNESS_JOBS:-$NCPU} make test || CC="$FILC_CC" HARNESS_JOBS=${HARNESS_JOBS:-$NCPU} make test
 
     # Algorithm-level evp gate over the two assembly-dispatched recipes, with
     # FORCED OPENSSL_armcap values. This makes the round-4 "0 errors under
