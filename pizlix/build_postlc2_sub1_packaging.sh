@@ -92,6 +92,21 @@ filc/projeny package projects/mesa.projeny projects/mesa/pizlonated-mesa.tar.gz
 ./package-source.sh projects/gnutls-3.8.7.1 pizlonated-gnutls
 ./package-source.sh projects/glib-networking-2.80.0 pizlonated-glib-networking
 ./package-source.sh projects/libsoup-3.4.4 pizlonated-libsoup
+# Fil-C: libsecret was previously built in the chroot straight from the
+# pristine pizlix/libsecret-0.21.4.tar.xz (the legacy tarball flow), so it
+# carried no Fil-C fixes.  It now has a tracked checkout
+# (projects/libsecret-0.21.4) with the fix for the save-password panic: the
+# egg secure-memory code must stay library-private (-fvisibility=hidden on
+# the egg static library), because under the pizlonated build the egg_*
+# symbols of libsecret/libgck-2/libgcr-4/libgck-1/libgcr-base-3 all get
+# exported through the pizlonated* version-script wildcard, and the
+# Fil-C toolchain's mix of direct and PLT call bindings then splits the
+# secure pool across two libraries' copies (alloc from libsecret's pool,
+# free from libgck-2's copy) and panics on g_realloc(mmap-backed ptr, 0)
+# when libsecret's HKDF frees its session buffer.  See the Fil-C comment in
+# projects/libsecret-0.21.4/egg/meson.build (and the same fix in gcr-4 and
+# gcr-3).
+./package-source.sh projects/libsecret-0.21.4 pizlonated-libsecret
 ./package-source.sh projects/libgpg-error-1.50 pizlonated-libgpg-error
 ./package-source.sh projects/libgcrypt-1.11.0 pizlonated-libgcrypt
 ./package-source.sh projects/aspell-0.60.8.1 pizlonated-aspell

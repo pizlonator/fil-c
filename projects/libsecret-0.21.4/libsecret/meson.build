@@ -88,7 +88,30 @@ libsecret = library('secret-@0@'.format(api_version_major),
   [ libsecret_sources, _dbus_generated, _enums_generated ],
   version: libtool_version,
   dependencies: libsecret_dependencies,
-  link_with: libegg,
+  link_with: [libegg, libegg_secure],
+  # Fil-C: bind libsecret's internal function references to its own
+  # definitions.  The egg secure-memory code (linked into this library from
+  # the egg static library, and also compiled into libgck-2/libgcr-4/
+  # libgck-1/libgcr-base-3) keeps per-copy static state -- the all_blocks
+  # list of mmap'd secure blocks -- while the egg_* symbols and the
+  # SECMEM_pool_data_v1_0 globals are exported so that consumers (the
+  # libsecret test suite, and callers of _secret_value_unref_to_password,
+  # whose returned password is egg_secure memory freed with egg_secure_free)
+  # share this library's one secure pool, as upstream intends.  Under the
+  # Fil-C toolchain, though, some intra-library egg call sites bind directly
+  # to the local copy while others stay PLT-preemptible: with several
+  # egg-defining libraries loaded (epiphany loads libgck-2.so.2 before
+  # libsecret-1.so.0), an allocation made from libsecret's pool could be
+  # freed by another copy's egg_secure_free_full, which does not know the
+  # block; the EGG_SECURE_GLOBALS.fallback(memory, 0) fallback then ran
+  # g_realloc(memory, 0) on a pointer inside libsecret's mmap'd 16KB secure
+  # block, and Fil-C refused to free an mmap object (epiphany's
+  # save-password popup: libsecret's egg_hkdf_perform session-key scratch
+  # buffer).  -Wl,-Bsymbolic-functions makes every libsecret-internal egg
+  # call bind to this library's own code, so allocation and freeing always
+  # happen within one consistent secure pool; the exported symbols and the
+  # shared-globals design are unchanged.
+  link_args: ['-Wl,-Bsymbolic-functions'],
   c_args: libsecret_cflags,
   include_directories: config_h_dir,
   install: true,
@@ -99,6 +122,26 @@ install_headers(libsecret_headers,
 )
 
 libsecret_dep = declare_dependency(
+  # Fil-C: consumers link the egg helpers (libegg) but NOT the secure-memory
+  # code (libegg_secure).  Upstream declares libsecret_dep with
+  # link_with: [libsecret, libegg], which used to be harmless because every
+  # egg_* symbol is exported from libsecret-1.so.0 and, under a yolo
+  # toolchain, all intra-library egg call sites are PLT-preemptible, so the
+  # whole process shares one secure pool -- the executable's interposition
+  # winner.  Under the Fil-C toolchain the pizlonated build binds some
+  # intra-library egg call sites directly to the local copy, so a consumer
+  # that carries its own copy of egg-secure-memory.c (its own all_blocks
+  # list) while libsecret allocates from libsecret's pool gets a free of a
+  # foreign-pool pointer: egg_secure_free_full misses the block lookup and
+  # the EGG_SECURE_GLOBALS.fallback(memory, 0) fallback runs
+  # g_realloc(memory, 0) on a pointer inside the other copy's mmap'd secure
+  # block -- Fil-C refuses to free an mmap object (libsecret's own
+  # test-value did exactly that on its _secret_value_unref_to_password
+  # path).  With the egg_secure_* symbols resolving from libsecret-1.so.0
+  # (which keeps them exported and binds its internal calls with
+  # -Wl,-Bsymbolic-functions above), every egg allocation and free in the
+  # process goes through the one consistent pool, exactly the upstream
+  # design.
   link_with: [ libsecret, libegg ],
   dependencies: libsecret_dependencies,
 )

@@ -765,8 +765,19 @@ cd ../..
 rm -rf pizlonated-libsoup
 hash -r
 
-tar -xf libsecret-0.21.4.tar.xz
-cd libsecret-0.21.4
+# Fil-C: built from the pizlonated tarball (package-source.sh over the
+# tracked projects/libsecret-0.21.4 checkout) rather than the pristine
+# libsecret-0.21.4.tar.xz.  The Fil-C fix it carries: -fvisibility=hidden on
+# the egg static library, so libsecret's copy of the egg secure-memory code
+# (and its pizlonated_egg_* aliases) stays library-private instead of
+# interposing with libgck-2/libgcr-4/libgck-1/libgcr-base-3's copies --
+# under the Fil-C toolchain the mixed direct/PLT call bindings split the
+# secure pool across two copies (alloc from libsecret's pool, free resolved
+# to libgck-2's egg_secure_free_full) and the g_realloc(p, 0) "free"
+# fallback then panicked on a pointer inside the other copy's mmap'd block
+# (epiphany save-password: egg_hkdf_perform).
+tar -xf pizlonated-libsecret.tar.gz
+cd pizlonated-libsecret
 # Cannot use the name "build" because there's already a directory by that name in the libsecret
 # distro.
 mkdir -v bld
@@ -775,7 +786,7 @@ meson setup .. --prefix=/usr --buildtype=debugoptimized -D gtk_doc=false -D cryp
 ninja
 ninja install
 cd ../..
-rm -rf libsecret-0.21.4
+rm -rf pizlonated-libsecret
 hash -r
 
 tar -xf libseccomp-2.5.5.tar.gz

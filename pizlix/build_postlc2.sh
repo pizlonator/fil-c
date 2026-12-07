@@ -111,7 +111,14 @@ cp -rv filc-llvm-config $LFS/sources/filc-llvm-config
 # Crypto/text libraries (the old postlc5 stage).
 cp -v sqlite-autoconf-3460100.tar.gz $LFS/sources
 cp -v gsettings-desktop-schemas-46.1.tar.xz $LFS/sources
-cp -v libsecret-0.21.4.tar.xz $LFS/sources
+# Fil-C: libsecret is now built from its pizlonated tarball (packaged out of
+# the tracked projects/libsecret-0.21.4 checkout by sub1's package-source.sh
+# line above and staged by the projects/*/pizlonated-*.tar.gz wildcard), not
+# from the pristine pizlix/libsecret-0.21.4.tar.xz.  The Fil-C fix it carries
+# (egg secure-memory symbols hidden with -fvisibility=hidden) stops the
+# egg-secure-memory interposition free-of-foreign-pool panic that killed
+# epiphany's save-password popup.  The pristine tarball stays in git as the
+# tracked checkout's base but is no longer staged.
 cp -v libseccomp-2.5.5.tar.gz $LFS/sources
 cp -v bubblewrap-0.9.0.tar.xz $LFS/sources
 cp -v unifdef-2.12.tar.gz $LFS/sources
