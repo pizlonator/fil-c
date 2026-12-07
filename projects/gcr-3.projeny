@@ -4,6 +4,40 @@ Origname: gcr-3.41.2
 Name: gcr-3
 
     gcr-3 3.41.2 (the last release of the gcr-3 series: the gck-1 / gcr-base-3 / gcr-3 / gcr-ui-3 API) for gnome-keyring 46.2, the Secret Service (org.freedesktop.secrets) provider. Co-installable with gcr-4 (projects/gcr.projeny): distinct sonames, .pc files, girs and typelibs.
+diff --git a/gcr-3/egg/meson.build b/gcr-3/egg/meson.build
+--- a/gcr-3/egg/meson.build
++++ b/gcr-3/egg/meson.build
+@@ -28,6 +28,30 @@
+   libegg_sources,
+   dependencies: libegg_deps,
+   include_directories: config_h_dir,
++  # Fil-C: the egg code must stay library-private.  Upstream achieves that
++  # with the "local: *" catch-all in libgck.map/libgcr-base.map/libgcr-ui.map,
++  # which hides the egg_* symbols (they match no gck_*/SECMEM_* global
++  # pattern).  The Fil-C pizlonated build re-exports everything through the
++  # pizlonated* wildcard (needed so consumers -- the g-ir-scanner dumper,
++  # gnome-keyring -- can dlsym the pizlonated_ aliases of the real public
++  # API), which accidentally re-exports pizlonated_egg_* too.  Multiple
++  # libraries (libgck-1, libgcr-base-3, libgcr-3/libgcr-ui-3, and also
++  # libsecret-1) then all define the same egg symbols, and under the Fil-C
++  # toolchain some intra-library egg call sites bind directly to the local
++  # copy while others go through the PLT and get interposed by the
++  # first-loaded library's copy (in gnome-keyring-daemon's process, the
++  # executable's own copy, which has a different static all_blocks list).
++  # A buffer allocated from one copy's secure pool gets freed by another
++  # copy's egg_secure_free_full, which does not know the block: the
++  # g_realloc(p, 0) "free" fallback then runs on a pointer inside another
++  # copy's mmap'd block and Fil-C refuses to free an mmap object.  Hiding the
++  # egg symbols here restores upstream's intended visibility: every library's
++  # egg code binds internally and allocates and frees consistently within its
++  # own secure pool.  Nothing outside these libraries references egg_*
++  # (checked: no undefined egg_* symbol anywhere in the installed tree), and
++  # the SECMEM_* globals deliberately stay exported (gcr-base-3 resolves them
++  # from libgck-1, per upstream design).
++  c_args: ['-fvisibility=hidden'],
+ )
+
+ libegg_dep = declare_dependency(
 diff --git a/gcr-3/gck/libgck.map b/gcr-3/gck/libgck.map
 --- a/gcr-3/gck/libgck.map
 +++ b/gcr-3/gck/libgck.map
