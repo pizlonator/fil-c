@@ -112,6 +112,11 @@ test ! -d projects/pizfix
 ./build_ruby.sh
 ./build_bison.sh
 ./build_benchmarks.sh
-./build_jsconly.sh
+
+# There are some silly issues regarding page size in JSC on ARM64 right now.
+if test $ARCH = x86_64
+then
+    ./build_jsconly.sh
+fi
 
 test ! -d projects/pizfix
