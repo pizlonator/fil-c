@@ -386,9 +386,13 @@ Per-architecture backends (`arm64_*` / `x86_64_*` pairs):
   subsection of the frame section.)
 - `*_codegen.luau` — per-arch instruction emitters (neutral micro-ops) for the transform.
   (arm64 includes the checked-access width/alignment model: NEON
-  single-/multi-structure sizing with arrangement validation, pair forms, the
-  LSE/LLSC/exclusive atomics at natural alignment, and the liveness/width-aware
-  vector save/restore expansion around injected runtime calls.)
+  single-/multi-structure sizing with arrangement validation, pair forms,
+  element-size alignment for arranged vector accesses (issue #390: the
+  arrangement's ELEMENT size, 1 for the whole-register and
+  single-structure replicate/lane forms, 8 kept for 16+-byte GPR pairs,
+  natural alignment for the LSE/LLSC/exclusive atomics), and the
+  liveness/width-aware vector save/restore expansion around injected
+  runtime calls.)
 - `*_render.luau`  — render IR back to assembly with colors; synthesize the Fil-C
   prologue/epilogue/frame layout. (x86_64 always emits AT&T output.)
   x86_64_render additionally emits instructions the SYSTEM ASSEMBLER may not
@@ -1669,6 +1673,81 @@ brackets nothing, while one between a `cmp` and its branch still saves:
     machinery runs on BOTH backends (x86_64's saveFlags/restoreFlags
     round-trip EFLAGS through pushfq and a regalloc-owned virtual temp); only
     the annotated cas has a flag contract (the recompute above).
+- ARM64 non-atomic access width/alignment (issue #390). Sizes follow the
+  data register class (q-reg accesses are 16 bytes, q-reg pairs 32,
+  ldnp/stnp/ldxp/ldaxp are 16, sub-word scalar forms 1/2/4; NEON
+  single-/multi-structure accesses are sized from the arrangement with
+  validation — full structures are N_structs x lanes x elem bytes, the
+  replicate and lane forms are N_structs x elem bytes, and anything
+  unmodelable is a clean reject). The alignment requirement is DERIVED from
+  the two authorities that constrain it:
+  - The architecture (AArch64_UnalignedAccessFaults in the ISA XML): the
+    plain data-transfer family — every scalar form AND every SIMD/FP form
+    (ldr/str/ldur/stur b/h/s/d/q, ld1-4/st1-4, ld1r-4r, the lane forms,
+    ldnp/stnp, ldp/stp) — is unaligned-tolerant: it faults only when
+    SCTLR_EL1.A is set, which Fil-C kernels leave clear. Only the
+    exclusive/atomic family (above) and the acquire/release forms fault on
+    unaligned addresses (on cores without FEAT_LSE2; the acquire/release
+    forms instead demand that the access fit in one aligned 16-byte
+    granule).
+  - The compiler (FilPizlonator): alignment checks are emitted only for
+    accesses whose IR type is a vector or pointer (needToCheckAlignment —
+    integers and float/double are checked with alignment 1, so no scalar
+    GPR access and no untyped 16/32-byte copy (memcpy / a struct of
+    scalars) demands any alignment; verified: a pizlonated 16-byte struct
+    copy compiles to ldr/str q0 and passes at offset 1). VECTOR accesses
+    demand the ELEMENT size: vld1q_* lowers to a plain `load <N x iM>,
+    align M` (M = the element width), the aarch64_neon_ld1xN/ldN/stN/
+    ld2r-4r/ld2-4lane intrinsics get IAD.Alignment = the vector element
+    size ("we use the element size as the required alignment ... it
+    matches how we check an equivalent plain load/store of one element"),
+    and the sub-word vectors (vld1_s64/vld1_u32/vld1_s16 — .1d/.2s/.4h)
+    demand 8/4/2 the same way. Verified empirically under filcc:
+    ld1 {v0.16b} passes at offset 1, {v0.8h} fails below 2, {v0.4s} below
+    4, {v0.2d}/{v0.1d} below 8, and the 32-byte {v0.16b,v1.16b} pair
+    passes at 1. The two SINGLE-STRUCTURE outlier forms — the replicate
+    ld1r and the single-structure lane forms (ld1/st1 {v.x}[n]) — are
+    checked at alignment 1, because clang's IRgen lowers their intrinsics
+    to plain integer loads/stores (which the compiler never
+    alignment-checks); the sibling MULTI-structure forms (ld2r-4r, ld2-4
+    lane) stay intrinsics and get the element size. Sarcasm follows that
+    split exactly.
+  So (arm64_codegen.accessSizeAlign): arranged NEON structure accesses
+  demand their arrangement's element size, EXCEPT the single-structure
+  replicate/lane forms (ld1r, ld1/st1 {v.x}[n]), which demand nothing; the
+  whole-register SIMD/FP transfer forms (ldr/str/ldur/stur and ldp/stp/
+  ldnp/stnp with a NEON data register) and every scalar access of 8 bytes
+  or fewer demand nothing (align 1); GPR register-pair accesses of 16+
+  bytes keep the historical fail-closed 8-byte alignment (stricter than
+  both authorities demand for scalar data — a deliberate leftover, not
+  part of the vector rule); and the atomics demand NATURAL alignment
+  (above). The align 1 on the whole-register SIMD/FP transfers is the
+  MINIMUM demand any compiled lowering of the same instruction can have —
+  never stricter than the compiler, whatever IR type sits behind it:
+  `ldr q0` is exactly filcc's lowering of a vector-typed load (vld1q_u32
+  compiles to an element-size alignment check (an `and` with mask #3)
+  followed by `ldr q0`), and the demand the compiler puts on that machine
+  instruction varies with the IR type: alignment 1 for <16 x i8> and for
+  the untyped memcpy/struct-of-scalars copies (the common shape behind
+  hand-written asm's bulk copies — see the verified 16-byte struct copy
+  above), but
+  2/4/8 for wider-element vectors. It is also always tolerated by the
+  hardware (SCTLR.A clear — the SIMD/FP transfer family is
+  unaligned-tolerant, per the architecture authority above). The cost is
+  a residual asymmetry: hand-written asm can now perform unaligned
+  16/32-byte accesses that compiled vector loads with >= 2-byte-element
+  IR types still trap on — the compiler checks per its IR type, sarcasm
+  per its minimum. Memory safety is unaffected: the access check still
+  covers the full 16/32-byte footprint (bounds), and the store forms
+  still get the CanWrite test, exactly like every other heap write.
+  This replaced the old flat rule (align 1 below 16 bytes, align 8 at 16+),
+  which trapped ordinary 4-byte-aligned buffers through ld1 {v0.16b} and
+  ldr q0 — shapes the compiler itself accepts (issue #390; wolfSSL's
+  arm64 SHA-1 reads its input buffer at offset 20 of the hash state
+  through ldr q0 and could not run at all). The fail origins record the
+  true (element) alignment; it is always <= 8, so the dedicated
+  wider-than-word aligned-access stub never fires on arm64 plain accesses
+  (only the exclusive pair forms' 16-byte natural alignment uses it).
 - non-ptr load/store through a ptr temp -> access-check(size, align) then the raw ld/st.
   Whether an access is a write is decided by `x86_64_codegen.isStoreInsn` — a
   memory FIRST operand is a store, EXCEPT the read-only forms: cmp/test (they
@@ -3442,19 +3521,26 @@ tests):
   algorithmic top, base+16*num, the same geometry upstream keyed (the window
   slides the same number of steps and the result is unchanged).
 - **Natural-alignment routing** (`arm64cpuid.pl`, `poly1305-armv8.pl`,
-  `chacha/armv8.pl`): sarcasm's arm64 access model demands natural alignment
-  for accesses WIDER than 8 bytes (16/32-byte ldp/stp/ld1/st1 pairs and
-  vectors check `ptr % 8 == 0`) while ≤8-byte scalar accesses are
-  alignment-free — mirroring what pizlonated clang itself emits. Upstream
+  `chacha/armv8.pl`): sarcasm's arm64 access model demands 8-byte alignment
+  for the wider GPR-pair accesses (the 16-byte `ldp`/`stp`/`ldnp`/`stnp` GPR
+  pairs) and natural alignment for the atomics, while the vector/whole-register
+  forms check at most their arrangement's element size (ld1-4/st1-4 the
+  element size, whole-register transfers and ≤8-byte scalar accesses
+  alignment-free — see the "ARM64 non-atomic access width/alignment (issue
+  #390)" derivation in the transform.luau section above). Upstream
   arm64 asm relies on the hardware's unaligned-load support; the port routes
   user-buffer accesses (whose alignment the ABI does not guarantee — GCM
   tags, Poly1305 MACs and messages, ChaCha20 keystream inputs/outputs at
   arbitrary TLS record offsets) to alignment-free forms: `CRYPTO_memcmp`'s
-  len==16 `ldp` fast path guards with `tst x0,#7`/`tst x1,#7` and falls back
-  to the byte loop; poly1305's message loads spell two 8-byte `ldr`s instead
-  of each `ldp` pair and its 16-byte MAC store spells two `str`s instead of
-  the `stp`; ChaCha20's two dispatchers route misaligned in/out buffers to
-  the scalar path, whose `ldp`/`stp` quad spells 8-byte `ldr`/`str` pairs.
+  len==16 fast path is `ldp x8,x9` GPR pairs — still 8-demanding — so it
+  guards with `tst x0,#7`/`tst x1,#7` and falls back to the byte loop;
+  poly1305's message loads spell two 8-byte `ldr`s instead of each `ldp` GPR
+  pair (likewise still 8-demanding) and its 16-byte MAC store spells two
+  `str`s instead of the `stp`; ChaCha20's two dispatchers route misaligned
+  in/out buffers to the scalar path, whose `ldp`/`stp` quad spells 8-byte
+  `ldr`/`str` pairs (the NEON body's record accesses still interleave
+  16-byte `ldp`/`stp` GPR pairs with the .16b `ld1`/`st1` quads that #390
+  made element-aligned, so the routing keeps its job).
   Same bytes, same order, identical arithmetic.
 - **The `.arch` extension list** (`arm64cpuid.pl`): the crypto-extension
   mnemonics the default build hand-encodes as `.inst` words are spelled as

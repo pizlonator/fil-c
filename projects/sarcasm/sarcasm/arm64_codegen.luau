@@ -318,14 +318,85 @@ local function atomicAccessSize(stmt, m)
 	return elemSize(ops[1])
 end
 
+-- Element byte size of an arranged NEON structure access: the first register's
+-- arrangement (or a lane form's element qualifier) names it. Only called after
+-- msAccessBytes has already validated the reglist shape, so the qualifier is
+-- always present; the defensive nils keep an unmodelable statement from
+-- double-erroring (it falls through to the whole-register rule instead).
+local function msElemAlign(stmt)
+	local rl = stmt.operands[1]
+	if not rl or rl.kind ~= "reglist" or not rl.regs[1] then return nil end
+	local r0 = rl.regs[1]
+	local el = (r0.element and r0.element.elem) or (r0.arrangement and r0.arrangement.elem)
+	if not el then return nil end
+	return isa.ELEM_BYTES[el] or 16
+end
+
 -- Access size and required alignment for a modeled load/store. Sizes follow the data
 -- register class (q-reg accesses are 16 bytes, q-reg pairs 32, ldnp/stnp/ldxp/ldaxp are
--- 16, sub-word scalar forms 1/2/4). Alignment matches what pizlonated clang itself
--- demands for the same accesses: no alignment check for accesses of 8 bytes or fewer
--- (the architecture tolerates unaligned scalar and NEON accesses), 8-byte alignment
--- for wider (16/32-byte) accesses — EXCEPT the atomics (LSE RMWs, the exclusive
--- family, ldar/stlr & co), which fault on unaligned addresses and therefore demand
--- NATURAL alignment (size == alignment).
+-- 16, sub-word scalar forms 1/2/4).
+--
+-- The alignment rule is derived from the two authorities that constrain it (issue
+-- #390: an 8-byte flat rule on wide accesses trapped ordinary 4-byte-aligned buffers
+-- through ld1 {v0.16b} / ldr q0, which neither the architecture nor the compiler
+-- demands):
+--
+--  - THE ARCHITECTURE (AArch64_UnalignedAccessFaults in the ISA XML): the plain
+--    data-transfer family — every scalar form AND every SIMD/FP form (ldr/str/ldur/
+--    stur b/h/s/d/q, ld1-4/st1-4, ld1r-4r, the lane forms, ldnp/stnp, ldp/stp) — is
+--    unaligned-tolerant: it faults only when SCTLR_EL1.A is set, which Fil-C kernels
+--    leave clear. Only the exclusive/atomic family and the acquire/release forms
+--    fault on unaligned addresses (on cores without FEAT_LSE2; the acquire/release
+--    forms instead demand that the access fit in one aligned 16-byte granule).
+--
+--  - THE COMPILER (FilPizlonator): alignment checks are emitted only for accesses
+--    whose IR type is a vector or pointer (needToCheckAlignment — integers and
+--    float/double are checked with alignment 1, so no scalar GPR access, and no
+--    untyped 16/32-byte copy (memcpy / a struct of scalars), demands any alignment;
+--    verified: a pizlonated 16-byte struct copy compiles to ldr/str q0 and passes at
+--    offset 1). VECTOR accesses demand the ELEMENT size: vld1q_* lowers to a plain
+--    `load <N x iM>, align M` (M = the element width), the aarch64_neon_ld1xN/ldN/
+--    stN/ld2r-4r/ld2-4lane intrinsics get IAD.Alignment = the vector element size
+--    ("we use the element size as the required alignment ... it matches how we check
+--    an equivalent plain load/store of one element"), and the sub-word vectors
+--    (vld1_s64/vld1_u32/vld1_s16 — .1d/.2s/.4h) demand 8/4/2 the same way. Verified
+--    empirically under filcc: ld1 {v0.16b} passes at offset 1, {v0.8h} fails below 2,
+--    {v0.4s} below 4, {v0.2d}/{v0.1d} below 8, and the 32-byte {v0.16b,v1.16b} pair
+--    passes at 1. The two SINGLE-STRUCTURE outlier forms — the replicate ld1r and the
+--    single-structure lane forms (ld1/st1 {v.x}[n]) — are checked at alignment 1,
+--    because clang's IRgen lowers their intrinsics to plain integer loads/stores
+--    (which the compiler never alignment-checks); the sibling MULTI-structure forms
+--    (ld2r-4r, ld2-4 lane) stay intrinsics and get the element size. Sarcasm follows
+--    that split exactly.
+--
+-- So: arranged NEON structure accesses demand their arrangement's element size,
+-- except the single-structure replicate/lane forms, which demand nothing; the
+-- whole-register SIMD/FP transfer forms (ldr/str/ldur/stur and ldp/stp/ldnp/stnp
+-- with a NEON data register) and every scalar access of 8 bytes or fewer demand
+-- nothing (align 1); GPR register-pair accesses of 16+ bytes keep the historical
+-- fail-closed 8-byte alignment (stricter than both authorities demand for scalar
+-- data — unchanged by this rule); and the ATOMICS (LSE RMWs, the exclusive
+-- family, ldar/stlr & co) fault on unaligned addresses on LSE2-less hardware and
+-- therefore demand NATURAL alignment (size == alignment), which for the pair
+-- forms ldxp/ldaxp/stxp/stlxp/casp is 16.
+--
+-- The align 1 on the whole-register SIMD/FP transfers is the MINIMUM demand any
+-- compiled lowering of the same instruction can have — never stricter than the
+-- compiler, whatever IR type sits behind it: `ldr q0` is exactly what filcc
+-- emits for a vector-typed load (vld1q_u32 compiles to an element-size
+-- alignment check (an `and` with mask #3) followed by `ldr q0`), and the
+-- demand the compiler puts on that machine instruction varies with the IR
+-- type: alignment 1 for <16 x i8>
+-- and for the untyped memcpy/struct-of-scalars copies (the common shape behind
+-- hand-written asm's bulk copies — see the verified 16-byte struct copy above),
+-- but 2/4/8 for wider-element vectors. It is also always tolerated by the
+-- hardware (SCTLR.A clear — the SIMD/FP transfer family is unaligned-tolerant,
+-- per the architecture authority above). The cost is a residual asymmetry:
+-- hand-written asm can now perform unaligned 16/32-byte accesses that compiled
+-- vector loads with >= 2-byte-element IR types still trap on — the compiler
+-- checks per its IR type, sarcasm per its minimum. Memory safety is unaffected:
+-- the access check still covers the full 16/32-byte footprint (bounds) and the
+-- store forms still get the CanWrite test, exactly like every other heap write.
 function M.accessSizeAlign(stmt)
 	local m = string.lower(stmt.mnemonic)
 	local ops = stmt.operands
@@ -346,7 +417,30 @@ function M.accessSizeAlign(stmt)
 			sz = elemSize(ops[1])       -- single-register forms
 		end
 	end
-	return sz, (sz >= 16) and 8 or 1
+	-- Arranged NEON structure access: the arrangement's element size — except the
+	-- single-structure replicate/lane forms, which the compiler checks at
+	-- alignment 1 (see the derivation above).
+	if MS_STRUCTS[m] then
+		local ea = msElemAlign(stmt)
+		if ea then
+			local rl = ops[1]
+			local single = #rl.regs == 1 and (string.sub(m, -1) == "r" or rl.lane ~= nil)
+			return sz, single and 1 or math.min(ea, 8)
+		end
+	end
+	-- Whole-register SIMD/FP transfer (NEON data register, no arrangement), or any
+	-- scalar access of a word or fewer. Unaligned-tolerant in the architecture; in
+	-- the compiler, scalars are unchecked, and a whole-register SIMD/FP access's
+	-- demand varies with its IR type (1 for <16 x i8> / untyped copies — the
+	-- minimum any compiled lowering can have — the element size for wider-element
+	-- vectors; see the derivation above), so sarcasm demands that minimum, never
+	-- more.
+	if sz <= 8 or (ops[1] and ops[1].kind == "reg" and ops[1].rc == "neon") then
+		return sz, 1
+	end
+	-- Wider GPR accesses (ldp/stp of two 64-bit GPRs): the historical fail-closed
+	-- 8-byte alignment.
+	return sz, 8
 end
 
 -- store value operand: `str Xs, [mem]` -> Xs is operands[1] (source-first).

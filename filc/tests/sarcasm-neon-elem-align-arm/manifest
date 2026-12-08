@@ -1,0 +1,20 @@
+return:
+  success
+only-on-platform:
+  aarch64
+output-includes:
+  - "ok 2"
+  - "copy16b: 1"
+  - "copyq+4: 1"
+  - "sha1off20: 1"
+  - "copy2x16b: 1"
+  - "copypairq: 1"
+  - "copy4s: 1"
+  - "copy8h: 1"
+  - "copy8b: 1"
+  - "copy2s: 1"
+  - "ld1r4s: 1"
+  - "lane2s: 1 1"
+  - "ld2_8b: 1"
+  - "stq_misdst: 1"
+  - "ldq_writeback: 1"
