@@ -2021,3 +2021,23 @@ std::string replace_header_value(const std::string& head, const std::string& key
         lines.insert(lines.begin(), key + ": " + value);
     return join_lines(lines);
 }
+
+std::string remove_header_value(const std::string& head, const std::string& key)
+{
+    // The exact line-matching rule and the exact rejoin replace_header_value
+    // uses (split_lines + join_lines), minus the rewrite: every "Key:"-line
+    // is dropped, everything else is kept in order. Heads parsed from
+    // .projeny files are join_lines-shaped already (every line
+    // '\n'-terminated), so the round trip is byte-stable for them; a hand-
+    // shaped head without a trailing newline gains one, exactly as
+    // replace_header_value's rejoin would.
+    std::vector<std::string> lines = split_lines(head);
+    std::vector<std::string> kept;
+    for (auto& l : lines) {
+        if (l.size() > key.size() && l.compare(0, key.size(), key) == 0 &&
+            l[key.size()] == ':')
+            continue;
+        kept.push_back(l);
+    }
+    return join_lines(kept);
+}

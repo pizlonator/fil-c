@@ -31,6 +31,8 @@
 
 const char* kStatusDelim = "--- projeny content ---";
 
+const char* kStatusChainDelim = "--- projeny base chain ---";
+
 namespace {
 // Status value lines look like "Key: <escaped-path>". Only the single
 // delimiter space after the colon is stripped; any further leading spaces
@@ -394,9 +396,14 @@ std::string validate_projeny_bytes(const std::string& data)
         return "contains NUL bytes (binary merge garbage?)";
     if (projeny_has_conflict_markers(data))
         return "contains git conflict markers";
-    // Header sanity without dying: required Origname:/Name: plus exactly one
-    // base header — Archive: (checked-in tarball), at least one URL: line
-    // (download), or a Projeny: line (another .projeny file).
+    // Header sanity without dying: required Name: (plus Origname: for an
+    // Archive:/URL:-based file — a Projeny:-based file does not need one)
+    // plus exactly one base header — Archive: (checked-in tarball), at
+    // least one URL: line (download), or a Projeny: line (another
+    // .projeny file). An Origname: header on a Projeny:-based file is NOT
+    // reported here: it is obsolete but harmless (its value is ignored),
+    // and setup warns about it separately — refusing it would turn every
+    // pre-existing chained .projeny file into a setup error.
     bool archive = false, origname = false, name = false, url = false,
          projeny = false, projeny_empty_value = false;
     for (const std::string& line : split_lines(data)) {
@@ -439,9 +446,11 @@ std::string validate_projeny_bytes(const std::string& data)
     if (projeny_empty_value)
         return "has an empty Projeny: value (name the base .projeny file "
                "after 'Projeny:')";
-    if (!origname || !name || (!archive && !url && !projeny))
+    if (!name || (!archive && !url && !projeny) || (!projeny && !origname))
         return "is missing a required header (need Archive:, at least one "
-               "URL: line, or a Projeny: line, plus Origname: and Name:)";
+               "URL: line, or a Projeny: line, plus Name: — and Origname: "
+               "too for an Archive:/URL:-based file (a Projeny:-based file "
+               "does not need Origname:))";
     return "";
 }
 
@@ -560,6 +569,23 @@ ProjenyFile ProjenyFile::parse_bytes(const std::string& data,
     pf.name = pf.header_value("Name");
     pf.base = pf.header_value("Projeny");
 
+    // A Projeny:-based file's origname is DEFINED to be empty: the chained
+    // origname is determined by its base chain (the chain bottom's archive
+    // top-level directory), so a locally carried Origname: is redundant and
+    // can drift out of sync with the base's actual extraction. The header
+    // LINE stays verbatim in head (embedded copies must round-trip
+    // byte-exactly; rebuild() preserves head), and the parsed value is
+    // dropped here — every consumer of a chained file derives the top
+    // directory from the extraction itself, so the leftover value is
+    // ignored everywhere. LENIENT on purpose — no die: running this parse
+    // on recorded bytes (status embedded copies, frozen snapshots) of
+    // pre-existing checkouts, or on live files a user has not cleaned up
+    // yet, must not error. Setup warns about the leftover header on the
+    // live file (the value is obsolete, 'projeny rebase <file>' removes
+    // the line); this parse itself never reports it.
+    if (pf.is_projeny_based())
+        pf.origname.clear();
+
     // A Projeny: line whose value is empty (or whitespace) is its own
     // mistake and must be reported before the exclusivity/required checks
     // below: with Archive: or URL: headers present it would otherwise pass
@@ -624,11 +650,14 @@ ProjenyFile ProjenyFile::parse_bytes(const std::string& data,
                 ".<archive>.snapshot download can be named after it)");
         }
     }
-    if (pf.origname.empty() || pf.name.empty() ||
-        (pf.archive.empty() && pf.urls.empty() && pf.base.empty())) {
+    if (pf.name.empty() ||
+        (pf.archive.empty() && pf.urls.empty() && pf.base.empty()) ||
+        (!pf.is_projeny_based() && pf.origname.empty())) {
         die("file " + what_for_errors +
             " is missing a required header (need Archive:, at least one "
-            "URL: line, or a Projeny: line, plus Origname: and Name:)");
+            "URL: line, or a Projeny: line, plus Name: — and Origname: too "
+            "for an Archive:/URL:-based file (a Projeny:-based file does "
+            "not need Origname:))");
     }
     if (pf.archive.find('/') != std::string::npos)
         die("file " + what_for_errors + ": Archive: must be a plain filename");
@@ -704,6 +733,10 @@ void ProjenyFile::rebuild(const std::string& new_patch)
 //   Removed: <path>                       (repeatable, optional)
 //   Renamed: <src> -> <dst>               (repeatable, optional)
 //   Archive-hash: <blake3 hex>            (optional, Archive:-based only)
+//   --- projeny base chain ---            (optional, Projeny:-based only)
+//   === <escaped-path> (<byte-count>) ===
+//   <exactly <byte-count> raw bytes>
+//   === ... ===
 //   --- projeny content ---
 //   <verbatim .projeny bytes to EOF>
 //
@@ -730,10 +763,168 @@ void ProjenyFile::rebuild(const std::string& new_patch)
 // verify through their URL: hashes and Projeny:-based copies through the
 // frozen base snapshot — and status files without the line (every file
 // written before the field existed) skip the verification entirely.
+//
+// The optional base-chain section records the RESOLVED base chain the last
+// setup used — one framed entry per chain file, ordered top-base first
+// (the file the embedded copy's Projeny: header names), then ITS base, and
+// so on through the chain bottom — each entry carrying the byte-exact
+// .projeny bytes that resolution yielded and the chain file's lexical
+// absolute path (escaped). It exists so every RECORDED-state
+// reconstruction is immune to beneath links' snapshots moving later (a
+// beneath link's own setup re-freezes its snapshot routinely now that
+// setup adopts base content): a recorded-state walk consults the record
+// instead of re-resolving a beneath base through its — possibly since
+// refreshed — snapshot. Status files without the section (every file
+// written before it existed, and every non-Projeny:-based project) leave
+// base_chain empty, and every consumer then walks the frozen snapshots
+// exactly as before.
+//
+// Framing note: the chain section sits BEFORE the embedded copy, not after
+// it. The embedded copy's framing is "to EOF, byte-exact, no added
+// terminator" (see serialize's NOTE below: a missing trailing newline is
+// meaningful and must survive), so nothing byte-exact can follow it;
+// the chain entries, by contrast, are length-framed and self-delimiting
+// (a "=== <escaped-path> (<count>) ===" header line names the exact byte
+// count that follows), so they parse unambiguously even though the blobs
+// they carry contain arbitrary bytes — newlines included. The header lines
+// end either at the chain delimiter (which switches the parser to the
+// length-framed reads) or at the content delimiter.
 
 StatusData StatusData::parse(const std::string& path)
 {
     return parse_bytes(read_file_bytes(path), "'" + path + "'");
+}
+
+// Byte offset of line k of `data`, walking one '\n' per line (the same walk
+// the embedded copy's offset computation has always run: a trailing '\n'
+// does not start a new line, and a final line without its '\n' leaves the
+// walk at EOF). split_lines strips one trailing '\r' per line, so the
+// counts line up with its element indexes regardless of CRLF content.
+size_t status_line_offset(const std::string& data, size_t k)
+{
+    size_t pos = 0;
+    for (size_t n = 0; n < k; ++n) {
+        size_t nl = data.find('\n', pos);
+        if (nl == std::string::npos) {
+            pos = data.size();
+            break;
+        }
+        pos = nl + 1;
+    }
+    return pos;
+}
+
+// Parse the length-framed base-chain entries of a status file's optional
+// base-chain section, starting at the raw byte offset `pos` (just past the
+// section's delimiter line, where the first entry's header line begins).
+// The blobs the entries carry hold arbitrary bytes — newlines included —
+// so these reads run over the raw data, never over split lines: one
+// "=== <escaped-path> (<count>) ===" header line, then exactly <count>
+// raw bytes, then the single '\n' terminator serialize always adds. The
+// section closes at the kStatusDelim line; *emb_off receives the offset
+// just past that line, where the byte-exact embedded copy begins. Dies on
+// every framing mistake (a missing entry header, a malformed header, a
+// truncated entry body, a missing terminator, a stray line inside the
+// section, a missing closing delimiter): a status file a writer did not
+// write is a corrupt bookkeeping file, and guessing would silently
+// reconstruct a wrong recorded state.
+void parse_status_chain(const std::string& data, size_t pos,
+                        const std::string& what_for_errors,
+                        std::vector<std::pair<std::string, std::string>>* out,
+                        size_t* emb_off)
+{
+    for (;;) {
+        // The entry header line, then its length-framed body.
+        size_t nl = data.find('\n', pos);
+        if (nl == std::string::npos)
+            die("file " + what_for_errors +
+                " ends inside its base-chain section (an entry header line "
+                "is missing)");
+        std::string hdr = data.substr(pos, nl - pos);
+        if (hdr == kStatusDelim)
+            die("file " + what_for_errors +
+                " has an empty base-chain section (a writer bug: the "
+                "section is written only when a chain was recorded)");
+        // The header must be "=== <escaped-path> (<digits>) ===". The path
+        // may itself contain " (" and ")" (escape_status_path escapes only
+        // backslash, newline, CR and ">"), so the count is the LAST
+        // parenthesized group whose tail is all digits: scan the " ("
+        // occurrences from the right and take the first one whose remainder
+        // is "<digits>)".
+        bool shaped = hdr.size() > 8 && hdr.compare(0, 4, "=== ") == 0 &&
+                      hdr.compare(hdr.size() - 4, 4, " ===") == 0;
+        std::string epath;
+        size_t count = 0;
+        if (shaped) {
+            std::string middle = hdr.substr(4, hdr.size() - 8);
+            bool counted = false;
+            for (size_t search = middle.size(); search > 0 && !counted;) {
+                // The next " (" strictly before `search` (an occurrence
+                // cannot start at middle.size(), and every miss walks the
+                // scan position strictly left, so this terminates).
+                size_t p = middle.rfind(" (", search - 1);
+                if (p == std::string::npos)
+                    break;
+                search = p;
+                std::string tail = middle.substr(p + 2);
+                if (tail.size() < 2 || tail.back() != ')')
+                    continue;
+                std::string digits = tail.substr(0, tail.size() - 1);
+                if (digits.empty() ||
+                    digits.find_first_not_of("0123456789") !=
+                        std::string::npos)
+                    continue;
+                epath = middle.substr(0, p);
+                for (char c : digits) {
+                    count = count * 10 + (size_t)(c - '0');
+                    if (count > data.size()) {
+                        // Clamp absurd (or overflowing) counts: the bounds
+                        // check below rejects them either way.
+                        count = data.size() + 1;
+                        break;
+                    }
+                }
+                counted = true;
+            }
+            shaped = counted;
+        }
+        if (!shaped)
+            die("file " + what_for_errors +
+                " has a malformed base-chain entry header: '" + hdr + "'");
+        size_t body = nl + 1;
+        if (data.size() - body < count)
+            die("file " + what_for_errors +
+                " ends inside its base-chain section (entry '" + epath +
+                "' names " + std::to_string(count) +
+                " bytes but the file ends first)");
+        std::string bytes = data.substr(body, count);
+        size_t after = body + count;
+        if (after >= data.size() || data[after] != '\n')
+            die("file " + what_for_errors +
+                " has a malformed base-chain section (the newline "
+                "terminator after entry '" + epath + "' is missing)");
+        after += 1;
+        out->push_back({unescape_status_path(epath), bytes});
+        // The section closes at the content delimiter; the embedded copy
+        // starts just past it. Any other line must open the next framed
+        // entry.
+        pos = after;
+        size_t nl2 = data.find('\n', pos);
+        if (nl2 == std::string::npos)
+            die("file " + what_for_errors +
+                " ends inside its base-chain section (the '" +
+                std::string(kStatusDelim) + "' line is missing)");
+        std::string next = data.substr(pos, nl2 - pos);
+        if (next == kStatusDelim) {
+            *emb_off = nl2 + 1;
+            return;
+        }
+        if (next.size() < 4 || next.compare(0, 4, "=== ") != 0)
+            die("file " + what_for_errors +
+                " has an unrecognized line in its base-chain section: '" +
+                next + "'");
+        // The next loop iteration re-reads this line as the entry header.
+    }
 }
 
 StatusData StatusData::parse_bytes(const std::string& data,
@@ -743,8 +934,21 @@ StatusData StatusData::parse_bytes(const std::string& data,
     std::vector<std::string> lines = split_lines(data);
     size_t i = 0;
     bool saw_status = false;
+    // Set once the chain section was parsed and emb_off already points at
+    // the embedded copy (the chain parser consumed the closing delimiter).
+    bool chain_done = false;
+    size_t emb_off = data.size();
     for (; i < lines.size(); ++i) {
         const std::string& l = lines[i];
+        if (l == kStatusChainDelim) {
+            // The optional base-chain section: switch from line scanning to
+            // length-framed reads over the raw bytes (the entries' blobs
+            // contain arbitrary bytes, so they cannot be line-split).
+            parse_status_chain(data, status_line_offset(data, i + 1),
+                               what_for_errors, &sd.base_chain, &emb_off);
+            chain_done = true;
+            break;
+        }
         if (l == kStatusDelim) {
             ++i;
             break;
@@ -785,20 +989,11 @@ StatusData StatusData::parse_bytes(const std::string& data,
     // The embedded .projeny copy is byte-exact: the raw bytes after the
     // delimiter line through EOF belong to the copy verbatim (no re-join,
     // so interior CR bytes from CRLF patch content and the trailing-newline
-    // state both survive exactly).
-    size_t emb_off = data.size();
-    {
-        size_t pos = 0;
-        for (size_t k = 0; k < i; ++k) {
-            size_t nl = data.find('\n', pos);
-            if (nl == std::string::npos) {
-                pos = data.size();
-                break;
-            }
-            pos = nl + 1;
-        }
-        emb_off = pos;
-    }
+    // state both survive exactly). Without a chain section the copy starts
+    // just past the content delimiter's line; with one, the chain parser
+    // already computed the offset past the same delimiter.
+    if (!chain_done)
+        emb_off = status_line_offset(data, i);
     sd.embedded = data.substr(emb_off);
     return sd;
 }
@@ -821,6 +1016,22 @@ std::string StatusData::serialize() const
     // written before this field existed — keep the old shape exactly.
     if (!archive_hash.empty())
         out += "Archive-hash: " + escape_status_path(archive_hash) + "\n";
+    // The recorded base chain rides BETWEEN the header lines and the
+    // embedded copy (see the framing note above the parser): only when a
+    // chain was recorded, so status files for every other project — and
+    // every file written before this section existed — keep the old shape
+    // exactly. Each entry is length-framed and '\n'-terminated by the
+    // serializer, so the raw .projeny bytes it carries need no escaping and
+    // the parser can walk them without line splitting.
+    if (!base_chain.empty()) {
+        out += std::string(kStatusChainDelim) + "\n";
+        for (const auto& e : base_chain) {
+            out += "=== " + escape_status_path(e.first) + " (" +
+                   std::to_string(e.second.size()) + ") ===\n";
+            out += e.second;
+            out += "\n";
+        }
+    }
     out += std::string(kStatusDelim) + "\n";
     // The embedded .projeny copy is byte-exact: stored verbatim (even
     // without a trailing newline) and compared as raw bytes on commit.
@@ -829,7 +1040,9 @@ std::string StatusData::serialize() const
     // exactly how parse_bytes() tells "copy ends with '\n'" apart from "copy
     // has no trailing newline" on the way back in. Adding a terminator here
     // would make the two cases indistinguishable and break commit's raw-bytes
-    // comparison for newline-less .projeny files.
+    // comparison for newline-less .projeny files. This "to EOF, nothing
+    // added" framing is also why the base-chain section (whose entries need
+    // their own terminators) is written BEFORE the copy, never after it.
     out += embedded;
     return out;
 }

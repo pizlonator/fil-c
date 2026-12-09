@@ -442,3 +442,15 @@ std::string quote_git_path(const std::string& p);
 // "Key: value\n" if the key is absent. Matches lines starting with "Key:".
 std::string replace_header_value(const std::string& head, const std::string& key,
                                  const std::string& value);
+
+// Remove EVERY line of `head` that starts with "<key>:" — the same
+// line-matching rule replace_header_value uses to find the lines it rewrites
+// (the line begins with the key and the next char is ':'). All other lines
+// are kept in order and rejoined exactly like replace_header_value rejoins
+// its lines (split_lines + join_lines: interior '\r' stripped, every kept
+// line '\n'-terminated). Used by rebase to strip the Origname: line from a
+// chained target: a Projeny:-based file does not need Origname: (its
+// origname is the base chain's extraction top), and a legacy header left
+// over from before that rule is obsolete (setup warns about it, its value
+// is ignored) and can only drift out of sync with the chain.
+std::string remove_header_value(const std::string& head, const std::string& key);

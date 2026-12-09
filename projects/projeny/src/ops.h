@@ -81,14 +81,14 @@ int cmd_rebase(const std::string& projeny_arg,
 // tarball path (copied into the pdir), one or more <url> [<blake3-hash>]
 // pairs (downloaded, verified, and recorded as URL: headers with the first
 // verified download cached as the snapshot), or exactly one <base.projeny>
-// in the SAME directory (the file gets a Projeny: header; Origname: comes
-// from the base file's own parse — so --origname must match the base
-// file's extraction, not an archive's top directory — and the final setup
-// freezes the base file's current bytes as the .<stem>.snapshot) — and
-// then run `setup` on it. `comment` is the
+// in the SAME directory (the file gets a Projeny: header and NO Origname:
+// header — a chained file must not carry it; --origname only names the
+// checkout, and the final setup freezes the base file's current bytes as
+// the .<stem>.snapshot) — and then run `setup` on it. `comment` is the
 // file's prose (--comment, empty when absent). `origname_opt` (--origname)
-// names the checkout directory: the file gets Name: <name> AND
-// Origname: <name>, which must match the archive's top-level directory.
+// names the checkout directory: the file gets Name: <name> (plus
+// Origname: <name> for the Archive:/URL: forms, which must match the
+// archive's top-level directory).
 // `force_level` counts --force: 0 refuses an existing file; 1 erases the
 // existing project's setup state with the no-force check; 2+ erases
 // unconditionally. A pre-existing <pdir>/<origname> directory is erased at
@@ -141,8 +141,9 @@ int cmd_download(const std::vector<std::string>& args, int jobs, int curl_jobs);
 // Erase every project's setup state (always the parallel machinery, even
 // for one argument): the checkout (pdir/<Name>, removed recursively —
 // uncommitted changes included), the dotted .<f>.projeny.status status
-// file plus its legacy undotted form, and the <f>.projeny.setup-journal
-// crash-recovery file (silently). With `erase_snapshots`, the exact
+// file plus its legacy undotted form, the <f>.projeny.setup-journal
+// crash-recovery file and the .<f>.projeny.lock setup lock file (both
+// silently). With `erase_snapshots`, the exact
 // .<archive>.snapshot the next setup would use goes too (never a
 // similarly named snapshot, never the checked-in tarball). A missing
 // thing warns and counts as success; a deletion that fails prints an

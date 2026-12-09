@@ -142,28 +142,42 @@
 # exactly once and leaving no leftovers, and a writable-again pdir needs no
 # warning at all).
 # The Projeny:-base sections cover the third base mode: `create` from
-# another .projeny file (the composed Projeny:/Origname:/Name: headers,
-# --origname match/mismatch, the same-directory law, the arity rule, and
-# the frozen snapshot holding the base file's bytes), a hand-written
-# Projeny:-based file whose setup extracts the base's COMMITTED
-# EXTRACTION, the FROZEN law (setup/commit/status/package/extract keep
-# using the snapshot-recorded base after the base file gains committed
-# changes), the zero-arg rebase (clean + conflicting + the refusals), the
-# base-switch rebase and its refusals, the mode conversions away from the
+# another .projeny file (the composed Projeny:/Name: headers — a chained
+# file carries no Origname: header, and --origname names only the checkout,
+# the same-directory law, the arity rule, and the frozen snapshot holding
+# the base file's bytes), a hand-written Projeny:-based file whose setup
+# extracts the base's COMMITTED EXTRACTION, the frozen base snapshot law
+# (read-only consumers — commit/status/diff/package/extract — keep using
+# the snapshot-recorded base after the base file gains committed changes,
+# while SETUP sets the base up first (chain-setup) and then ADOPTS the
+# base's current bytes — a non-mutating rebase that refuses with a hard
+# error when the committed patch does not apply onto the adopted chain),
+# the zero-arg rebase (clean + conflicting + the refusals), the base-switch
+# rebase and its refusals (both Projeny: rebase forms strip an obsolete
+# Origname: line from a chained file), the mode conversions away from the
 # Projeny: form (to a tarball and to a URL: list, the old snapshot
 # lingering), cycles (self/two/three-file loops at setup and the create/
-# rebase cycle pre-checks), a four-link chain with a middle-link rebase,
-# the frozen snapshot surviving a deleted base file (plus the recovery
-# message, erase-setup --erase-snapshots, and the workdir-gone staling),
-# the Projeny:-mode parse errors, setup's adoption of a hand-edited
-# Projeny: header, a URL:-based base, the everyday status/diff/package/
-# extract surface, freeze-mtime against the frozen base extraction, and
-# the parallel runs with a Projeny:-based project in the mix. The
-# frozen-chain-recovery sections cover the brick an upstream Projeny:
-# link's rebase leaves downstream (a patch that no longer applies onto the
-# moved chain): the per-command guidance die (status, diff, the merge path
-# of setup, the erase-setup check), the zero-arg rebase's
-# rebuild-from-the-workdir fallback (the workdir-as-is note with its
+# rebase cycle pre-checks), a four-link chain with a middle-link rebase
+# (whose consumers adopt through chain-setup while their recorded base
+# chains keep their states clean), the frozen snapshot surviving a deleted
+# base file (plus the recovery message, erase-setup --erase-snapshots, and
+# the workdir-gone staling), the Projeny:-mode parse errors and the
+# Origname: law (an obsolete Origname: on a chained file draws exactly one
+# setup warning and is ignored; a chained file without one is silent;
+# Origname: stays required for Archive:/URL:-based files), setup's
+# adoption of a hand-edited Projeny: header, a URL:-based base, the
+# everyday status/diff/package/extract surface, freeze-mtime against the
+# frozen base extraction, and the parallel runs with a Projeny:-based
+# project in the mix. The frozen-chain-recovery sections cover the
+# aftermath of an upstream Projeny: link's rebase: the recorded base chain
+# in the status file pins the recorded state (status/diff of a consumer
+# whose beneath link moved stay CLEAN; setup adopts the moved chain and
+# dies with the patch-vs-base hard error when the committed patch does not
+# apply onto it; erase-setup's check phase assesses the clean state and
+# erases), while a status file without the record (an older projeny wrote
+# it) keeps the plain frozen-snapshot walk and its spurious-Modified
+# state, and the zero-arg rebase's rebuild-from-the-workdir fallback
+# (engaged by a dirty workdir — the workdir-as-is note with its
 # untouched-files clause, strict reverse-apply of the embedded patch, the
 # three-way merge, inline markers with both sides, the displacement pass
 # that keeps the merged (moved-chain) content everywhere and flags touched
@@ -171,31 +185,42 @@
 # conservative keep-workdir-bytes path for files
 # whose reverse fails — an uncommitted edit overlapping the hunk, a
 # committed binary modify — and the untouched-file convergence flagged in
-# Conflict:), the erase-setup --force + setup marker
-# re-apply recovery, the fresh-setup conflict-marker fallback for a
-# Projeny:-based patch that collides with its composed chain (the classic
-# Archive: control keeps the hard die), setup's adoption of a
-# hand-conversion back INTO the Projeny: form (from an Archive:/URL: era,
-# the stale snapshot overwritten), the empty-Projeny: parse error, and
-# the non-conflicting spurious state (state (i)) guard: the spurious
-# Modified:, the dirty refusal, and the erase+setup convergence. The
-# git-pull-switch sections cover the setup adoption of a REWRITTEN base
-# header (an Archive:/URL:-era file whose pull repointed it at another
-# .projeny file in the same directory): the no-op switches (identical
-# content, the patch moved into the base, the vendored tarball removed,
-# bar's committed-vs-workdir content, different archive contents), the
+# Conflict:) stays covered on the legacy-status variant. The erase-setup
+# --force + setup marker re-apply recovery, the fresh-setup
+# conflict-marker fallback for a Projeny:-based patch that collides with
+# its composed chain (the classic Archive: control keeps the hard die),
+# setup's adoption of a hand-conversion back INTO the Projeny: form (from
+# an Archive:/URL: era, the stale snapshot overwritten), the
+# empty-Projeny: parse error, and the git-pull-switch sections cover the
+# setup adoption of a REWRITTEN base header (an Archive:/URL:-era file
+# whose pull repointed it at another .projeny file in the same
+# directory): the no-op switches (identical
+# content, the patch moved into the base, the vendored tarball removed
+# while the chain base fetches its own archive, bar's
+# committed-vs-workdir content, different archive contents), the
 # URL-flavored switches (the snapshot-shared no-op and the hash-verified
 # download), the clean local-change merges and the untracked rider, the
 # conflict shapes (the pull's patch vs the local edit, bar's committed
 # patch vs the local edit, URL contents, add/add, upstream deleting a
 # locally modified file) with their marker + resolve + commit
-# convergences, the colliding-patch fresh-marker recovery on the
-# no-local-changes path (the classic Archive: control keeps the hard die),
-# and the missing-base-file refusal.
+# convergences, the colliding-patch pull (a hard error whose recovery is
+# erase-setup --force + setup with fresh markers, after the
+# differs-from-the-status-copy rebase refusal), and the missing-base-file
+# refusal. The recorded-chain sections pin the status file's
+# `--- projeny base chain ---` record byte-exactly, its survival across
+# commit/resolve, the recorded-chain immunity (a middle link's commit
+# leaves the top link's status clean until the top link's setup adopts),
+# the setup lock files, and the user's key scenario (user 1 rebases a
+# 2-link chain and commits both files; user 2 pulls both and plain-setups
+# the consumer — exit 0, the consumer's .projeny byte-unchanged, the
+# checkout landed on the new base, the snapshot re-frozen, with and
+# without local changes).
 # The URL-retry sections cover PROJENY_URL_RETRY_SECONDS: the
 # single-project URL download's wait-then-one-more-try (with its env=0 off
 # switch and the 60-second default), the parallel Projeny:-link setups over
-# a shared URL base with and without the base argument, the coordinator's
+# a shared URL base (each consumer's chain-setup runs the base's own full
+# setup, whose out-of-batch download is deduplicated by the fallback mutex
+# and serialized by the setup locks), the coordinator's
 # wait-then-retry stage for download-blocked parallel projects (one wait
 # after the other setups, every failed package retried together, including
 # the out-of-plan chain bases and the still-failing summary, and
@@ -497,6 +522,59 @@ check_deps() {
 }
 
 check_deps
+
+# strip_status_chain <status-file>: drop the `--- projeny base chain ---
+# section from a status file, leaving everything before it and the
+# embedded copy from the `--- projeny content ---` delimiter on. This
+# turns a status file written by the current projeny into the shape an
+# OLDER projeny wrote (the base-chain record is optional); the sections
+# that exercise the legacy frozen-snapshot walk (the spurious-Modified
+# state (i), the rebase's workdir-as-is fallback and its displacement
+# pass) use it to reach states the recorded chain now makes unreachable.
+strip_status_chain() {
+    python3 - "$1" <<'STRIPCHAIN'
+import sys
+p = sys.argv[1]
+lines = open(p).read().split("\n")
+try:
+    start = lines.index("--- projeny base chain ---")
+except ValueError:
+    sys.exit(0)
+end = start + 1
+while end < len(lines) and lines[end] != "--- projeny content ---":
+    end += 1
+open(p, "w").write("\n".join(lines[:start] + lines[end:]))
+STRIPCHAIN
+}
+
+# status_chain_entry <status-file> <chain-file-path> <out-file>: extract the
+# recorded base-chain entry whose path matches <chain-file-path> from the
+# status file's `--- projeny base chain ---` section and write its raw bytes
+# to <out-file> (which the caller cmp's against a live .projeny file). Exits
+# nonzero when the section or the entry is missing, so callers must check the
+# exit status before trusting <out-file>.
+status_chain_entry() {
+    python3 - "$1" "$2" "$3" <<'CHAINEOF'
+import sys
+raw = open(sys.argv[1], "rb").read()
+start = raw.index(b"--- projeny base chain ---\n")
+start += len(b"--- projeny base chain ---\n")
+end = raw.index(b"--- projeny content ---\n", start)
+sec = raw[start:end]
+while sec:
+    if not sec.startswith(b"=== "):
+        sys.exit(2)
+    j = sec.index(b" ===\n")
+    path, count = sec[4:j].decode().rsplit(" (", 1)
+    count = int(count.rstrip(")"))
+    body = sec[j + 5:j + 5 + count]
+    if path == sys.argv[2]:
+        open(sys.argv[3], "wb").write(body)
+        sys.exit(0)
+    sec = sec[j + 5 + count + 1:]
+sys.exit(1)
+CHAINEOF
+}
 
 # wait_for_server <portfile> <server-pid>: wait up to 20 seconds for the
 # fixture server's port file to appear. python3 startup plus bind can take
@@ -20146,11 +20224,14 @@ fi
 
 # --------------- 335. create from another .projeny file (Projeny: base)
 # The .projeny-base form of create: the headers are composed as Projeny:/
-# Origname:/Name: (Origname: inherited from the base file's header, Name:
-# from the stem unless --origname names the checkout), setup runs right
-# away (freezing the base file's current bytes as .<stem>.snapshot), and
-# every refusal fires before anything is written: an --origname mismatch,
-# the same-directory law, and the one-.projeny-argument arity rule.
+# Name: (a chained file carries NO Origname: header — its origname is the
+# base chain's extraction top; Name: comes from the stem unless --origname
+# names the checkout, which in this form names ONLY the checkout), setup
+# runs right away (freezing the base file's current bytes as
+# .<stem>.snapshot), and every refusal fires before anything is written:
+# the same-directory law and the one-.projeny-argument arity rule (the old
+# --origname-vs-base-Origname mismatch die is gone — --origname just names
+# the checkout now).
 T335="$ROOT/t335"
 mkdir -p "$T335/sub"
 make_tarballs "$T335" fake
@@ -20173,10 +20254,12 @@ case "$out" in
     fail "the created line mentions the base file" "out: $out"
     ;;
 esac
-printf 'Projeny: foobase.projeny\nOrigname: fake-1.0\nName: bar\n\n' \
+printf 'Projeny: foobase.projeny\nName: bar\n\n' \
     > "$ROOT/t335-expected.projeny"
 expect_file_eq "the created file is byte-exact" \
     "$T335/bar.projeny" "$ROOT/t335-expected.projeny"
+expect_file_not_contains "the created chained file carries no Origname:" \
+    "$T335/bar.projeny" "Origname:"
 if [ -d "$T335/bar/src" ] && [ "$(cat "$T335/bar/README" 2>/dev/null)" = "hello v1" ]; then
     ok "create set up the checkout from the base extraction"
 else
@@ -20196,7 +20279,7 @@ else
 fi
 run_in "$T335" expect_ok "create with --comment exits 0" "$PROJENY" \
     create baz.projeny --comment "Blah blah" foobase.projeny
-printf 'Projeny: foobase.projeny\nOrigname: fake-1.0\nName: baz\n\n    Blah blah\n' \
+printf 'Projeny: foobase.projeny\nName: baz\n\n    Blah blah\n' \
     > "$ROOT/t335-expected-comment.projeny"
 expect_file_eq "the commented created file is byte-exact" \
     "$T335/baz.projeny" "$ROOT/t335-expected-comment.projeny"
@@ -20204,8 +20287,8 @@ run_in "$T335" expect_ok "create --origname matching the base exits 0" "$PROJENY
     create qux.projeny --origname fake-1.0 foobase.projeny
 expect_file_contains "the --origname create names the checkout" \
     "$T335/qux.projeny" "Name: fake-1.0"
-expect_file_contains "the --origname create inherits the base Origname" \
-    "$T335/qux.projeny" "Origname: fake-1.0"
+expect_file_not_contains "the --origname create still carries no Origname:" \
+    "$T335/qux.projeny" "Origname:"
 if [ -f "$T335/fake-1.0/README" ]; then
     ok "the --origname checkout directory is the checkout name"
 else
@@ -20213,20 +20296,27 @@ else
          "ls: $(ls -A "$T335" 2>&1)"
 fi
 out="$(cd "$T335" && "$PROJENY" create nope.projeny --origname other \
-    foobase.projeny 2>&1 || true)"
+    foobase.projeny 2>&1)"
+rc=$?
 case "$out" in
-*"the base file '$T335/foobase.projeny' extracts to 'fake-1.0', not 'other' (setup requires Origname: to match the base file's extraction)"*)
-    ok "an --origname mismatch with the base's Origname refuses"
+*"created '$T335/nope.projeny' (Name: 'other', base 'foobase.projeny')"*)
+    if [ $rc -eq 0 ]; then
+        ok "an --origname mismatch with the base's origname is not an error"
+    else
+        fail "an --origname mismatch with the base's origname is not an error" \
+             "message matched but exit=$rc"
+    fi
     ;;
 *)
-    fail "an --origname mismatch with the base's Origname refuses" "out: $out"
+    fail "an --origname mismatch with the base's origname is not an error" \
+         "exit=$rc out: $out"
     ;;
 esac
-if [ -e "$T335/nope.projeny" ]; then
-    fail "the refused --origname create wrote nothing" \
-         "ls: $(ls -A "$T335" 2>&1)"
+if [ -f "$T335/nope.projeny" ] && [ -f "$T335/other/README" ]; then
+    ok "the --origname-mismatch create wrote the file and the checkout"
 else
-    ok "the refused --origname create wrote nothing"
+    fail "the --origname-mismatch create wrote the file and the checkout" \
+         "ls: $(ls -A "$T335" 2>&1)"
 fi
 printf 'Projeny: filler.projeny\nOrigname: fake-1.0\nName: filler\n\n    Elsewhere.\n\n' \
     > "$T335/sub/base.projeny"
@@ -20317,11 +20407,17 @@ case "$out" in
     ;;
 esac
 
-# ------------------- 337. the frozen base law
-# Once .bar.snapshot exists, bar's setup/commit/status/package/extract all
-# reconstruct the base the snapshot records: the base file may gain
-# committed changes, and bar keeps using the old base until a rebase. The
-# snapshot bytes never move.
+# ------------------- 337. the adopted base law (setup) vs the frozen law
+# (read-only consumers)
+# Setup of a chained project CHAIN-SETS the base up first and then adopts
+# the base's CURRENT bytes: after foo gains a committed change, bar's next
+# setup lands the checkout on the new content (announcement, snapshot
+# re-frozen to the live base bytes, status re-recorded, foo.projeny
+# itself untouched by bar's setup). The read-only consumers
+# (commit/status/package/extract) keep the FROZEN law: they reconstruct
+# the recorded base (the recorded chain in the status file) and never
+# adopt, so a foo commit after bar's setup stays out of bar's checkout
+# and payloads until bar's next setup adopts it.
 T337="$ROOT/t337"
 make_tarballs "$T337" fake
 printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: foo\n\n    The base project.\n\n' \
@@ -20332,8 +20428,6 @@ printf 'Projeny: foo.projeny\nOrigname: fake-1.0\nName: bar\n\n    Based on foo.
     > "$T337/bar.projeny"
 run_in "$T337" expect_ok "the frozen-law fixture sets up bar" "$PROJENY" \
     setup bar.projeny
-cp "$T337/foo.projeny" "$ROOT/t337-foo-old.projeny"
-cp "$T337/.bar.snapshot" "$ROOT/t337-snap-old"
 python3 - "$T337/foo/src/a.c" <<'EOF'
 import sys
 p = sys.argv[1]
@@ -20341,36 +20435,42 @@ s = open(p).read().replace("int alpha = 1;", "int alpha = 555;")
 open(p, "w").write(s)
 EOF
 run_in "$T337" expect_ok "the base commits a change" "$PROJENY" commit foo.projeny
+cp "$T337/foo.projeny" "$ROOT/t337-foo-new.projeny"
 out="$(cd "$T337" && "$PROJENY" setup bar.projeny 2>&1)"
 rc=$?
 case "$out" in
-*"no local changes"*)
+*"projeny: the base file 'foo.projeny' changed content since the last setup; this setup adopts the new content"*)
     if [ $rc -eq 0 ]; then
-        ok "bar's re-setup after the base's commit is a noop"
+        ok "bar's setup after the base's commit announces the adoption"
     else
-        fail "bar's re-setup after the base's commit is a noop" \
-             "exit=$rc out: $out"
+        fail "bar's setup after the base's commit announces the adoption" \
+             "message matched but exit=$rc out: $out"
     fi
     ;;
 *)
-    fail "bar's re-setup after the base's commit is a noop" "out: $out"
+    fail "bar's setup after the base's commit announces the adoption" \
+         "exit=$rc out: $out"
     ;;
 esac
-expect_file_contains "bar's checkout still holds the old base" \
-    "$T337/bar/src/a.c" "int alpha = 1;"
-expect_file_not_contains "bar's checkout lacks the base's new commit" \
-    "$T337/bar/src/a.c" "alpha = 555"
+expect_file_contains "bar's checkout takes the base's new commit" \
+    "$T337/bar/src/a.c" "int alpha = 555;"
+if cmp -s "$T337/.bar.snapshot" "$ROOT/t337-foo-new.projeny"; then
+    ok "the adopting setup re-froze the snapshot to the live base bytes"
+else
+    fail "the adopting setup re-froze the snapshot to the live base bytes" \
+         "cmp: $T337/.bar.snapshot vs the new foo.projeny"
+fi
 out="$(cd "$T337" && "$PROJENY" status bar.projeny 2>&1)"
 rc=$?
 case "$out" in
 *"Modified:"*|*"Conflict:"*|*"Disappeared:"*)
-    fail "the status against the frozen base is clean" "out: $out"
+    fail "the status after the adoption is clean" "out: $out"
     ;;
 *)
     if [ $rc -eq 0 ]; then
-        ok "the status against the frozen base is clean"
+        ok "the status after the adoption is clean"
     else
-        fail "the status against the frozen base is clean" \
+        fail "the status after the adoption is clean" \
              "exit=$rc out: $out"
     fi
     ;;
@@ -20383,40 +20483,67 @@ open(p, "w").write(s)
 EOF
 run_in "$T337" expect_ok "bar commits its own edit" "$PROJENY" commit bar.projeny
 expect_file_contains "bar's commit was stored" "$T337/bar.projeny" "delta = 77"
+expect_file_not_contains "bar's commit does not carry the base's change" \
+    "$T337/bar.projeny" "alpha = 555"
+# The frozen law for the read-only consumers: foo commits again; bar's
+# status/checkout stay on the recorded base until bar's next setup.
+python3 - "$T337/foo/src/a.c" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("int alpha = 555;", "int alpha = 999;")
+open(p, "w").write(s)
+EOF
+run_in "$T337" expect_ok "the base commits again" "$PROJENY" commit foo.projeny
+out="$(cd "$T337" && "$PROJENY" status bar.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*)
+    fail "the status against the recorded base stays clean" "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "the status against the recorded base stays clean"
+    else
+        fail "the status against the recorded base stays clean" \
+             "exit=$rc out: $out"
+    fi
+    ;;
+esac
 run_in "$T337" expect_ok "bar's re-setup keeps the committed edit" "$PROJENY" \
     setup bar.projeny
 expect_file_contains "the re-setup keeps bar's edit" \
     "$T337/bar/src/a.c" "delta = 77"
-expect_file_contains "the re-setup keeps the old base" \
-    "$T337/bar/src/a.c" "int alpha = 1;"
-run_in "$T337" expect_ok "package of the frozen-base project exits 0" "$PROJENY" \
+expect_file_contains "the re-setup adopts the base's newest commit too" \
+    "$T337/bar/src/a.c" "int alpha = 999;"
+run_in "$T337" expect_ok "package of the recorded-base project exits 0" "$PROJENY" \
     package bar.projeny bar-out.tar.gz
 (cd "$T337" && tar -xzf bar-out.tar.gz)
-expect_file_contains "the package payload holds the old base" \
+expect_file_contains "the package payload holds the committed base" \
     "$T337/bar-out/README" "hello v1"
 expect_file_contains "the package payload holds bar's patch" \
     "$T337/bar-out/src/a.c" "delta = 77"
-expect_file_not_contains "the package payload lacks the base's new commit" \
-    "$T337/bar-out/src/a.c" "alpha = 555"
-run_in "$T337" expect_ok "extract of the frozen-base project exits 0" "$PROJENY" \
+expect_file_contains "the package payload holds the adopted base commit" \
+    "$T337/bar-out/src/a.c" "int alpha = 999;"
+run_in "$T337" expect_ok "extract of the recorded-base project exits 0" "$PROJENY" \
     extract bar.projeny bar-extracted
-expect_file_contains "the extract payload holds the old base" \
+expect_file_contains "the extract payload holds the committed base" \
     "$T337/bar-extracted/README" "hello v1"
 expect_file_contains "the extract payload holds bar's patch" \
     "$T337/bar-extracted/src/a.c" "delta = 77"
-if cmp -s "$T337/.bar.snapshot" "$ROOT/t337-snap-old"; then
-    ok "the frozen snapshot survived everything byte-exact"
+if cmp -s "$T337/.bar.snapshot" "$T337/foo.projeny"; then
+    ok "the snapshot holds the live base file's bytes"
 else
-    fail "the frozen snapshot survived everything byte-exact" \
-         "cmp: $T337/.bar.snapshot vs the saved copy"
+    fail "the snapshot holds the live base file's bytes" \
+         "cmp: $T337/.bar.snapshot vs foo.projeny"
 fi
 
 # ------------------- 338. zero-arg rebase: re-extract the committed base
 # `projeny rebase bar.projeny` with no base argument re-extracts the base
 # file's LIVE committed extraction (what foo.projeny holds NOW — not the
 # frozen snapshot, not foo's workdir), moves bar's patch onto it, and
-# overwrites .bar.snapshot with the new base bytes. A base whose origname
-# changed refreshes bar's Origname: header too.
+# overwrites .bar.snapshot with the new base bytes. Any leftover Origname:
+# header on the chained file is stripped (a chained file does not need
+# one).
 T338="$ROOT/t338"
 make_tarballs "$T338" fake
 printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: foo\n\n    The base project.\n\n' \
@@ -20484,9 +20611,10 @@ case "$out" in
     fi
     ;;
 esac
-# The Origname: refresh: the base itself rebases onto a new tarball (its
-# top-level directory becomes fake-2.0), and bar's zero-arg rebase picks up
-# both the new content and the new origname.
+# The Origname: strip: the base itself rebases onto a new tarball (its
+# top-level directory becomes fake-2.0), and bar's zero-arg rebase picks
+# up the new content while STRIPPING the obsolete Origname: header bar
+# carried.
 T338B="$ROOT/t338b"
 make_tarballs "$T338B" fake
 printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: foo2\n\n    The base project.\n\n' \
@@ -20515,8 +20643,8 @@ else
     fail "the zero-arg rebase onto the renamed base exits 0" \
          "exit=$rc out: $out"
 fi
-expect_file_contains "the rebase refreshed Origname" \
-    "$T338B/bar2.projeny" "Origname: fake-2.0"
+expect_file_not_contains "the rebase stripped the obsolete Origname:" \
+    "$T338B/bar2.projeny" "Origname:"
 expect_file_contains "the workdir has the new base's content" \
     "$T338B/bar2/README" "hello v2"
 expect_file_contains "the workdir keeps bar2's edit" \
@@ -20527,19 +20655,45 @@ else
     fail "the snapshot holds the renamed base's bytes" \
          "cmp: $T338B/.bar2.snapshot vs the new base file"
 fi
-expect_file_contains "the status embeds the refreshed Origname" \
-    "$T338B/.bar2.projeny.status" "Origname: fake-2.0"
+python3 - "$T338B/.bar2.projeny.status" <<'EOF'
+import sys
+raw = open(sys.argv[1], "rb").read()
+marker = b"--- projeny content ---\n"
+embedded = raw[raw.index(marker) + len(marker):]
+sys.exit(1 if b"Origname:" in embedded else 0)
+EOF
+if [ $? -eq 0 ]; then
+    ok "the status embeds the stripped header too"
+else
+    fail "the status embeds the stripped header too" \
+         "the embedded copy still carries Origname:"
+fi
+out="$(cd "$T338B" && "$PROJENY" setup bar2.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"obsolete Origname"*)
+    fail "the re-setup after the strip draws no Origname warning" "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "the re-setup after the strip draws no Origname warning"
+    else
+        fail "the re-setup after the strip draws no Origname warning" \
+             "exit=$rc out: $out"
+    fi
+    ;;
+esac
 out="$(cd "$T338B" && "$PROJENY" status bar2.projeny 2>&1)"
 rc=$?
 case "$out" in
 *"Modified:"*|*"Conflict:"*|*"Disappeared:"*)
-    fail "the origname-refresh status is clean" "out: $out"
+    fail "the origname-strip status is clean" "out: $out"
     ;;
 *)
     if [ $rc -eq 0 ]; then
-        ok "the origname-refresh status is clean"
+        ok "the origname-strip status is clean"
     else
-        fail "the origname-refresh status is clean" "exit=$rc out: $out"
+        fail "the origname-strip status is clean" "exit=$rc out: $out"
     fi
     ;;
 esac
@@ -20686,8 +20840,9 @@ mv "$ROOT/t340b-foo-away.projeny" "$T340B/foo.projeny"
 
 # ------------------- 341. rebase onto another .projeny file (base switch)
 # `projeny rebase bar.projeny foo2.projeny` switches the base: the Projeny:
-# header and Origname: are rewritten, .bar.snapshot is overwritten with the
-# new base's live bytes, and bar's patch moves onto the new extraction.
+# header is rewritten (any leftover Origname: line stripped — a chained
+# file does not need it), .bar.snapshot is overwritten with the new base's
+# live bytes, and bar's patch moves onto the new extraction.
 # The refusals (same-directory, missing, unparseable) touch nothing.
 T341="$ROOT/t341"
 mkdir -p "$T341/sub"
@@ -20729,8 +20884,8 @@ expect_file_contains "the switch rewrote the Projeny: header" \
     "$T341/bar.projeny" "Projeny: foo2.projeny"
 expect_file_not_contains "the old base file is gone from the header" \
     "$T341/bar.projeny" "foo1.projeny"
-expect_file_contains "the switch refreshed Origname" \
-    "$T341/bar.projeny" "Origname: fake-2.0"
+expect_file_not_contains "the switch stripped the obsolete Origname:" \
+    "$T341/bar.projeny" "Origname:"
 if cmp -s "$T341/.bar.snapshot" "$ROOT/t341-foo2.projeny"; then
     ok "the switch re-froze the snapshot with the new base's bytes"
 else
@@ -21061,12 +21216,14 @@ fi
 # ------------------- 344. a four-link chain + a middle-link zero-arg rebase
 # Chains compose: each link resolves ITS base through its own frozen
 # snapshot, so p4's committed extraction is p1's archive plus p2's, p3's,
-# and p4's committed patches. A zero-arg rebase of the middle link (p3)
-# re-extracts p2's LIVE committed extraction; the links above p3 keep their
-# frozen bases (.p2.snapshot still holds p1's bytes), and p4's frozen
-# snapshot keeps p3's old bytes — but extracting those bytes resolves p3's
-# base through p3's own (refreshed) snapshot, so p4's expected tree moves
-# under it until p4 reconciles and rebases itself.
+# and p4's committed patches. A committed change in the middle of the
+# chain flows UP through chain-setup: p3's next setup sets p2 up first and
+# adopts p2's new bytes (announcement, snapshot re-frozen), and p4's next
+# setup then picks the change up through p3's refreshed snapshot while its
+# own recorded base chain keeps its state clean — no .projeny file above
+# the committing link is ever rewritten. The zero-arg rebase of the middle
+# link (p3) re-extracts p2's LIVE committed extraction and regenerates the
+# patch; the upper links' frozen snapshots keep the bytes they recorded.
 T344="$ROOT/t344"
 make_tarballs "$T344" fake
 printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: p1\n\n    Link one.\n\n' \
@@ -21120,12 +21277,37 @@ s = open(p).read().replace("int delta = 1;", "int delta = 44;")
 open(p, "w").write(s)
 EOF
 run_in "$T344" expect_ok "p2 commits again" "$PROJENY" commit p2.projeny
-run_in "$T344" expect_ok "p3's frozen re-setup is a noop" "$PROJENY" \
-    setup p3.projeny
-expect_file_contains "p3's view is frozen" "$T344/p3/src/a.c" "delta = 1"
-run_in "$T344" expect_ok "p4's frozen re-setup is a noop" "$PROJENY" \
-    setup p4.projeny
-expect_file_contains "p4's view is frozen" "$T344/p4/src/a.c" "delta = 1"
+out="$(cd "$T344" && "$PROJENY" setup p3.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"projeny: the base file 'p2.projeny' changed content since the last setup; this setup adopts the new content"*)
+    if [ $rc -eq 0 ]; then
+        ok "p3's setup after p2's commit adopts it (announcement)"
+    else
+        fail "p3's setup after p2's commit adopts it (announcement)" \
+             "message matched but exit=$rc out: $out"
+    fi
+    ;;
+*)
+    fail "p3's setup after p2's commit adopts it (announcement)" \
+         "exit=$rc out: $out"
+    ;;
+esac
+expect_file_contains "p3's view takes p2's new commit" \
+    "$T344/p3/src/a.c" "delta = 44"
+expect_file_contains "p3's view keeps its own patch" \
+    "$T344/p3/src/a.c" "beta = 22"
+out="$(cd "$T344" && "$PROJENY" setup p4.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "p4's setup runs after p3's adoption"
+else
+    fail "p4's setup runs after p3's adoption" "exit=$rc out: $out"
+fi
+expect_file_contains "p4's view takes p2's new commit through p3's re-frozen snapshot" \
+    "$T344/p4/src/a.c" "delta = 44"
+expect_file_contains "p4's view keeps its own patch" \
+    "$T344/p4/src/a.c" "gamma = 33"
 out="$(cd "$T344" && "$PROJENY" rebase p3.projeny 2>&1)"
 rc=$?
 if [ $rc -eq 0 ]; then
@@ -21194,20 +21376,24 @@ else
          "cmp: $T344/.p4.snapshot vs the saved copy"
 fi
 out="$(cd "$T344" && "$PROJENY" status p4.projeny 2>&1)"
+rc=$?
 case "$out" in
-*"Modified: src/a.c"*)
-    ok "p4's expected tree moved with the middle link's rebase"
-    ;;
-*)
-    fail "p4's expected tree moved with the middle link's rebase" \
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*)
+    fail "p4's status stays clean across the middle link's rebase" \
          "out: $out"
     ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "p4's status stays clean across the middle link's rebase"
+    else
+        fail "p4's status stays clean across the middle link's rebase" \
+             "exit=$rc out: $out"
+    fi
+    ;;
 esac
-# p4 reconciles: the checkout is dirty, so --force erases it (the frozen
-# snapshot survives without --erase-snapshots) and the fresh setup
-# converges onto the moved tree.
-run_in "$T344" expect_ok "erase-setup --force clears p4's stale checkout" \
-    "$PROJENY" erase-setup p4.projeny --force
+# p4 reconciles by plain setup (the recorded patch applies onto the
+# adopted chain, so the checkout converges); the erase-setup --force +
+# fresh setup dance below re-checks the same convergence the hard way.
 run_in "$T344" expect_ok "p4's fresh setup converges" "$PROJENY" \
     setup p4.projeny
 out="$(cd "$T344" && "$PROJENY" status p4.projeny 2>&1)"
@@ -21317,11 +21503,25 @@ s = open(p).read().replace("int beta = 1;", "int beta = 300;")
 open(p, "w").write(s)
 EOF
 run_in "$T345" expect_ok "the base commits again" "$PROJENY" commit foo.projeny
-run_in "$T345" expect_ok "bar's setup stays frozen" "$PROJENY" \
-    setup bar.projeny
+out="$(cd "$T345" && "$PROJENY" setup bar.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"projeny: the base file 'foo.projeny' changed content since the last setup; this setup adopts the new content"*)
+    if [ $rc -eq 0 ]; then
+        ok "bar's setup with the base file back announces the adoption"
+    else
+        fail "bar's setup with the base file back announces the adoption" \
+             "message matched but exit=$rc out: $out"
+    fi
+    ;;
+*)
+    fail "bar's setup with the base file back announces the adoption" \
+         "exit=$rc out: $out"
+    ;;
+esac
 expect_file_contains "bar keeps its own committed edit" \
     "$T345/bar/src/b.c" "line one bar"
-expect_file_not_contains "bar lacks the base's new commit" \
+expect_file_contains "the adopting setup takes the base's new commit" \
     "$T345/bar/src/a.c" "beta = 300"
 out="$(run_in "$T345" "$PROJENY" erase-setup bar.projeny --erase-snapshots 2>&1)"
 rc=$?
@@ -21392,10 +21592,12 @@ else
 fi
 
 # ------------------- 346. Projeny:-mode parse errors
-# The hard-error paths: an Origname: that does not match the base
-# extraction's top-level directory, and the four parse refusals (both
-# mutual-exclusivity pairs, the plain-filename rule, and the missing
-# required header).
+# The Origname: law and the four parse refusals: a chained file that still
+# carries the obsolete Origname: header sets up fine (exit 0), draws
+# exactly one warning, and its value is ignored; a chained file without
+# one is silent; and the required-header die is mode-aware (Origname: is
+# required only for an Archive:/URL:-based file), alongside the
+# mutual-exclusivity pairs and the plain-filename rule.
 T346="$ROOT/t346"
 make_tarballs "$T346" fake
 printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: foo\n\n    The base project.\n\n' \
@@ -21404,13 +21606,55 @@ run_in "$T346" expect_ok "the parse fixture sets up the base" "$PROJENY" \
     setup foo.projeny
 printf 'Projeny: foo.projeny\nOrigname: wrong-name\nName: bad\n\n    Wrong Origname.\n\n' \
     > "$T346/bad.projeny"
-out="$(cd "$T346" && "$PROJENY" setup bad.projeny 2>&1 || true)"
+out="$(cd "$T346" && "$PROJENY" setup bad.projeny 2>&1)"
+rc=$?
+nwarn346="$(printf '%s\n' "$out" | grep -c "has an obsolete Origname: header")"
+if [ $rc -eq 0 ] && [ "$nwarn346" -eq 1 ]; then
+    ok "an obsolete Origname: on a chained file only draws one warning"
+else
+    fail "an obsolete Origname: on a chained file only draws one warning" \
+         "exit=$rc warnings=$nwarn346 out: $out"
+fi
 case "$out" in
-*"file '$T346/bad.projeny': Origname: is 'wrong-name' but the base extraction's top-level directory is 'fake-1.0'; fix the Origname: header or rebase"*)
-    ok "an Origname: mismatch with the base extraction dies"
+*"remove the Origname: line (if the project is already set up, 'projeny rebase $T346/bad.projeny' removes it for you)"*)
+    ok "the Origname warning names the rebase fix"
     ;;
 *)
-    fail "an Origname: mismatch with the base extraction dies" "out: $out"
+    fail "the Origname warning names the rebase fix" "out: $out"
+    ;;
+esac
+if [ "$(cat "$T346/bad/README" 2>/dev/null)" = "hello v1" ]; then
+    ok "the warned setup checked the chained checkout out anyway"
+else
+    fail "the warned setup checked the chained checkout out anyway" \
+         "ls: $(ls -A "$T346" 2>&1)"
+fi
+printf 'Projeny: foo.projeny\nName: clean\n\n    No Origname.\n\n' \
+    > "$T346/clean.projeny"
+out="$(cd "$T346" && "$PROJENY" setup clean.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"Origname"*)
+    fail "a chained file without Origname draws no warning" "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "a chained file without Origname draws no warning"
+    else
+        fail "a chained file without Origname draws no warning" \
+             "exit=$rc out: $out"
+    fi
+    ;;
+esac
+printf 'Archive: fake-1.0.tar.gz\nName: noorig\n\n    Archive mode needs Origname.\n\n' \
+    > "$T346/noorig.projeny"
+out="$(cd "$T346" && "$PROJENY" setup noorig.projeny 2>&1 || true)"
+case "$out" in
+*"file '$T346/noorig.projeny' is missing a required header (need Archive:, at least one URL: line, or a Projeny: line, plus Name: — and Origname: too for an Archive:/URL:-based file"*)
+    ok "an Archive:-based file missing Origname still refuses"
+    ;;
+*)
+    fail "an Archive:-based file missing Origname still refuses" "out: $out"
     ;;
 esac
 printf 'Archive: fake-1.0.tar.gz\nProjeny: foo.projeny\nOrigname: fake-1.0\nName: both\n\n    Both headers.\n\n' \
@@ -21462,7 +21706,7 @@ printf 'Origname: fake-1.0\nName: mh\n\n    No base header.\n\n' \
     > "$T346/mh.projeny"
 out="$(cd "$T346" && "$PROJENY" setup mh.projeny 2>&1 || true)"
 case "$out" in
-*"file '$T346/mh.projeny' is missing a required header (need Archive:, at least one URL: line, or a Projeny: line, plus Origname: and Name:)"*)
+*"file '$T346/mh.projeny' is missing a required header (need Archive:, at least one URL: line, or a Projeny: line, plus Name: — and Origname: too for an Archive:/URL:-based file (a Projeny:-based file does not need Origname:))"*)
     ok "a file with no base header refuses"
     ;;
 *)
@@ -21557,8 +21801,9 @@ expect_file_not_contains "the commit does not carry the old base's patch" \
 # ------------------- 348. a URL:-based base file
 # A Projeny:-based project whose base is URL:-based: bar's setup fetches
 # foo's archive on demand (the batch download phase never sees it), the
-# frozen snapshot still holds foo.projeny's bytes, and the frozen law
-# holds after foo commits.
+# frozen snapshot holds foo.projeny's bytes, a re-run downloads nothing,
+# and a foo commit is ADOPTED by bar's next setup (chain-setup + the
+# content-drift adoption) while the zero-arg rebase stays available.
 T348="$ROOT/t348"
 make_tarballs "$T348" fake
 h348="$("$PROJENY" hash "$T348/fake-1.0.tar.gz")"
@@ -21615,15 +21860,29 @@ EOF
 run_in "$T348" expect_ok "the URL-based base commits" "$PROJENY" \
     commit foou.projeny
 cp "$T348/foou.projeny" "$ROOT/t348-foou-new.projeny"
-run_in "$T348" expect_ok "baru's setup stays frozen" "$PROJENY" \
-    setup baru.projeny
-expect_file_contains "baru's checkout lacks the base's new commit" \
-    "$T348/baru/src/a.c" "int beta = 1;"
+out="$(cd "$T348" && "$PROJENY" setup baru.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"projeny: the base file 'foou.projeny' changed content since the last setup; this setup adopts the new content"*)
+    if [ $rc -eq 0 ]; then
+        ok "baru's setup announces the URL base's drift adoption"
+    else
+        fail "baru's setup announces the URL base's drift adoption" \
+             "message matched but exit=$rc out: $out"
+    fi
+    ;;
+*)
+    fail "baru's setup announces the URL base's drift adoption" \
+         "exit=$rc out: $out"
+    ;;
+esac
+expect_file_contains "baru's checkout takes the base's new commit" \
+    "$T348/baru/src/a.c" "int beta = 71;"
 if cmp -s "$T348/.baru.snapshot" "$ROOT/t348-foou-new.projeny"; then
-    fail "the frozen snapshot never tracks the live base" \
-         ".baru.snapshot was updated"
+    ok "the adopting setup re-froze the snapshot to the live base bytes"
 else
-    ok "the frozen snapshot never tracks the live base"
+    fail "the adopting setup re-froze the snapshot to the live base bytes" \
+         "cmp: $T348/.baru.snapshot vs the new foou.projeny"
 fi
 out="$(cd "$T348" && "$PROJENY" rebase baru.projeny 2>&1)"
 rc=$?
@@ -21932,19 +22191,21 @@ else
          "ls: $(ls "$T351B" 2>&1)"
 fi
 
-# ------------------- 352. the bricked 3-link chain: the guidance die and
-# the zero-arg rebase fallback
+# ------------------- 352. the moved-chain consumer: the recorded chain
+# pins the recorded state; setup refuses; the rebase recovers
 # A middle link's zero-arg rebase (p2) moves its frozen snapshot; a
 # downstream project (p3) whose committed patch touches a region the moved
-# chain rewrote can no longer build its expected tree (p3's frozen base
-# bytes resolve p2's base through p2's REFRESHED snapshot, and p3's patch
-# no longer applies onto the moved extraction). Every expected-tree
-# consumer dies with the per-command chain-moved guidance (status, diff,
-# the merge path of setup, the erase-setup check), while the zero-arg
-# rebase RECOVERS: it prints the workdir-as-is note, rebuilds the old side
-# by strict reverse-apply of the embedded patch onto a copy of the workdir,
-# runs the normal three-way merge against the live base's committed
-# extraction, and reports the conflict. The conflicting file carries inline
+# chain rewrote cannot rebuild from the moved extraction (p3's patch no
+# longer applies onto it). The recorded base chain in p3's status file
+# pins the recorded state, so the read-only consumers stay healthy:
+# status and diff are CLEAN (the beneath delta never masquerades as local
+# work) and erase-setup's check phase assesses the state and erases a
+# clean checkout. SETUP adopts the moved chain and DIES with the
+# patch-vs-base hard error naming both recoveries — no markers, the
+# workdir and status untouched. The zero-arg rebase recovers: the normal
+# three-way merge against the live base's committed extraction reports the
+# conflict (the recorded chain reconstructed the recorded base exactly, so
+# no workdir-as-is note prints), the conflicting file carries inline
 # markers with BOTH sides, .p3.snapshot is re-frozen with the live base
 # file's bytes, the conflict is recorded, and the usual resolve + commit
 # round-trip lands p3's delta merged onto the moved upstream.
@@ -21986,77 +22247,75 @@ run_in "$T352" expect_ok "p1 commits the same region" "$PROJENY" \
     commit p1.projeny
 run_in "$T352" expect_ok "the middle-link rebase is clean" "$PROJENY" \
     rebase p2.projeny
-# The chain moved under p3: every expected-tree consumer dies with the
-# per-command guidance (each names $T352/p3.projeny and both recoveries
-# verbatim; the verbs differ per command).
-moved352="the frozen base chain no longer reconstructs the recorded base (an upstream Projeny: link was rebased) and the patch does not apply onto the new content; run 'projeny rebase $T352/p3.projeny' to rebase from the workdir as-is, or 'projeny erase-setup --force $T352/p3.projeny' followed by 'projeny setup $T352/p3.projeny' to re-extract and re-apply with conflict markers"
-out="$(cd "$T352" && "$PROJENY" status "$T352/p3.projeny" 2>&1 || true)"
+# The chain moved under p3, but the recorded base chain pins the recorded
+# state: the read-only consumers stay healthy.
+out="$(cd "$T352" && "$PROJENY" status "$T352/p3.projeny" 2>&1)"
+rc=$?
 case "$out" in
-*"cannot status '$T352/p3.projeny': $moved352"*)
-    ok "status dies with the chain-moved guidance"
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*|*"cannot status"*)
+    fail "the status stays clean under the recorded base chain" "out: $out"
     ;;
 *)
-    fail "status dies with the chain-moved guidance" "out: $out"
+    if [ $rc -eq 0 ]; then
+        ok "the status stays clean under the recorded base chain"
+    else
+        fail "the status stays clean under the recorded base chain" \
+             "exit=$rc out: $out"
+    fi
     ;;
 esac
-out="$(cd "$T352" && "$PROJENY" diff "$T352/p3.projeny" 2>&1 || true)"
-case "$out" in
-*"cannot diff '$T352/p3.projeny': $moved352"*)
-    ok "diff dies with the chain-moved guidance"
-    ;;
-*)
-    fail "diff dies with the chain-moved guidance" "out: $out"
-    ;;
-esac
+out="$(cd "$T352" && "$PROJENY" diff "$T352/p3.projeny" 2>&1)"
+rc=$?
+if [ $rc -eq 0 ] && [ -z "$out" ]; then
+    ok "the diff stays empty under the recorded base chain"
+else
+    fail "the diff stays empty under the recorded base chain" \
+         "exit=$rc out: $out"
+fi
+moved352="the patch does not apply onto the committed extraction of its base 'p2.projeny' (the base's content moved under the patch — usually an upstream Projeny: link was rebased); setup does not rewrite the patch, so run 'projeny rebase $T352/p3.projeny' to rebase from the workdir as-is (that rewrites the patch and keeps the uncommitted work), or 'projeny erase-setup --force $T352/p3.projeny' followed by 'projeny setup $T352/p3.projeny' to re-extract and re-apply with conflict markers (that recovery deletes the checkout directory and discards the uncommitted work it holds; 'projeny rebase' keeps it)"
 out="$(cd "$T352" && "$PROJENY" setup "$T352/p3.projeny" 2>&1 || true)"
 case "$out" in
 *"cannot set up '$T352/p3.projeny': $moved352"*)
-    ok "the merge-path setup dies with the chain-moved guidance"
+    ok "setup dies with the patch-vs-base guidance"
     ;;
 *)
-    fail "the merge-path setup dies with the chain-moved guidance" "out: $out"
+    fail "setup dies with the patch-vs-base guidance" "out: $out"
     ;;
 esac
-out="$(cd "$T352" && "$PROJENY" erase-setup "$T352/p3.projeny" 2>&1 || true)"
-case "$out" in
-*"cannot erase-setup '$T352/p3.projeny': $moved352"*)
-    ok "the erase-setup check dies with the chain-moved guidance"
-    ;;
-*)
-    fail "the erase-setup check dies with the chain-moved guidance" \
-         "out: $out"
-    ;;
-esac
-if [ -d "$T352/p3/src" ] && \
-   grep -q "int delta = 99" "$T352/p3/src/a.c" && \
-   ! grep -q "int delta = 555" "$T352/p3/src/a.c"; then
-    ok "the refused commands left the bricked checkout untouched"
+if grep -q "int delta = 99" "$T352/p3/src/a.c" && \
+   ! grep -q "int delta = 555" "$T352/p3/src/a.c" && \
+   ! grep -q "<<<<<<<" "$T352/p3/src/a.c"; then
+    ok "the refused setup left the bricked checkout untouched"
 else
-    fail "the refused commands left the bricked checkout untouched" \
+    fail "the refused setup left the bricked checkout untouched" \
          "out: $(cat "$T352/p3/src/a.c" 2>&1)"
 fi
-# The zero-arg rebase recovers from the workdir as-is.
+# The zero-arg rebase recovers: the normal three-way merge runs against
+# the live base's committed extraction (no workdir-as-is note — the
+# recorded chain reconstructed the recorded base), and the conflict is
+# reported the usual way.
 out="$(cd "$T352" && "$PROJENY" rebase "$T352/p3.projeny" 2>&1)"
 rc=$?
 if [ $rc -eq 0 ]; then
-    ok "the fallback zero-arg rebase exits 0"
+    ok "the recovering zero-arg rebase exits 0"
 else
-    fail "the fallback zero-arg rebase exits 0" "exit=$rc out: $out"
+    fail "the recovering zero-arg rebase exits 0" "exit=$rc out: $out"
 fi
 case "$out" in
-*"projeny: the frozen base chain of '$T352/p3.projeny' no longer reconstructs the recorded base (an upstream Projeny: link was rebased); rebasing from the workdir as-is; files the patch does not touch take the new base's content (flagged as conflicts)"*)
-    ok "the fallback rebase prints the workdir-as-is note"
+*"rebasing from the workdir as-is"*)
+    fail "the rebase prints no workdir-as-is note (the recorded chain answered)" \
+         "out: $out"
     ;;
 *)
-    fail "the fallback rebase prints the workdir-as-is note" "out: $out"
+    ok "the rebase prints no workdir-as-is note (the recorded chain answered)"
     ;;
 esac
 case "$out" in
 *"projeny: rebased onto 'p2.projeny' with 1 conflict(s):"*"  src/a.c"*)
-    ok "the fallback rebase reports the conflict"
+    ok "the recovering rebase reports the conflict"
     ;;
 *)
-    fail "the fallback rebase reports the conflict" "out: $out"
+    fail "the recovering rebase reports the conflict" "out: $out"
     ;;
 esac
 expect_file_contains "the conflicted file keeps both marker sides" \
@@ -22117,6 +22376,18 @@ case "$out" in
     fi
     ;;
 esac
+# erase-setup's check phase assesses the state cleanly now (the recorded
+# chain answers the live-diff question), so a clean checkout erases
+# without --force — and the erase takes the setup lock file with it.
+run_in "$T352" expect_ok "the no-force erase-setup check passes on the assessable state" \
+    "$PROJENY" erase-setup p3.projeny
+if [ ! -e "$T352/p3" ] && [ ! -e "$T352/.p3.projeny.status" ] && \
+   [ ! -e "$T352/.p3.projeny.lock" ]; then
+    ok "the assessable checkout, status, and setup lock erase without --force"
+else
+    fail "the assessable checkout, status, and setup lock erase without --force" \
+         "ls: $(ls -A "$T352" 2>&1)"
+fi
 
 # ------------------- 353. the fallback's conservative path: files whose
 # reverse-apply fails keep their workdir bytes
@@ -22242,9 +22513,11 @@ case "$out" in
     fi
     ;;
 esac
-# The binary shape: a committed binary modify cannot be reversed at all
-# (the literals are one-directional), and it fails to apply onto the moved
-# chain (p1 rewrote the same file), so the fixup keeps the workdir bytes.
+# The binary shape: a committed binary modify cannot be merged by the
+# three-way (the literals are one-directional), and it fails to apply onto
+# the moved chain (p1 rewrote the same file), so the conflicted rebase
+# flags the file and keeps its workdir bytes (the same outcome the
+# fallback's conservative path produces on the legacy-status variant).
 T353B="$ROOT/t353b"
 mkdir -p "$T353B/fake-1.0/src"
 printf 'int alpha = 1;\n\nint beta = 1;\n\nint gamma = 1;\n\nint delta = 1;\n' \
@@ -22280,12 +22553,19 @@ run_in "$T353B" expect_ok "p1 commits the same binary file" "$PROJENY" \
 run_in "$T353B" expect_ok "the binary middle-link rebase is clean" "$PROJENY" \
     rebase p2.projeny
 out="$(cd "$T353B" && "$PROJENY" status "$T353B/p3.projeny" 2>&1 || true)"
+rc=$?
 case "$out" in
-*"cannot status '$T353B/p3.projeny': the frozen base chain no longer reconstructs the recorded base"*)
-    ok "the binary brick dies with the chain-moved guidance"
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*|*"cannot status"*)
+    fail "the binary consumer's status stays clean under the recorded chain" \
+         "out: $out"
     ;;
 *)
-    fail "the binary brick dies with the chain-moved guidance" "out: $out"
+    if [ $rc -eq 0 ]; then
+        ok "the binary consumer's status stays clean under the recorded chain"
+    else
+        fail "the binary consumer's status stays clean under the recorded chain" \
+             "exit=$rc out: $out"
+    fi
     ;;
 esac
 out="$(cd "$T353B" && "$PROJENY" rebase "$T353B/p3.projeny" 2>&1)"
@@ -22868,11 +23148,15 @@ fi
 
 # ------------------- 358. the non-conflicting spurious state after a
 # middle-link rebase (state (i)) takes the workdir-as-is fallback
-# When the moved chain does NOT collide with the downstream patch, the
-# expected tree still builds — it has simply moved, and status reports the
-# upstream deltas as a spurious Modified:. The recorded base has, however,
-# demonstrably moved UNDER the files the patch touches, so the zero-arg
-# rebase no longer refuses (both halves of the old refusal were wrong
+# With the recorded base chain the downstream recorded state is PINNED: a
+# middle link's rebase leaves p3's status clean, and this whole section's
+# machinery needs the LEGACY shape — the base-chain record stripped (a
+# status file an older projeny wrote) — so the frozen-snapshot walk moves
+# when the beneath link's snapshot moved: the expected tree still builds —
+# it has simply moved, and status reports the upstream deltas as a
+# spurious Modified:. The recorded base has, however, demonstrably moved
+# UNDER the files the patch touches, so the zero-arg rebase no longer
+# refuses (both halves of the old refusal were wrong
 # here: committing folds the upstream deltas into the patch, and
 # erase-setup --force destroys the checkout): the mismatch is classified
 # against the patch's touched files and the workdir-as-is fallback
@@ -22920,6 +23204,26 @@ run_in "$T358" expect_ok "p1 commits a different region" "$PROJENY" \
     commit p1.projeny
 run_in "$T358" expect_ok "the middle-link rebase is clean" "$PROJENY" \
     rebase p2.projeny
+# The recorded chain pins the recorded state: p3's status is CLEAN (the
+# beneath delta never masquerades as local work).
+out="$(cd "$T358" && "$PROJENY" status "$T358/p3.projeny" 2>&1)"
+rc=$?
+case "$out" in
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*|*"cannot status"*)
+    fail "the recorded chain keeps the state-(i) status clean" "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "the recorded chain keeps the state-(i) status clean"
+    else
+        fail "the recorded chain keeps the state-(i) status clean" \
+             "exit=$rc out: $out"
+    fi
+    ;;
+esac
+# Now take the record away (a status file an older projeny wrote) to reach
+# the legacy frozen-snapshot walk the rest of the section exercises.
+strip_status_chain "$T358/.p3.projeny.status"
 out="$(cd "$T358" && "$PROJENY" status "$T358/p3.projeny" 2>&1)"
 rc=$?
 case "$out" in
@@ -23539,12 +23843,14 @@ esac
 # conflict markers and records Conflict: entries. Until they are resolved,
 # the chain-moved guidance `status` used to die with was circular: its own
 # advice — rebase, commit — is refused while conflicts are unresolved. So
-# status now prints the recorded state (exactly like the classic
+# status prints the recorded state (exactly like the classic
 # conflicted state: the Status:/Conflict: lines) plus a note that the live
 # diff is unavailable while the recorded patch does not apply onto the
-# frozen base chain, and exits 0. The contrast is pinned first: with NO
-# conflicts recorded, the same bricked state still dies with the guidance
-# (see 352). The resolve + commit round-trip still converges afterwards.
+# frozen base chain, and exits 0. The contrast pinned first: with NO
+# conflicts recorded, the recorded chain answers the live-diff question
+# and the same bricked state reports CLEAN (see 352); once the fresh
+# recovery lands markers, the interim status takes over. The resolve +
+# commit round-trip still converges afterwards.
 T363="$ROOT/t363"
 make_tarballs "$T363" fake
 printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: p1\n\n    Link one.\n\n' \
@@ -23584,13 +23890,19 @@ run_in "$T363" expect_ok "p1 commits the same region" "$PROJENY" \
 run_in "$T363" expect_ok "the middle-link rebase is clean" "$PROJENY" \
     rebase p2.projeny
 out="$(cd "$T363" && "$PROJENY" status "$T363/p3.projeny" 2>&1 || true)"
+rc=$?
 case "$out" in
-*"cannot status '$T363/p3.projeny': the frozen base chain no longer reconstructs the recorded base"*)
-    ok "the bricked status still dies with the guidance when nothing is conflicted"
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*|*"cannot status"*)
+    fail "the clean bricked state reports clean under the recorded chain" \
+         "out: $out"
     ;;
 *)
-    fail "the bricked status still dies with the guidance when nothing is conflicted" \
-         "out: $out"
+    if [ $rc -eq 0 ]; then
+        ok "the clean bricked state reports clean under the recorded chain"
+    else
+        fail "the clean bricked state reports clean under the recorded chain" \
+             "exit=$rc out: $out"
+    fi
     ;;
 esac
 run_in "$T363" expect_ok "erase-setup --force clears the bricked checkout" \
@@ -23678,14 +23990,24 @@ esac
 # content STANDS outside the pre-images — symmetric with untouched files —
 # and the file is flagged (markerless) for the user to inspect; the
 # convergence matches what erase-setup --force + setup produces on the
-# identical state. The fixture: 30 `int varNN = 1;` lines (blank-separated,
-# so varNN sits at line 2N-1: var03 at 5, var29 at 57 — far outside the
-# var03 hunk's pre-image). p2 commits var03=11; p3 commits var03=22; p1
-# commits var29 1->555; rebase p2 (clean); rebase p3 (zero-arg) must exit 0
-# with the displacement flag on src/a.c, var29 CONVERGED at 555, var03's
-# delta intact, and NO var29 reversion hunk in the regenerated patch — then
-# resolve + commit converges (status clean, re-setup noop, the committed
-# patch carries p3's delta but not the reversion). The state-(ii) variant
+# identical state. The recorded base chain pins the recorded state, so the
+# repro-A shape reaches that machinery two ways today: on a consumer with
+# the record (p3), the clean rebase is a PLAIN clean rebase (no note, no
+# flags — the beneath delta never masquerades as local work); on a
+# consumer whose status file lacks the record (r3 — an older projeny
+# wrote it, the base-chain section stripped), the frozen-snapshot walk
+# moves under the rebase, the workdir-as-is fallback engages, and the
+# displacement flag stands. The fixture: 30 `int varNN = 1;` lines
+# (blank-separated, so varNN sits at line 2N-1: var03 at 5, var29 at 57 —
+# far outside the var03 hunk's pre-image). p2 commits var03=11; p3 commits
+# var03=22 and r3 commits var03=44; p1 commits var29 1->555; rebase p2
+# (clean). p3's recorded-chain status stays clean and its zero-arg rebase
+# converges without any flag; r3's legacy status shows the spurious move
+# and its rebase must exit 0 with the workdir-as-is note, the displacement
+# flag on src/a.c, var29 CONVERGED at 555, var03's delta intact, and NO
+# var29 reversion hunk in the regenerated patch — then resolve + commit
+# converges (status clean, re-setup noop, the committed patch carries r3's
+# delta but not the reversion). The state-(ii) variant
 # follows: an upstream commit with one change INSIDE the pre-image (var10,
 # q3's removed line — the patch no longer applies onto the moved chain)
 # converges with one OUTSIDE it (var29, committed earlier): inside, markers
@@ -23739,10 +24061,50 @@ p = sys.argv[1]
 s = open(p).read().replace("int var29 = 1;", "int var29 = 555;")
 open(p, "w").write(s)
 EOF
+run_in "$T364" expect_ok "p3 commits var03=22" "$PROJENY" commit p3.projeny
+# r3: a second consumer of the same base whose status file will be stripped
+# to the legacy shape below (set up BEFORE the middle link's rebase, so its
+# frozen snapshot still holds p2's old bytes).
+printf 'Projeny: p2.projeny\nOrigname: var-1.0\nName: r3\n\n    Legacy-status link.\n\n' \
+    > "$T364/r3.projeny"
+run_in "$T364" expect_ok "the repro-A fixture sets up r3" "$PROJENY" \
+    setup r3.projeny
+python3 - "$T364/r3/src/a.c" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("int var03 = 11;", "int var03 = 44;")
+open(p, "w").write(s)
+EOF
+run_in "$T364" expect_ok "r3 commits var03=44" "$PROJENY" commit r3.projeny
+python3 - "$T364/p1/src/a.c" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("int var29 = 1;", "int var29 = 555;")
+open(p, "w").write(s)
+EOF
 run_in "$T364" expect_ok "p1 commits var29 1->555 far outside the pre-image" \
     "$PROJENY" commit p1.projeny
 run_in "$T364" expect_ok "the middle-link rebase is clean" "$PROJENY" \
     rebase p2.projeny
+# The recorded chain pins p3's recorded state: the status stays clean and
+# the rebase is a PLAIN clean rebase — no workdir-as-is note, no
+# displacement flag, no conflicts at all.
+out="$(cd "$T364" && "$PROJENY" status "$T364/p3.projeny" 2>&1)"
+rc=$?
+case "$out" in
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*|*"cannot status"*)
+    fail "the repro-A status stays clean under the recorded chain" \
+         "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "the repro-A status stays clean under the recorded chain"
+    else
+        fail "the repro-A status stays clean under the recorded chain" \
+             "exit=$rc out: $out"
+    fi
+    ;;
+esac
 out="$(cd "$T364" && "$PROJENY" rebase "$T364/p3.projeny" 2>&1)"
 rc=$?
 if [ $rc -eq 0 ]; then
@@ -23751,19 +24113,11 @@ else
     fail "the repro-A rebase exits 0" "exit=$rc out: $out"
 fi
 case "$out" in
-*"projeny: the frozen base chain of '$T364/p3.projeny' no longer reconstructs the recorded base (an upstream Projeny: link was rebased); rebasing from the workdir as-is; files the patch does not touch take the new base's content (flagged as conflicts)"*)
-    ok "the repro-A rebase prints the workdir-as-is note"
+*"rebasing from the workdir as-is"*|*"conflict(s)"*)
+    fail "the recorded-chain rebase takes the plain path" "out: $out"
     ;;
 *)
-    fail "the repro-A rebase prints the workdir-as-is note" "out: $out"
-    ;;
-esac
-case "$out" in
-*"projeny: rebased onto 'p2.projeny' with 1 conflict(s):"*"  src/a.c"*)
-    ok "the repro-A rebase flags the displaced file"
-    ;;
-*)
-    fail "the repro-A rebase flags the displaced file" "out: $out"
+    ok "the recorded-chain rebase takes the plain path"
     ;;
 esac
 expect_file_contains "the upstream move CONVERGED in the repro-A checkout" \
@@ -23776,43 +24130,80 @@ expect_file_not_contains "the regenerated patch carries no var29 reversion hunk"
     "$T364/p3.projeny" "-int var29 = 555"
 expect_file_not_contains "the regenerated patch carries no var29 restore hunk" \
     "$T364/p3.projeny" "+int var29 = 1"
-expect_file_contains "the displacement flag is recorded in the status" \
+expect_file_not_contains "the recorded-chain rebase flags nothing" \
     "$T364/.p3.projeny.status" "Conflict: src/a.c"
+# The legacy-status variant: strip r3's base-chain record (an older projeny
+# wrote it) so the frozen-snapshot walk moves with the middle link's
+# re-frozen snapshot — the displacement-pass machinery the record pins
+# away otherwise.
+strip_status_chain "$T364/.r3.projeny.status"
+out="$(cd "$T364" && "$PROJENY" rebase "$T364/r3.projeny" 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the legacy-status repro-A rebase exits 0"
+else
+    fail "the legacy-status repro-A rebase exits 0" "exit=$rc out: $out"
+fi
+case "$out" in
+*"projeny: the frozen base chain of '$T364/r3.projeny' no longer reconstructs the recorded base (an upstream Projeny: link was rebased); rebasing from the workdir as-is; files the patch does not touch take the new base's content (flagged as conflicts)"*)
+    ok "the legacy-status rebase prints the workdir-as-is note"
+    ;;
+*)
+    fail "the legacy-status rebase prints the workdir-as-is note" \
+         "out: $out"
+    ;;
+esac
+case "$out" in
+*"projeny: rebased onto 'p2.projeny' with 1 conflict(s):"*"  src/a.c"*)
+    ok "the legacy-status rebase flags the displaced file"
+    ;;
+*)
+    fail "the legacy-status rebase flags the displaced file" "out: $out"
+    ;;
+esac
+expect_file_contains "the upstream move CONVERGED in the legacy-status checkout" \
+    "$T364/r3/src/a.c" "int var29 = 555"
+expect_file_not_contains "the reverted upstream move is gone from the legacy checkout" \
+    "$T364/r3/src/a.c" "int var29 = 1;"
+expect_file_contains "r3's delta stays intact in the legacy checkout" \
+    "$T364/r3/src/a.c" "int var03 = 44"
+expect_file_contains "the displacement flag is recorded in the status" \
+    "$T364/.r3.projeny.status" "Conflict: src/a.c"
 # The convergence the fallback produced must equal what erase-setup --force
 # + setup yields on the identical state: compare against a copy BEFORE the
 # round-trip below destroys the conflicted state.
 cp -a "$T364" "$ROOT/t364-erase"
 run_in "$ROOT/t364-erase" expect_ok "the identical state erases cleanly" \
-    "$PROJENY" erase-setup p3.projeny --force
+    "$PROJENY" erase-setup r3.projeny --force
 run_in "$ROOT/t364-erase" expect_ok "the fresh setup converges without conflicts" \
-    "$PROJENY" setup p3.projeny
-cmp -s "$ROOT/t364-erase/p3/src/a.c" "$T364/p3/src/a.c"
+    "$PROJENY" setup r3.projeny
+cmp -s "$ROOT/t364-erase/r3/src/a.c" "$T364/r3/src/a.c"
 if [ $? -eq 0 ]; then
     ok "the fallback's content equals the erase-setup + setup recovery's"
 else
     fail "the fallback's content equals the erase-setup + setup recovery's" \
-         "cmp: $ROOT/t364-erase/p3/src/a.c vs $T364/p3/src/a.c"
+         "cmp: $ROOT/t364-erase/r3/src/a.c vs $T364/r3/src/a.c"
 fi
 # The usual resolve + commit round-trip: the checkout already holds the
 # converged content (no markers), so the resolution is bookkeeping only;
-# the commit regenerates the patch against the moved base — p3's delta
+# the commit regenerates the patch against the moved base — r3's delta
 # rides, the upstream move is the base's own content, and the old bug's
 # reversion hunks never appear.
 run_in "$T364" expect_ok "the displacement flag resolves" "$PROJENY" \
-    resolve p3.projeny src/a.c
+    resolve r3.projeny src/a.c
 run_in "$T364" expect_ok "the repro-A resolution commits" "$PROJENY" \
-    commit p3.projeny
-expect_file_contains "the committed patch keeps p3's own delta" \
-    "$T364/p3.projeny" "-int var03 = 11"
-expect_file_contains "the committed patch lands p3's delta" \
-    "$T364/p3.projeny" "+int var03 = 22"
+    commit r3.projeny
+expect_file_contains "the committed patch keeps r3's own delta" \
+    "$T364/r3.projeny" "-int var03 = 11"
+expect_file_contains "the committed patch lands r3's delta" \
+    "$T364/r3.projeny" "+int var03 = 44"
 expect_file_not_contains "the committed patch carries no var29 reversion" \
-    "$T364/p3.projeny" "-int var29 = 555"
+    "$T364/r3.projeny" "-int var29 = 555"
 expect_file_not_contains "the committed patch carries no var29 restore" \
-    "$T364/p3.projeny" "+int var29 = 1"
+    "$T364/r3.projeny" "+int var29 = 1"
 expect_file_not_contains "the committed patch carries no marker lines" \
-    "$T364/p3.projeny" "<<<<<<<"
-out="$(cd "$T364" && "$PROJENY" status "$T364/p3.projeny" 2>&1)"
+    "$T364/r3.projeny" "<<<<<<<"
+out="$(cd "$T364" && "$PROJENY" status "$T364/r3.projeny" 2>&1)"
 rc=$?
 case "$out" in
 *"Modified:"*|*"Conflict:"*|*"Disappeared:"*)
@@ -23827,7 +24218,7 @@ case "$out" in
     fi
     ;;
 esac
-out="$(cd "$T364" && "$PROJENY" setup p3.projeny 2>&1)"
+out="$(cd "$T364" && "$PROJENY" setup r3.projeny 2>&1)"
 case "$out" in
 *"no local changes"*)
     ok "the re-setup after the repro-A round-trip is a noop"
@@ -24103,25 +24494,29 @@ fi
 rm -rf "$ROOT/t365b-ref"
 
 # ------------------- 366. the git-pull switch that also changed foo's
-# patch (and removed the tarball)
+# patch (and removed the vendored tarball)
 # The vendoring rule in action: switching a .projeny file to a Projeny:
 # link removes the tarball it used to vendor. Setup must not need it: the
 # old base's expected tree is reconstructed from the archive snapshot the
 # original setup froze, and the new tree comes from bar.projeny's
-# committed extraction (bar is empty-patched, so only foo's rewritten
-# patch — the hand-written gamma->200 body the pull added — shapes the
-# checkout).
+# committed extraction — bar is URL:-based (its archive lives outside the
+# directory, where the vendored copy's origin is), so its own chain-setup
+# serves from its hash-verified snapshot and the removed tarball stays
+# removed. bar is empty-patched, so only foo's rewritten patch — the
+# hand-written gamma->200 body the pull added — shapes the checkout.
 T366="$ROOT/t366"
 make_tarballs "$T366" fake
+mkdir -p "$ROOT/t366-away"
+cp "$T366/fake-1.0.tar.gz" "$ROOT/t366-away/fake-1.0.tar.gz"
 printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: foo\n\n    Free prose (indented).\n\n' \
     > "$T366/foo.projeny"
 run_in "$T366" expect_ok "the tarball-removal fixture sets up foo" "$PROJENY" \
     setup foo.projeny
-printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: bar\n\n    Free prose (indented).\n\n' \
-    > "$T366/bar.projeny"
+h366="$("$PROJENY" hash "$ROOT/t366-away/fake-1.0.tar.gz")"
+printf 'URL: file://%s/fake-1.0.tar.gz %s\nOrigname: fake-1.0\nName: bar\n\n    Free prose (indented).\n\n' \
+    "$ROOT/t366-away" "$h366" > "$T366/bar.projeny"
 cat > "$T366/foo.projeny" <<'PJEOF'
 Projeny: bar.projeny
-Origname: fake-1.0
 Name: foo
 
     Free prose (indented).
@@ -24170,15 +24565,31 @@ else
 fi
 expect_file_contains "the status embeds the adopted Projeny: header" \
     "$T366/.foo.projeny.status" "Projeny: bar.projeny"
+if [ ! -e "$T366/fake-1.0.tar.gz" ]; then
+    ok "the removed vendored tarball stays removed"
+else
+    fail "the removed vendored tarball stays removed" \
+         "ls: $(ls -A "$T366" 2>&1)"
+fi
 out="$(cd "$T366" && "$PROJENY" setup foo.projeny 2>&1)"
 case "$out" in
-*"projeny: re-set up 'foo' from 'bar.projeny' (no local changes)"*)
-    ok "the tarball-removal switch re-sets up idempotently"
+*"downloading"*)
+    fail "the tarball-removal switch re-sets up idempotently (and downloads nothing)" \
+         "out: $out"
     ;;
 *)
-    fail "the tarball-removal switch re-sets up idempotently" "out: $out"
+    case "$out" in
+    *"projeny: re-set up 'foo' from 'bar.projeny' (no local changes)"*)
+        ok "the tarball-removal switch re-sets up idempotently"
+        ;;
+    *)
+        fail "the tarball-removal switch re-sets up idempotently" \
+             "out: $out"
+        ;;
+    esac
     ;;
 esac
+rm -rf "$ROOT/t366-away"
 
 # ------------------- 367. the git-pull switch where bar.projeny has
 # committed changes the previous base didn't have
@@ -25102,15 +25513,21 @@ case "$out" in
     ;;
 esac
 
-# ------------------- 376. a colliding patch after the switch sets up with
-# fresh markers (the no-local-changes recovery)
+# ------------------- 376. a colliding patch after the switch is a HARD
+# setup error; the recovery is erase-setup --force + a fresh setup
 # foo.projeny committed gamma->200; bar.projeny committed the IDENTICAL
 # change; the pull repointed foo at bar but FORGOT to drop foo's now-
-# redundant patch. The no-local-changes path recovers instead of dying:
-# the patch no longer applies onto the adopted chain, so the fresh setup
-# lands it with inline `<<<<<<< current` / `>>>>>>> patched` markers (both
-# sides hold gamma = 200 — the patch's intent already equals the chain's
-# content), exits 1, and records the conflict. Resolve + commit
+# redundant patch. Setup of a recorded state whose committed patch does
+# not apply onto the adopted chain is the patch-vs-base HARD ERROR: it
+# names both recoveries, leaves the checkout, the status file, and the
+# .projeny file byte-untouched (the snapshot MAY have been re-frozen by
+# the base adoption before the die — sanctioned; the recovery re-freezes
+# anyway), and lands no markers. The zero-arg rebase is not a recovery
+# here: the pull rewrote the file, so rebase's merge-first precondition
+# refuses. The working recovery is erase-setup --force + setup, whose
+# fresh path lands inline `<<<<<<< current` / `>>>>>>> patched` markers
+# (both sides hold gamma = 200 — the patch's intent already equals the
+# chain's content), exits 1, and records the conflict. Resolve + commit
 # regenerates the patch, which normalizes to NOTHING (the redundant patch
 # is gone entirely), and the follow-up setup is a plain noop. The classic
 # control: an Archive:-based file in the same state keeps the bare hard
@@ -25162,15 +25579,74 @@ diff --git a/foo/src/a.c b/foo/src/a.c
  int delta = 1;
 PJEOF
 leftconf376='projeny: setup left conflicts (exit 1); fix them, then `resolve` each file and `commit`'
+cp "$T376/foo.projeny" "$ROOT/t376-file-before"
+cp "$T376/.foo.projeny.status" "$ROOT/t376-status-before"
+cp "$T376/foo/src/a.c" "$ROOT/t376-workdir-before"
+out="$(cd "$T376" && "$PROJENY" setup foo.projeny 2>&1)"
+rc=$?
+pvb376="the patch does not apply onto the committed extraction of its base 'bar.projeny' (the base's content moved under the patch — usually an upstream Projeny: link was rebased); setup does not rewrite the patch, so run 'projeny rebase $T376/foo.projeny' to rebase from the workdir as-is (that rewrites the patch and keeps the uncommitted work), or 'projeny erase-setup --force $T376/foo.projeny' followed by 'projeny setup $T376/foo.projeny' to re-extract and re-apply with conflict markers (that recovery deletes the checkout directory and discards the uncommitted work it holds; 'projeny rebase' keeps it)"
+case "$out" in
+*"cannot set up '$T376/foo.projeny': $pvb376"*)
+    if [ $rc -ne 0 ]; then
+        ok "the colliding redundant patch is a hard setup error"
+    else
+        fail "the colliding redundant patch is a hard setup error" \
+             "message matched but exit=$rc"
+    fi
+    ;;
+*)
+    fail "the colliding redundant patch is a hard setup error" \
+         "exit=$rc out: $out"
+    ;;
+esac
+case "$out" in
+*"<<<<<<<"*|*"$leftconf376"*)
+    fail "the hard error lands no markers and no conflict note" "out: $out"
+    ;;
+*)
+    ok "the hard error lands no markers and no conflict note"
+    ;;
+esac
+if cmp -s "$T376/foo.projeny" "$ROOT/t376-file-before"; then
+    ok "the hard error left foo.projeny untouched"
+else
+    fail "the hard error left foo.projeny untouched" "foo.projeny changed"
+fi
+if cmp -s "$T376/.foo.projeny.status" "$ROOT/t376-status-before"; then
+    ok "the hard error left the status file untouched"
+else
+    fail "the hard error left the status file untouched" "status changed"
+fi
+if cmp -s "$T376/foo/src/a.c" "$ROOT/t376-workdir-before"; then
+    ok "the hard error left the checkout untouched"
+else
+    fail "the hard error left the checkout untouched" "checkout changed"
+fi
+# The zero-arg rebase is not a recovery here: the pull rewrote the file, so
+# rebase's merge-first precondition refuses.
+out="$(cd "$T376" && "$PROJENY" rebase foo.projeny 2>&1 || true)"
+case "$out" in
+*"'$T376/foo.projeny' differs from the copy in '$T376/.foo.projeny.status'; run setup to merge first"*)
+    ok "the zero-arg rebase refuses the rewritten file (merge first)"
+    ;;
+*)
+    fail "the zero-arg rebase refuses the rewritten file (merge first)" \
+         "out: $out"
+    ;;
+esac
+# The working recovery: erase-setup --force + setup re-extracts with the
+# fresh paths' conflict markers.
+run_in "$T376" expect_ok "erase-setup --force clears the bricked state" \
+    "$PROJENY" erase-setup foo.projeny --force
 out="$(cd "$T376" && "$PROJENY" setup foo.projeny 2>&1)"
 rc=$?
 case "$out" in
-*"projeny: re-set up 'foo' from 'bar.projeny' (no local changes) with 1 conflict(s):"*"  src/a.c"*)
+*"from 'bar.projeny' with 1 conflict(s):"*"  src/a.c"*)
     ok "the colliding redundant patch sets up with fresh markers"
     ;;
 *)
     fail "the colliding redundant patch sets up with fresh markers" \
-         "out: $out"
+         "exit=$rc out: $out"
     ;;
 esac
 case "$out" in
@@ -25909,11 +26385,14 @@ out="$(cd "$T379A" && "$PROJENY" setup -j2 urlbase.projeny link1.projeny \
     link2.projeny 2>&1)"
 rc=$?
 ndl379="$(printf '%s\n' "$out" | grep -c "downloading")"
+# Five no-local-changes reports: urlbase's own re-setup plus one nested
+# chain-setup of urlbase per consumer (the setup locks serialize them),
+# plus each consumer's own re-setup.
 nnolc379="$(printf '%s\n' "$out" | grep -c "(no local changes)")"
-if [ $rc -eq 0 ] && [ "$ndl379" -eq 0 ] && [ "$nnolc379" -eq 3 ]; then
-    ok "the re-run downloads nothing and reports all three as unchanged"
+if [ $rc -eq 0 ] && [ "$ndl379" -eq 0 ] && [ "$nnolc379" -eq 5 ]; then
+    ok "the re-run downloads nothing and reports every setup as unchanged"
 else
-    fail "the re-run downloads nothing and reports all three as unchanged" \
+    fail "the re-run downloads nothing and reports every setup as unchanged" \
          "exit=$rc downloading=$ndl379 no-local-changes=$nnolc379 out: $out"
 fi
 # The links-WITHOUT-the-base variant at -j2, -j1, and -j8, each in a fresh
@@ -25924,7 +26403,11 @@ for j379 in 2 1 8; do
     out="$(cd "$T379J" && "$PROJENY" setup -j$j379 link1.projeny \
         link2.projeny 2>&1)"
     rc=$?
-    nfb379="$(printf '%s\n' "$out" | grep -c "downloading 'fake-1.0.tar.gz' outside the batch download phase (Projeny-based project: its base chain's archive is fetched on demand)")"
+    # One on-demand fetch per invocation: each consumer's chain-setup runs
+    # the base's own full setup (serialized by the setup locks), whose
+    # out-of-plan download the fallback mutex deduplicates — the first
+    # nested setup fetches, the second finds urlbase set up and skips.
+    nfb379="$(printf '%s\n' "$out" | grep -c "downloading 'fake-1.0.tar.gz' outside the batch download phase")"
     if [ $rc -eq 0 ] && [ "$nfb379" -eq 1 ]; then
         ok "the -j$j379 links-without-base setup exits 0 with one fallback note"
     else
@@ -26054,11 +26537,16 @@ else
              "got $nfo380 failed-to-obtain lines (out: $out)"
     fi
     ngrd380="$(printf '%s\n' "$t380" | grep -c "needs archive 'fake-1.0.tar.gz', but the parallel download phase failed to obtain it")"
+    # The guard error is reported by the BASE project's label now: once for
+    # urlbase's own argument setup and once per consumer's nested
+    # chain-setup of it (each nested setup runs the base's full setup, and
+    # a base setup that dies propagates its error to the consumer — the
+    # consumers carry no guard lines of their own).
     nurl380="$(printf '%s\n' "$t380" | grep -c "projeny: \[urlbase.projeny\] error: 'urlbase' needs archive")"
-    nlnk380a="$(printf '%s\n' "$t380" | grep -c "projeny: \[link1.projeny\] error: 'urlbase' needs archive")"
-    nlnk380b="$(printf '%s\n' "$t380" | grep -c "projeny: \[link2.projeny\] error: 'urlbase' needs archive")"
-    if [ "$ngrd380" -eq 3 ] && [ "$nurl380" -eq 1 ] && [ "$nlnk380a" -eq 1 ] && \
-       [ "$nlnk380b" -eq 1 ]; then
+    nlnk380a="$(printf '%s\n' "$t380" | grep -c "projeny: \[link1.projeny\] error:")"
+    nlnk380b="$(printf '%s\n' "$t380" | grep -c "projeny: \[link2.projeny\] error:")"
+    if [ "$ngrd380" -eq 3 ] && [ "$nurl380" -eq 3 ] && [ "$nlnk380a" -eq 0 ] && \
+       [ "$nlnk380b" -eq 0 ]; then
         ok "all three blocked projects report the labeled guard error"
     else
         fail "all three blocked projects report the labeled guard error" \
@@ -26279,7 +26767,10 @@ else
     else
         fail "the out-of-plan coordinated retry exits 0" "exit=$rc out: $out"
     fi
-    nfb381="$(printf '%s\n' "$t381" | grep -c "downloading 'fake-1.0.tar.gz' outside the batch download phase (Projeny-based project: its base chain's archive is fetched on demand)")"
+    # One on-demand fetch per worker: each link's chain-setup runs the
+    # base's own setup, whose out-of-plan download prints the labeled
+    # fallback note (two workers, two notes).
+    nfb381="$(printf '%s\n' "$t381" | grep -c "downloading 'fake-1.0.tar.gz' outside the batch download phase")"
     if [ "$nfb381" -eq 2 ]; then
         ok "each blocked worker announced its on-demand chain fetch"
     else
@@ -29432,8 +29923,17 @@ else
     fail "the third re-gzip hashes differently again" "both: $h418c"
 fi
 rm -f "$T418/.fake-1.0.tar.gz.snapshot"
-expect_fail "the setup dies again before the erase recovery" "$PROJENY" \
+run_in "$T418" expect_fail "the setup dies again before the erase recovery" "$PROJENY" \
     setup fake.projeny
+out="$(cd "$T418" && "$PROJENY" setup fake.projeny 2>&1 || true)"
+case "$out" in
+*"does not match the base this checkout was set up from"*)
+    ok "the second die names the recorded-base mismatch"
+    ;;
+*)
+    fail "the second die names the recorded-base mismatch" "out: $out"
+    ;;
+esac
 run_in "$T418" expect_ok "erase-setup --force discards the checkout" \
     "$PROJENY" erase-setup --force fake.projeny
 run_in "$T418" expect_ok "the fresh setup after the erase converges" \
@@ -30403,6 +30903,828 @@ else
     fail "post-commit status is clean over the carried riders" \
          "$(cat "$ROOT/t433-status2.out")"
 fi
+
+
+# ------------------- 434. the user's key scenario: a pulled rebase of a
+# 2-link chain lands on the next plain setup
+# user1 works in one checkout: bar.projeny (Archive:-based) and foo.projeny
+# (Projeny: bar.projeny). They commit a change in bar, rebase foo onto the
+# moved bar (zero-arg), and "commit" both .projeny files (their new bytes
+# are saved aside — that is what a git commit would carry). user2's
+# checkout was set up from the OLD committed bytes; the pull overwrites
+# both files in place (the committed bytes are copied over them) and user2
+# runs plain `projeny setup foo.projeny`: the chain-setup brings bar's own
+# checkout to its committed state first, the content-drift adoption
+# re-freezes foo's snapshot to the new bar bytes, and the checkout lands
+# on the new base state — while foo.projeny itself stays BYTE-UNCHANGED
+# (setup never rewrites the consumer's file) and the follow-up status is
+# clean. The variant: user3 had a local non-conflicting edit in foo's
+# checkout; the same setup MERGES it onto the new base (both contents
+# present) with the same byte-unchanged .projeny file and re-frozen
+# snapshot.
+T434="$ROOT/t434"
+mkdir -p "$T434/user1"
+make_tarballs "$T434/user1" fake
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: bar\n\n    The base.\n\n' \
+    > "$T434/user1/bar.projeny"
+printf 'Projeny: bar.projeny\nName: foo\n\n    The consumer.\n\n' \
+    > "$T434/user1/foo.projeny"
+run_in "$T434/user1" expect_ok "user1 sets up the chain" "$PROJENY" \
+    setup foo.projeny
+python3 - "$T434/user1/bar/src/a.c" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("int gamma = 1;", "int gamma = 777;")
+open(p, "w").write(s)
+EOF
+run_in "$T434/user1" expect_ok "user1 commits the bar change" "$PROJENY" \
+    commit bar.projeny
+run_in "$T434/user1" expect_ok "user1 rebases foo onto the moved bar" "$PROJENY" \
+    rebase foo.projeny
+run_in "$T434/user1" expect_ok "user1 commits foo" "$PROJENY" \
+    commit foo.projeny
+cp "$T434/user1/bar.projeny" "$ROOT/t434-bar-committed.projeny"
+cp "$T434/user1/foo.projeny" "$ROOT/t434-foo-committed.projeny"
+cp "$T434/user1/foo/src/a.c" "$ROOT/t434-converged-a.c"
+# user2: a checkout set up from the OLD committed bytes, then the pull.
+T434U="$ROOT/t434/user2"
+mkdir -p "$T434U"
+cp "$T434/user1/fake-1.0.tar.gz" "$T434U/"
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: bar\n\n    The base.\n\n' \
+    > "$T434U/bar.projeny"
+printf 'Projeny: bar.projeny\nName: foo\n\n    The consumer.\n\n' \
+    > "$T434U/foo.projeny"
+run_in "$T434U" expect_ok "user2 sets up from the old committed bytes" "$PROJENY" \
+    setup foo.projeny
+cp "$ROOT/t434-bar-committed.projeny" "$T434U/bar.projeny"
+cp "$ROOT/t434-foo-committed.projeny" "$T434U/foo.projeny"
+out="$(cd "$T434U" && "$PROJENY" setup foo.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"projeny: the base file 'bar.projeny' changed content since the last setup; this setup adopts the new content"*)
+    if [ $rc -eq 0 ]; then
+        ok "user2's setup announces the base adoption"
+    else
+        fail "user2's setup announces the base adoption" \
+             "message matched but exit=$rc out: $out"
+    fi
+    ;;
+*)
+    fail "user2's setup announces the base adoption" "exit=$rc out: $out"
+    ;;
+esac
+case "$out" in
+*"setting up base 'bar.projeny' of"*" first"*)
+    ok "user2's setup chain-sets bar up first"
+    ;;
+*)
+    fail "user2's setup chain-sets bar up first" "out: $out"
+    ;;
+esac
+if cmp -s "$T434U/foo.projeny" "$ROOT/t434-foo-committed.projeny"; then
+    ok "user2's setup left foo.projeny byte-unchanged"
+else
+    fail "user2's setup left foo.projeny byte-unchanged" "foo.projeny changed"
+fi
+if cmp -s "$T434U/foo/src/a.c" "$ROOT/t434-converged-a.c"; then
+    ok "user2's checkout landed on the new base state"
+else
+    fail "user2's checkout landed on the new base state" \
+         "$(diff "$ROOT/t434-converged-a.c" "$T434U/foo/src/a.c" 2>&1 | head -5)"
+fi
+if cmp -s "$T434U/.foo.snapshot" "$T434U/bar.projeny"; then
+    ok "user2's snapshot re-froze to the new bar bytes"
+else
+    fail "user2's snapshot re-froze to the new bar bytes" \
+         "cmp: $T434U/.foo.snapshot vs bar.projeny"
+fi
+if cmp -s "$T434U/bar/src/a.c" "$T434/user1/bar/src/a.c"; then
+    ok "the chain-setup landed bar's own checkout on its committed state"
+else
+    fail "the chain-setup landed bar's own checkout on its committed state" \
+         "$(diff "$T434/user1/bar/src/a.c" "$T434U/bar/src/a.c" 2>&1 | head -5)"
+fi
+python3 - "$T434U/.foo.projeny.status" "$ROOT/t434-foo-committed.projeny" <<'EOF'
+import sys
+raw = open(sys.argv[1], "rb").read()
+marker = b"--- projeny content ---\n"
+i = raw.index(marker) + len(marker)
+embedded = raw[i:]
+want = open(sys.argv[2], "rb").read()
+sys.exit(0 if embedded == want else 1)
+EOF
+if [ $? -eq 0 ]; then
+    ok "the status file embeds the new foo bytes verbatim"
+else
+    fail "the status file embeds the new foo bytes verbatim" \
+         "embedded copy differs from the committed foo.projeny"
+fi
+out="$(cd "$T434U" && "$PROJENY" status foo.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*)
+    fail "user2's follow-up status is clean" "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "user2's follow-up status is clean"
+    else
+        fail "user2's follow-up status is clean" "exit=$rc out: $out"
+    fi
+    ;;
+esac
+# The variant: user3's checkout carried a local non-conflicting edit.
+T434V="$ROOT/t434/user3"
+mkdir -p "$T434V"
+cp "$T434/user1/fake-1.0.tar.gz" "$T434V/"
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: bar\n\n    The base.\n\n' \
+    > "$T434V/bar.projeny"
+printf 'Projeny: bar.projeny\nName: foo\n\n    The consumer.\n\n' \
+    > "$T434V/foo.projeny"
+run_in "$T434V" expect_ok "user3 sets up from the old committed bytes" "$PROJENY" \
+    setup foo.projeny
+python3 - "$T434V/foo/src/a.c" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("int alpha = 1;", "int alpha = 42;")
+open(p, "w").write(s)
+EOF
+cp "$ROOT/t434-bar-committed.projeny" "$T434V/bar.projeny"
+cp "$ROOT/t434-foo-committed.projeny" "$T434V/foo.projeny"
+out="$(cd "$T434V" && "$PROJENY" setup foo.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"projeny: the base file 'bar.projeny' changed content since the last setup; this setup adopts the new content"*)
+    if [ $rc -eq 0 ]; then
+        ok "user3's setup adopts the new base and merges the local edit"
+    else
+        fail "user3's setup adopts the new base and merges the local edit" \
+             "message matched but exit=$rc out: $out"
+    fi
+    ;;
+*)
+    fail "user3's setup adopts the new base and merges the local edit" \
+         "exit=$rc out: $out"
+    ;;
+esac
+case "$out" in
+*"merged local changes onto 'foo'"*)
+    ok "user3's setup reports the merge"
+    ;;
+*)
+    fail "user3's setup reports the merge" "out: $out"
+    ;;
+esac
+expect_file_contains "user3's checkout keeps the local edit" \
+    "$T434V/foo/src/a.c" "int alpha = 42;"
+expect_file_contains "user3's checkout carries the new base's commit" \
+    "$T434V/foo/src/a.c" "int gamma = 777;"
+if cmp -s "$T434V/foo.projeny" "$ROOT/t434-foo-committed.projeny"; then
+    ok "user3's setup left foo.projeny byte-unchanged too"
+else
+    fail "user3's setup left foo.projeny byte-unchanged too" \
+         "foo.projeny changed"
+fi
+if cmp -s "$T434V/.foo.snapshot" "$T434V/bar.projeny"; then
+    ok "user3's snapshot re-froze to the new bar bytes too"
+else
+    fail "user3's snapshot re-froze to the new bar bytes too" \
+         "cmp: $T434V/.foo.snapshot vs bar.projeny"
+fi
+
+# ------------------- 435. the Origname: law on a chained file
+# A Projeny:-based file that still carries the obsolete Origname: header
+# sets up NORMALLY (exit 0, the checkout correct) with exactly one
+# warning line naming the header and the rebase fix; a chained file
+# without one is silent. The zero-arg rebase strips the header, and the
+# next setup warns no more. An Archive:-based file missing Origname: still
+# dies with the mode-aware required-header message.
+T435="$ROOT/t435"
+make_tarballs "$T435" fake
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: foo\n\n    The base.\n\n' \
+    > "$T435/foo.projeny"
+run_in "$T435" expect_ok "the origname-law fixture sets up the base" "$PROJENY" \
+    setup foo.projeny
+printf 'Projeny: foo.projeny\nOrigname: fake-1.0\nName: bar\n\n    Carries the obsolete header.\n\n' \
+    > "$T435/bar.projeny"
+out="$(cd "$T435" && "$PROJENY" setup bar.projeny 2>&1)"
+rc=$?
+nwarn435="$(printf '%s\n' "$out" | grep -c "has an obsolete Origname: header")"
+if [ $rc -eq 0 ] && [ "$nwarn435" -eq 1 ]; then
+    ok "the obsolete Origname: setup exits 0 with exactly one warning"
+else
+    fail "the obsolete Origname: setup exits 0 with exactly one warning" \
+         "exit=$rc warnings=$nwarn435 out: $out"
+fi
+if [ "$(cat "$T435/bar/README" 2>/dev/null)" = "hello v1" ]; then
+    ok "the warned setup checked the chained checkout out correctly"
+else
+    fail "the warned setup checked the chained checkout out correctly" \
+         "ls: $(ls -A "$T435" 2>&1)"
+fi
+run_in "$T435" expect_ok "the zero-arg rebase strips the header" \
+    "$PROJENY" rebase bar.projeny
+expect_file_not_contains "the rebase removed the Origname: line" \
+    "$T435/bar.projeny" "Origname:"
+out="$(cd "$T435" && "$PROJENY" setup bar.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"Origname"*)
+    fail "the next setup warns no more" "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "the next setup warns no more"
+    else
+        fail "the next setup warns no more" "exit=$rc out: $out"
+    fi
+    ;;
+esac
+printf 'Projeny: foo.projeny\nName: bare\n\n    Never carried one.\n\n' \
+    > "$T435/bare.projeny"
+out="$(cd "$T435" && "$PROJENY" setup bare.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"Origname"*)
+    fail "a chained file without Origname draws no warning" "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "a chained file without Origname draws no warning"
+    else
+        fail "a chained file without Origname draws no warning" \
+             "exit=$rc out: $out"
+    fi
+    ;;
+esac
+h435="$("$PROJENY" hash "$T435/fake-1.0.tar.gz")"
+printf 'URL: file://%s/fake-1.0.tar.gz %s\nName: noorigu\n\n    URL mode needs Origname too.\n\n' \
+    "$T435" "$h435" > "$T435/noorigu.projeny"
+out="$(cd "$T435" && "$PROJENY" setup noorigu.projeny 2>&1 || true)"
+case "$out" in
+*"file '$T435/noorigu.projeny' is missing a required header (need Archive:, at least one URL: line, or a Projeny: line, plus Name: — and Origname: too for an Archive:/URL:-based file"*)
+    ok "a URL:-based file missing Origname still refuses"
+    ;;
+*)
+    fail "a URL:-based file missing Origname still refuses" "out: $out"
+    ;;
+esac
+
+# ------------------- 436. chain-setup: the base is set up first,
+# depth-first, and its failure refuses the consumer
+# Setting up ONLY the consumer creates the base's checkout (the chain is
+# walked bottom to top: the base line precedes the nested setup's lines,
+# which precede the consumer's own). A base setup that exits nonzero —
+# here a fresh setup of the base whose patch collides with ITS base, which
+# lands conflict markers and returns 1 — makes the consumer's setup die
+# with the chain guidance naming the resolve-then-retry recovery.
+T436="$ROOT/t436"
+make_tarballs "$T436" fake
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: bar\n\n    The base.\n\n' \
+    > "$T436/bar.projeny"
+printf 'Projeny: bar.projeny\nName: foo\n\n    The consumer.\n\n' \
+    > "$T436/foo.projeny"
+out="$(cd "$T436" && "$PROJENY" setup foo.projeny 2>&1)"
+rc=$?
+if [ $rc -eq 0 ]; then
+    ok "the consumer-only setup exits 0"
+else
+    fail "the consumer-only setup exits 0" "exit=$rc out: $out"
+fi
+lbase436="$(printf '%s\n' "$out" | grep -n "setting up base 'bar.projeny' of" | head -1 | cut -d: -f1)"
+lsetup436="$(printf '%s\n' "$out" | grep -n "set up 'bar' from 'fake-1.0.tar.gz'" | head -1 | cut -d: -f1)"
+lfoo436="$(printf '%s\n' "$out" | grep -n "set up 'foo' from 'bar.projeny'" | head -1 | cut -d: -f1)"
+if [ -n "$lbase436" ] && [ -n "$lsetup436" ] && [ -n "$lfoo436" ] && \
+   [ "$lbase436" -lt "$lsetup436" ] && [ "$lsetup436" -lt "$lfoo436" ]; then
+    ok "the chain-setup output is depth-first (base line, base setup, consumer)"
+else
+    fail "the chain-setup output is depth-first (base line, base setup, consumer)" \
+         "base=$lbase436 setup=$lsetup436 foo=$lfoo436 out: $out"
+fi
+if [ -f "$T436/bar/README" ] && [ "$(cat "$T436/bar/README")" = "hello v1" ]; then
+    ok "the base's checkout was created by the consumer's setup"
+else
+    fail "the base's checkout was created by the consumer's setup" \
+         "ls: $(ls -A "$T436" 2>&1)"
+fi
+if cmp -s "$T436/.foo.snapshot" "$T436/bar.projeny"; then
+    ok "the consumer's snapshot froze the base file's bytes"
+else
+    fail "the consumer's snapshot froze the base file's bytes" \
+         "cmp: $T436/.foo.snapshot vs bar.projeny"
+fi
+# The failure propagation: a base whose own setup lands conflicts (a fresh
+# setup of a chained base whose patch collides) refuses the consumer.
+T436F="$ROOT/t436-fail"
+mkdir -p "$T436F/fake-1.0/src"
+printf 'int alpha = 555;\n\nint beta = 1;\n\nint gamma = 1;\n\nint delta = 1;\n' \
+    > "$T436F/fake-1.0/src/a.c"
+printf 'hello v1\n' > "$T436F/fake-1.0/README"
+(cd "$T436F" && tar -czf fake-1.0.tar.gz fake-1.0 && rm -rf fake-1.0)
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: p1\n\n    Link one.\n\n' \
+    > "$T436F/p1.projeny"
+cat > "$T436F/p2.projeny" <<'PJEOF'
+Projeny: p1.projeny
+Name: p2
+
+    Link two.
+
+diff --git a/p2/src/a.c b/p2/src/a.c
+--- a/p2/src/a.c
++++ b/p2/src/a.c
+@@ -1,7 +1,7 @@
+-int alpha = 1;
++int alpha = 42;
+
+ int beta = 1;
+
+ int gamma = 1;
+
+ int delta = 1;
+PJEOF
+printf 'Projeny: p2.projeny\nName: p3\n\n    Link three.\n\n' \
+    > "$T436F/p3.projeny"
+out="$(cd "$T436F" && "$PROJENY" setup p3.projeny 2>&1 || true)"
+case "$out" in
+*"cannot set up"*"p3.projeny': setting up its base 'p2.projeny' left conflicts; resolve them (and commit) in the base project first, then run 'projeny setup"*"p3.projeny' again"*)
+    ok "a conflicted base setup refuses the consumer with the chain guidance"
+    ;;
+*)
+    fail "a conflicted base setup refuses the consumer with the chain guidance" \
+         "out: $out"
+    ;;
+esac
+grep -q "^Conflict:" "$T436F/.p2.projeny.status" 2>/dev/null
+if [ $? -eq 0 ]; then
+    ok "the base's conflict was recorded for the user to resolve"
+else
+    fail "the base's conflict was recorded for the user to resolve" \
+         "ls: $(ls -A "$T436F" 2>&1)"
+fi
+if [ ! -e "$T436F/p3" ] && [ ! -e "$T436F/.p3.projeny.status" ]; then
+    ok "the refused consumer left no checkout or status behind"
+else
+    fail "the refused consumer left no checkout or status behind" \
+         "ls: $(ls -A "$T436F" 2>&1)"
+fi
+
+# ------------------- 437. the recorded base chain in the status file
+# Every chained setup records the RESOLVED base chain (a length-framed,
+# byte-exact entry per chain file, top-base first) before the embedded
+# copy. The record survives commit and resolve, and it makes the
+# recorded-state reconstructions immune to beneath links' snapshots
+# moving: a middle link's commit leaves the top link's status CLEAN until
+# the top link's own setup chain-sets the middle link up and adopts the
+# new bytes.
+T437="$ROOT/t437"
+make_tarballs "$T437" fake
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: p1\n\n    Link one.\n\n' \
+    > "$T437/p1.projeny"
+printf 'Projeny: p1.projeny\nName: p2\n\n    Link two.\n\n' \
+    > "$T437/p2.projeny"
+printf 'Projeny: p2.projeny\nName: p3\n\n    Link three.\n\n' \
+    > "$T437/p3.projeny"
+run_in "$T437" expect_ok "the recorded-chain fixture sets up p3" "$PROJENY" \
+    setup p3.projeny
+expect_file_contains "the status carries the base-chain section" \
+    "$T437/.p3.projeny.status" "--- projeny base chain ---"
+python3 - "$T437/.p3.projeny.status" "$T437/p2.projeny" "$T437/p2.projeny" \
+    "$T437/p1.projeny" "$T437/p1.projeny" <<'EOF'
+import sys
+raw = open(sys.argv[1], "rb").read()
+start = raw.index(b"--- projeny base chain ---\n") + len(b"--- projeny base chain ---\n")
+end = raw.index(b"--- projeny content ---\n", start)
+sec = raw[start:end]
+entries = []
+while sec:
+    if not sec.startswith(b"=== "):
+        sys.exit(2)
+    j = sec.index(b" ===\n")
+    header = sec[4:j].decode()
+    path, count = header.rsplit(" (", 1)
+    count = int(count.rstrip(")"))
+    body = sec[j + 5:j + 5 + count]
+    entries.append((path, body))
+    sec = sec[j + 5 + count + 1:]
+want = [(sys.argv[2], sys.argv[3]), (sys.argv[4], sys.argv[5])]
+ok = len(entries) == len(want)
+if ok:
+    for (p, b), (wp, wb) in zip(entries, want):
+        if p != wp or b != open(wb, "rb").read():
+            ok = False
+sys.exit(0 if ok else 1)
+EOF
+if [ $? -eq 0 ]; then
+    ok "the chain entries are byte-exact, top-base first, with their paths"
+else
+    fail "the chain entries are byte-exact, top-base first, with their paths" \
+         "entries differ from p2.projeny then p1.projeny"
+fi
+python3 - "$T437/p3/src/a.c" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("int delta = 1;", "int delta = 90;")
+open(p, "w").write(s)
+EOF
+run_in "$T437" expect_ok "p3 commits its edit" "$PROJENY" commit p3.projeny
+expect_file_contains "the chain record survives the commit" \
+    "$T437/.p3.projeny.status" "--- projeny base chain ---"
+# A middle-link commit: p2's recorded state changes, but p3's recorded
+# chain pins ITS recorded state, so p3's status stays clean...
+python3 - "$T437/p2/src/a.c" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("int alpha = 1;", "int alpha = 21;")
+open(p, "w").write(s)
+EOF
+run_in "$T437" expect_ok "p2 commits its edit" "$PROJENY" commit p2.projeny
+out="$(cd "$T437" && "$PROJENY" status p3.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*)
+    fail "the middle-link commit leaves p3's status clean" "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "the middle-link commit leaves p3's status clean"
+    else
+        fail "the middle-link commit leaves p3's status clean" \
+             "exit=$rc out: $out"
+    fi
+    ;;
+esac
+# ...and p3's own setup then chain-sets p2 up (reaching p2's committed
+# state) and adopts the new bytes, keeping p3's own committed patch.
+out="$(cd "$T437" && "$PROJENY" setup p3.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"projeny: the base file 'p2.projeny' changed content since the last setup; this setup adopts the new content"*)
+    if [ $rc -eq 0 ]; then
+        ok "p3's setup adopts the middle link's commit"
+    else
+        fail "p3's setup adopts the middle link's commit" \
+             "message matched but exit=$rc out: $out"
+    fi
+    ;;
+*)
+    fail "p3's setup adopts the middle link's commit" "exit=$rc out: $out"
+    ;;
+esac
+expect_file_contains "the adopted checkout carries p2's new commit" \
+    "$T437/p3/src/a.c" "int alpha = 21;"
+expect_file_contains "the adopted checkout keeps p3's own patch" \
+    "$T437/p3/src/a.c" "int delta = 90;"
+expect_file_not_contains "p3's setup never rewrote p3.projeny" \
+    "$T437/p3.projeny" "alpha = 21"
+if cmp -s "$T437/.p3.snapshot" "$T437/p2.projeny"; then
+    ok "the adoption re-froze the snapshot to the live middle-link bytes"
+else
+    fail "the adoption re-froze the snapshot to the live middle-link bytes" \
+         "cmp: $T437/.p3.snapshot vs p2.projeny"
+fi
+out="$(cd "$T437" && "$PROJENY" status p3.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*)
+    fail "the status after the adoption is clean" "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "the status after the adoption is clean"
+    else
+        fail "the status after the adoption is clean" "exit=$rc out: $out"
+    fi
+    ;;
+esac
+
+# ------------------- 438. the setup lock file
+# Setup of a chained project holds a lock file next to the .projeny file
+# (`.<f>.projeny.lock`, flock-held for the whole run) so concurrent setups
+# of projects that share a base serialize on the base instead of racing on
+# its status file and workdir. The file lingers after the setup (the lock
+# is released by closing the descriptor) and erase-setup removes it with
+# the rest of the setup state. Two consumers set up concurrently in one
+# -j2 run converge with an intact base.
+T438="$ROOT/t438"
+make_tarballs "$T438" fake
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: bar\n\n    The base.\n\n' \
+    > "$T438/bar.projeny"
+printf 'Projeny: bar.projeny\nName: foo\n\n    The consumer.\n\n' \
+    > "$T438/foo.projeny"
+run_in "$T438" expect_ok "the lock fixture sets up the chain" "$PROJENY" \
+    setup foo.projeny
+if [ -f "$T438/.foo.projeny.lock" ] && [ -f "$T438/.bar.projeny.lock" ]; then
+    ok "setup created the lock files next to the .projeny files"
+else
+    fail "setup created the lock files next to the .projeny files" \
+         "ls: $(ls -A "$T438" 2>&1)"
+fi
+run_in "$T438" expect_ok "erase-setup removes the consumer's lock" \
+    "$PROJENY" erase-setup foo.projeny
+if [ ! -e "$T438/.foo.projeny.lock" ] && [ -f "$T438/.bar.projeny.lock" ]; then
+    ok "the erased consumer's lock is gone (the base's stays)"
+else
+    fail "the erased consumer's lock is gone (the base's stays)" \
+         "ls: $(ls -A "$T438" 2>&1)"
+fi
+# Two consumers sharing the base, one -j2 run: both converge and the base
+# ends up intact (a sane checkout, a parseable clean status).
+T438P="$ROOT/t438-par"
+make_tarballs "$T438P" fake
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: bar\n\n    The shared base.\n\n' \
+    > "$T438P/bar.projeny"
+printf 'Projeny: bar.projeny\nName: link1\n\n    A consumer.\n\n' \
+    > "$T438P/link1.projeny"
+printf 'Projeny: bar.projeny\nName: link2\n\n    Another consumer.\n\n' \
+    > "$T438P/link2.projeny"
+run_in "$T438P" expect_ok "the concurrent consumers set up in one -j2 run" \
+    "$PROJENY" setup link1.projeny link2.projeny -j2
+if [ "$(cat "$T438P/bar/README" 2>/dev/null)" = "hello v1" ] && \
+   [ "$(cat "$T438P/link1/README" 2>/dev/null)" = "hello v1" ] && \
+   [ "$(cat "$T438P/link2/README" 2>/dev/null)" = "hello v1" ]; then
+    ok "the base and both consumers checked out the same content"
+else
+    fail "the base and both consumers checked out the same content" \
+         "ls: $(ls -A "$T438P" 2>&1)"
+fi
+allok438=1
+for _p438 in bar link1 link2; do
+    out="$("$PROJENY" status "$T438P/$_p438.projeny" 2>&1)"
+    rc=$?
+    case "$out" in
+    *"Modified:"*|*"Conflict:"*|*"Disappeared:"*) allok438=0 ;;
+    esac
+    [ $rc -eq 0 ] || allok438=0
+done
+if [ "$allok438" -eq 1 ]; then
+    ok "the shared base's status stayed sane (all three statuses clean)"
+else
+    fail "the shared base's status stayed sane (all three statuses clean)" \
+         "some status was dirty or failed"
+fi
+
+# ------------------- 439. the conflicted merge's base-chain law
+# A git-conflicted consumer whose beneath link moved since the consumer's
+# record was written: the upstream (adopted) side of the merge must walk the
+# CURRENT snapshot law, so the pulled beneath content lands in the resolved
+# checkout and the new status's record matches it — status and checkout
+# AGREE. (Walking the record there instead would build the outcome on the
+# stale beneath bytes while the status records the new ones: recorded-state
+# walks then report spurious Modified on the beneath-touched files and the
+# pulled beneath update never lands.) The RECORDED sides still walk the
+# record — that is what keeps the harder path's uncommitted diff clean.
+# Depth-3 chain: bottom (Archive:) <- link (Projeny: bottom) <- consumer
+# (Projeny: link); the drift moves only the link's snapshot (the link's own
+# setup adopts the bottom commit), so the consumer's record goes stale on its
+# bottom entry alone.
+T439="$ROOT/t439"
+make_tarballs "$T439" fake
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: bottom\n\n    The chain bottom.\n\n' \
+    > "$T439/bottom.projeny"
+printf 'Projeny: bottom.projeny\nName: link\n\n    The middle link.\n\n' \
+    > "$T439/link.projeny"
+printf 'Projeny: link.projeny\nName: consumer\n\n    The consumer.\n\n' \
+    > "$T439/consumer.projeny"
+run_in "$T439" expect_ok "the chain-law fixture sets up the consumer" \
+    "$PROJENY" setup consumer.projeny
+python3 - "$T439/consumer/src/b.c" <<'EOF'
+import sys
+open(sys.argv[1], "w").write("line one consumer\n")
+EOF
+run_in "$T439" expect_ok "the consumer commits its edit" "$PROJENY" \
+    commit consumer.projeny
+# a. the fresh record: every entry holds the live bytes of its chain file.
+if status_chain_entry "$T439/.consumer.projeny.status" \
+        "$T439/link.projeny" "$T439/.entry-link" &&
+   cmp -s "$T439/.entry-link" "$T439/link.projeny" &&
+   status_chain_entry "$T439/.consumer.projeny.status" \
+       "$T439/bottom.projeny" "$T439/.entry-bottom" &&
+   cmp -s "$T439/.entry-bottom" "$T439/bottom.projeny"; then
+    ok "the consumer's record holds the live link and bottom bytes"
+else
+    fail "the consumer's record holds the live link and bottom bytes" \
+         "status_chain_entry/cmp failed"
+fi
+# b+c. the bottom commits; the link's setup adopts the drift and re-freezes
+# the LINK's snapshot to the new bottom bytes; the consumer's record is now
+# stale on its bottom entry (and its recorded state stays clean — the record
+# pins it).
+python3 - "$T439/bottom/src/a.c" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("int gamma = 1;", "int gamma = 42;")
+open(p, "w").write(s)
+EOF
+run_in "$T439" expect_ok "the bottom commits its edit" "$PROJENY" \
+    commit bottom.projeny
+out="$(cd "$T439" && "$PROJENY" setup link.projeny 2>&1)"
+case "$out" in
+*"projeny: the base file 'bottom.projeny' changed content since the last setup; this setup adopts the new content"*)
+    ok "the link's setup adopts the bottom's drift"
+    ;;
+*)
+    fail "the link's setup adopts the bottom's drift" "out: $out"
+    ;;
+esac
+expect_file_contains "the link's checkout carries the bottom commit" \
+    "$T439/link/src/a.c" "int gamma = 42;"
+if status_chain_entry "$T439/.consumer.projeny.status" \
+        "$T439/bottom.projeny" "$T439/.entry-bottom" &&
+   ! cmp -s "$T439/.entry-bottom" "$T439/bottom.projeny"; then
+    ok "the consumer's record is stale on its bottom entry"
+else
+    fail "the consumer's record is stale on its bottom entry" \
+         "status_chain_entry/cmp failed"
+fi
+out="$(cd "$T439" && "$PROJENY" status consumer.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*)
+    fail "the stale record alone keeps the consumer's status clean" \
+         "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "the stale record alone keeps the consumer's status clean"
+    else
+        fail "the stale record alone keeps the consumer's status clean" \
+             "exit=$rc out: $out"
+    fi
+    ;;
+esac
+# d. hand-craft the git conflict: ours = the pre-conflict bytes (the status's
+# embedded copy, so the recorded sides walk the record), theirs = a lightly
+# modified variant that carries ours' patch plus one extra hunk on a file
+# ours never touches — a trivial textual conflict whose merge is clean and
+# whose outcome is exactly theirs' content.
+python3 - "$T439/consumer.projeny" "$T439/.t439-theirs.projeny" <<'EOF'
+import sys
+ours = open(sys.argv[1], "rb").read().decode()
+assert ours.endswith("\n")
+theirs = ours + (
+    "diff --git a/consumer/README b/consumer/README\n"
+    "--- a/consumer/README\n"
+    "+++ b/consumer/README\n"
+    "@@ -1,1 +1,1 @@\n"
+    "-hello v1\n"
+    "+hello theirs\n")
+open(sys.argv[1], "w").write(
+    "<<<<<<< HEAD\n" + ours + "=======\n" + theirs + ">>>>>>> branch\n")
+open(sys.argv[2], "w").write(theirs)
+EOF
+# e. THE INVARIANT: the resolution lands on the current beneath content and
+# the new record describes it — status and checkout agree.
+out="$(cd "$T439" && "$PROJENY" setup consumer.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"Conflict:"*|*"conflict:"*|"<<<<<<<"*)
+    fail "the trivial conflict resolves cleanly" "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "the trivial conflict resolves cleanly"
+    else
+        fail "the trivial conflict resolves cleanly" "exit=$rc out: $out"
+    fi
+    ;;
+esac
+cmp -s "$T439/consumer.projeny" "$T439/.t439-theirs.projeny" &&
+    ok "the resolution took the upstream bytes" ||
+    fail "the resolution took the upstream bytes" "$(cat "$T439/consumer.projeny")"
+expect_file_contains "the pulled beneath content LANDED in the checkout" \
+    "$T439/consumer/src/a.c" "int gamma = 42;"
+expect_file_contains "the checkout keeps ours' patch content" \
+    "$T439/consumer/src/b.c" "line one consumer"
+expect_file_contains "the checkout holds theirs' patch content" \
+    "$T439/consumer/README" "hello theirs"
+out="$(cd "$T439" && "$PROJENY" status consumer.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*)
+    fail "the post-merge status is clean (no spurious beneath reversal)" \
+         "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "the post-merge status is clean (no spurious beneath reversal)"
+    else
+        fail "the post-merge status is clean (no spurious beneath reversal)" \
+             "exit=$rc out: $out"
+    fi
+    ;;
+esac
+if status_chain_entry "$T439/.consumer.projeny.status" \
+        "$T439/bottom.projeny" "$T439/.entry-bottom" &&
+   cmp -s "$T439/.entry-bottom" "$T439/bottom.projeny" &&
+   cmp -s "$T439/.link.snapshot" "$T439/bottom.projeny"; then
+    ok "the new record's bottom entry is the link's snapshot-law resolution"
+else
+    fail "the new record's bottom entry is the link's snapshot-law resolution" \
+         "status_chain_entry/cmp failed"
+fi
+if status_chain_entry "$T439/.consumer.projeny.status" \
+        "$T439/link.projeny" "$T439/.entry-link" &&
+   cmp -s "$T439/.entry-link" "$T439/link.projeny"; then
+    ok "the new record's link entry still holds the live link bytes"
+else
+    fail "the new record's link entry still holds the live link bytes" \
+         "status_chain_entry/cmp failed"
+fi
+rm -f "$T439/.entry-link" "$T439/.entry-bottom" "$T439/.t439-theirs.projeny"
+
+# f. The harder path: an uncommitted workdir edit rides through the merge
+# too. The edit gives README the value the upstream side's patch sets — the
+# "upstream already incorporated it" case — so stage 2's diff block lands as
+# already-applied and the final state is clean: the checkout holds the new
+# beneath content AND the local edit AND the merged patch content, the
+# status is clean, and the record matches the checkout.
+T439B="$ROOT/t439b"
+make_tarballs "$T439B" fake
+printf 'Archive: fake-1.0.tar.gz\nOrigname: fake-1.0\nName: bottom\n\n    The chain bottom.\n\n' \
+    > "$T439B/bottom.projeny"
+printf 'Projeny: bottom.projeny\nName: link\n\n    The middle link.\n\n' \
+    > "$T439B/link.projeny"
+printf 'Projeny: link.projeny\nName: consumer\n\n    The consumer.\n\n' \
+    > "$T439B/consumer.projeny"
+run_in "$T439B" expect_ok "the harder-path fixture sets up the consumer" \
+    "$PROJENY" setup consumer.projeny
+python3 - "$T439B/consumer/src/b.c" <<'EOF'
+import sys
+open(sys.argv[1], "w").write("line one consumer\n")
+EOF
+run_in "$T439B" expect_ok "the harder-path consumer commits its edit" \
+    "$PROJENY" commit consumer.projeny
+python3 - "$T439B/bottom/src/a.c" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("int gamma = 1;", "int gamma = 42;")
+open(p, "w").write(s)
+EOF
+run_in "$T439B" expect_ok "the harder-path bottom commits its edit" \
+    "$PROJENY" commit bottom.projeny
+run_in "$T439B" expect_ok "the harder-path link adopts the drift" \
+    "$PROJENY" setup link.projeny
+python3 - "$T439B/consumer/README" <<'EOF'
+import sys
+open(sys.argv[1], "w").write("hello theirs\n")
+EOF
+python3 - "$T439B/consumer.projeny" <<'EOF'
+import sys
+ours = open(sys.argv[1], "rb").read().decode()
+assert ours.endswith("\n")
+theirs = ours + (
+    "diff --git a/consumer/README b/consumer/README\n"
+    "--- a/consumer/README\n"
+    "+++ b/consumer/README\n"
+    "@@ -1,1 +1,1 @@\n"
+    "-hello v1\n"
+    "+hello theirs\n")
+open(sys.argv[1], "w").write(
+    "<<<<<<< HEAD\n" + ours + "=======\n" + theirs + ">>>>>>> branch\n")
+EOF
+out="$(cd "$T439B" && "$PROJENY" setup consumer.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"Conflict:"*|*"conflict:"*|"<<<<<<<"*)
+    fail "the harder-path conflict resolves cleanly" "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "the harder-path conflict resolves cleanly"
+    else
+        fail "the harder-path conflict resolves cleanly" "exit=$rc out: $out"
+    fi
+    ;;
+esac
+expect_file_contains "the harder-path checkout carries the beneath update" \
+    "$T439B/consumer/src/a.c" "int gamma = 42;"
+expect_file_contains "the harder-path checkout keeps ours' patch content" \
+    "$T439B/consumer/src/b.c" "line one consumer"
+expect_file_contains "the harder-path checkout keeps the local edit" \
+    "$T439B/consumer/README" "hello theirs"
+out="$(cd "$T439B" && "$PROJENY" status consumer.projeny 2>&1)"
+rc=$?
+case "$out" in
+*"Modified:"*|*"Conflict:"*|*"Disappeared:"*)
+    fail "the harder-path post-merge status is clean" "out: $out"
+    ;;
+*)
+    if [ $rc -eq 0 ]; then
+        ok "the harder-path post-merge status is clean"
+    else
+        fail "the harder-path post-merge status is clean" "exit=$rc out: $out"
+    fi
+    ;;
+esac
+if status_chain_entry "$T439B/.consumer.projeny.status" \
+        "$T439B/bottom.projeny" "$T439B/.entry-bottom" &&
+   cmp -s "$T439B/.entry-bottom" "$T439B/bottom.projeny"; then
+    ok "the harder-path record's bottom entry is the new bottom bytes"
+else
+    fail "the harder-path record's bottom entry is the new bottom bytes" \
+         "status_chain_entry/cmp failed"
+fi
+rm -f "$T439B/.entry-bottom"
 
 
 echo "passed: $PASS, failed: $FAIL"

@@ -45,6 +45,7 @@
 #include <unistd.h>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 
 namespace {
@@ -1297,6 +1298,37 @@ class TolerantPatchApply
         ctx.projeny_arg + "' again");
 }
 
+// The setup-specific hard error for a Projeny:-based project whose
+// committed patch does not apply onto the committed extraction of its base
+// `base` AS THE BASE NOW RESOLVES. setup of a chained project behaves like
+// a zero-argument rebase with one difference: it must NOT mutate the
+// project's own .projeny file (that is the recorded state's whole anchor),
+// so when the base's content moved under the patch — chain-setup adopted
+// the base file's current bytes, usually because an upstream Projeny: link
+// was rebased or its committed content changed — the patch stays as
+// committed and the user is told how to land it deliberately. Both
+// recoveries work: `rebase` rewrites the patch from the workdir as-is and
+// keeps the uncommitted work; erase-setup --force + setup re-extracts and
+// re-applies with conflict markers but deletes the checkout directory (see
+// erase_one_project), so the message says which recovery discards it.
+[[noreturn]] void die_projeny_patch_vs_base(const Ctx& ctx,
+                                            const std::string& base)
+{
+    die("cannot set up '" + ctx.projeny_arg +
+        "': the patch does not apply onto the committed extraction of its "
+        "base '" + base +
+        "' (the base's content moved under the patch — usually an upstream "
+        "Projeny: link was rebased); setup does not rewrite the patch, so "
+        "run 'projeny rebase " +
+        ctx.projeny_arg +
+        "' to rebase from the workdir as-is (that rewrites the patch and "
+        "keeps the uncommitted work), or 'projeny erase-setup --force " +
+        ctx.projeny_arg + "' followed by 'projeny setup " + ctx.projeny_arg +
+        "' to re-extract and re-apply with conflict markers (that recovery "
+        "deletes the checkout directory and discards the uncommitted work "
+        "it holds; 'projeny rebase' keeps it)");
+}
+
 // Apply `patch_wid` (wid `wid`) inside the freshly built tree `tree`, dying
 // with a per-file report when it does not apply (or throwing PatchApplyError
 // under a TolerantPatchApply scope — see above). Shared by
@@ -1414,23 +1446,120 @@ std::string resolve_committed_base_bytes(const std::string& referencing_path,
     return bytes;
 }
 
+// The path identity a recorded base-chain entry is keyed by (see
+// collect_base_chain and find_recorded_chain_bytes): the lexical absolute
+// form of the chain file's path. The collector and every lookup compute
+// this from the same spellings — the referencing path's own form joined
+// with the plain-filename base headers — so writer and reader agree
+// without needing the filesystem to still spell anything physically.
+std::string chain_path_identity(const std::string& path)
+{
+    return normalize_lexical(absolutize(path));
+}
+
+// The recorded bytes for the base file `pf.base` of the Projeny:-based `pf`
+// parsed at `file_path`, looked up in `recorded_chain` (the status's
+// record; null or missing entries yield null). The lookup keys on the same
+// lexical identity the collector stored, so a recorded-state walk consumes
+// exactly the bytes its setup resolved — immune to beneath links' snapshots
+// having been re-frozen since.
+const std::string* find_recorded_chain_bytes(
+    const std::string& file_path, const ProjenyFile& pf,
+    const std::vector<std::pair<std::string, std::string>>* recorded_chain)
+{
+    if (recorded_chain == nullptr)
+        return nullptr;
+    std::string want =
+        chain_path_identity(join_path(dirname_of(file_path), pf.base));
+    for (const auto& e : *recorded_chain) {
+        if (chain_path_identity(e.first) == want)
+            return &e.second;
+    }
+    return nullptr;
+}
+
+// The recorded base chain to hand a recorded-state tree build: the status's
+// record when it is non-empty, else nullptr. An empty record means either a
+// non-Projeny:-based project or a status file written before the record
+// existed — the walk then resolves through the frozen snapshots exactly as
+// before the record existed.
+const std::vector<std::pair<std::string, std::string>>* chain_or_null(
+    const StatusData& sd)
+{
+    return sd.base_chain.empty() ? nullptr : &sd.base_chain;
+}
+
+// The resolved base chain of the Projeny:-based `pf` at `referencing_path`:
+// for every .projeny file from the top's base down through the chain
+// bottom, the bytes the CURRENT resolution yields (the adopted/frozen
+// snapshot law — resolve_committed_base_bytes per link). Recorded into the
+// status file (StatusData::base_chain) so every recorded-state
+// reconstruction is immune to beneath links' snapshots moving later: the
+// walk a consumer runs tomorrow reads THESE bytes for each link instead of
+// re-resolving through a snapshot that this very change teaches setups to
+// refresh routinely (chain-setup adopting a beneath link's base drift).
+// Cycle-checked like the extraction walk: the visited set holds the same
+// physical_or_lexical identities the walk seeds, seeded with the
+// referencing file, and a repeat dies with the circular-chain message.
+// Where the resolution dies on a missing base file + snapshot, that is the
+// same die the walk would produce — acceptable (the collector runs only
+// where a tree build would run the walk anyway).
+std::vector<std::pair<std::string, std::string>> collect_base_chain(
+    const std::string& referencing_path, const ProjenyFile& pf,
+    const std::string& what)
+{
+    std::vector<std::pair<std::string, std::string>> out;
+    std::vector<std::string> walk; // the chain files in order, for the cycle report
+    std::set<std::string> visited;
+    visited.insert(physical_or_lexical(referencing_path));
+    walk.push_back(referencing_path);
+    std::string chain_path = join_path(dirname_of(referencing_path), pf.base);
+    std::string bytes = resolve_committed_base_bytes(referencing_path, pf, what);
+    for (;;) {
+        ProjenyFile link =
+            ProjenyFile::parse_bytes(bytes, "'" + chain_path + "'");
+        std::string self = physical_or_lexical(chain_path);
+        if (visited.count(self) != 0) {
+            std::string shown;
+            for (const std::string& step : walk) {
+                if (!shown.empty())
+                    shown += " -> ";
+                shown += "'" + step + "'";
+            }
+            shown += " -> '" + chain_path + "'";
+            die("the Projeny: base chain is circular: " + shown +
+                "; Projeny: chains must not contain cycles");
+        }
+        visited.insert(self);
+        walk.push_back(chain_path);
+        out.push_back({chain_path_identity(chain_path), bytes});
+        if (!link.is_projeny_based())
+            break; // chain bottom: an Archive:/URL:-based file
+        bytes = resolve_committed_base_bytes(chain_path, link, what);
+        chain_path = join_path(dirname_of(chain_path), link.base);
+    }
+    return out;
+}
+
 // The single top-level directory name of the extraction directory `dir` —
-// the archive unpack and every chain link keep it at exactly one — checked
-// against `pf`'s Origname: with the hard error that surfaces a hand-edited
-// inconsistency. Organically create/rebase keep Origname synced with the
-// base extraction, so this cannot fire for an unedited file; `file_path`
-// names the file whose Origname: is wrong.
-std::string checked_extraction_top(const std::string& file_path,
-                                   const ProjenyFile& pf,
-                                   const std::string& dir)
+// the archive unpack and every chain link keep it at exactly one. The
+// extraction top is whatever the chain yields: chained links carry no
+// Origname: header (the chained origname is determined by the chain —
+// the chain bottom's archive top-level directory — and carrying it locally
+// can only drift), so the name is read from the extraction itself, and 0
+// or several top-level entries are the hard error that surfaces the
+// broken invariant. The chain bottom's own Origname:-vs-archive
+// consistency stays enforced by unpack_single_top (non-chain forms keep
+// the header). `file_path` names the file whose extraction this is.
+std::string single_extraction_top(const std::string& file_path,
+                                  const std::string& dir)
 {
     std::vector<std::string> tops = list_dir_names(dir);
-    std::string top = tops.size() == 1 ? tops[0] : "";
-    if (top != pf.origname)
-        die("file '" + file_path + "': Origname: is '" + pf.origname +
-            "' but the base extraction's top-level directory is '" + top +
-            "'; fix the Origname: header or rebase");
-    return top;
+    if (tops.size() == 1)
+        return tops[0];
+    die("file '" + file_path + "': expected the base extraction to have "
+        "exactly one top-level directory, got '" +
+        std::to_string(tops.size()) + "'");
 }
 
 // Extract the committed content of the .projeny file whose bytes are
@@ -1441,20 +1570,31 @@ std::string checked_extraction_top(const std::string& file_path,
 // link of the chain nests its extraction under that one directory, so the
 // whole chain dies with the caller's TempDir and the final rename into the
 // workdir never crosses filesystems. Returns the extraction directory,
-// which contains exactly one top-level directory named pf.origname. Recurses
-// through Projeny: chains (each link resolves its base through its OWN
-// snapshot via resolve_committed_base_bytes). `chain`/`visited` carry the
-// walk for cycle detection: chain is the file_path sequence (shown verbatim
-// in the cycle message, repeat included), visited holds physical paths; the
-// CALLER seeds both with the top-level project's own .projeny path. Dies on
-// cycles and on Origname: mismatches. `what` is the human phrase the error
+// which contains exactly one top-level directory (whatever the chain
+// yields — chained links carry no Origname:; see single_extraction_top).
+// Recurses through Projeny: chains (each link resolves its base through its
+// OWN snapshot via resolve_committed_base_bytes). `chain`/`visited` carry
+// the walk for cycle detection: chain is the file_path sequence (shown
+// verbatim in the cycle message, repeat included), visited holds physical
+// paths; the CALLER seeds both with the top-level project's own .projeny
+// path. Dies on cycles. `what` is the human phrase the error
 // messages name ("set up '<file>'").
+//
+// `recorded_chain` (defaulted — several callers extract bare chains) is the
+// status's recorded base chain: when it is non-null, every BENEATH link's
+// base bytes are taken from the record instead of being re-resolved through
+// that link's frozen snapshot, so a recorded-state walk is immune to
+// beneath links' snapshots having been re-frozen since the record was
+// written (see collect_base_chain). Recordless walks (current-state
+// builds, legacy status files) keep the snapshot law.
 std::string extract_committed_projeny(const std::string& bytes,
                                       const std::string& file_path,
                                       std::vector<std::string>& chain,
                                       std::set<std::string>& visited,
                                       const std::string& what,
-                                      const std::string& scratch_parent)
+                                      const std::string& scratch_parent,
+                                      const std::vector<std::pair<std::string, std::string>>*
+                                          recorded_chain = nullptr)
 {
     ProjenyFile pf = ProjenyFile::parse_bytes(bytes, "'" + file_path + "'");
 
@@ -1481,12 +1621,21 @@ std::string extract_committed_projeny(const std::string& bytes,
         // Recurse through this link's own frozen snapshot, then apply THIS
         // file's committed patch on top of the returned tree (patch paths
         // are relative to the tree contents, same as any checkout patch).
+        // The recorded chain, when in scope, supplies the beneath bytes:
+        // the recorded-state walk consumes exactly the bytes its setup
+        // resolved instead of re-resolving through a beneath link's
+        // snapshot, which this change teaches setups to refresh routinely
+        // (chain-setup adopting a beneath link's base drift).
+        const std::string* recorded =
+            find_recorded_chain_bytes(file_path, pf, recorded_chain);
         std::string base_bytes =
-            resolve_committed_base_bytes(file_path, pf, what);
+            recorded != nullptr
+                ? *recorded
+                : resolve_committed_base_bytes(file_path, pf, what);
         std::string dir = extract_committed_projeny(
             base_bytes, join_path(dirname_of(file_path), pf.base), chain,
-            visited, what, scratch_parent);
-        std::string top = checked_extraction_top(file_path, pf, dir);
+            visited, what, scratch_parent, recorded_chain);
+        std::string top = single_extraction_top(file_path, dir);
         apply_fresh_patch(join_path(dir, top), pf.name, pf.patch,
                           "patch in '" + file_path + "'");
         return dir;
@@ -1533,14 +1682,19 @@ std::string extract_committed_projeny(const std::string& bytes,
 // The CHAIN part of build_projeny_tree, shared with the callers that need
 // the extraction tree BEFORE the referencing project's own patch lands on
 // it (the conflicted-fresh setup builder): seeds the cycle walk, extracts
-// the committed chain, and checks the referencing project's Origname:
-// against the extraction's top directory — everything except the patch
-// application.
+// the committed chain, and reads the referencing project's extraction top
+// from the extraction itself — chained files carry no Origname:, so the
+// top is whatever the chain yields (see single_extraction_top) —
+// everything except the patch application. `recorded_chain` threads the
+// status's recorded base chain into the beneath resolutions (see
+// extract_committed_projeny); null keeps the frozen-snapshot law.
 std::string extract_projeny_base_tree(const std::string& referencing_path,
                                       const ProjenyFile& pf,
                                       const std::string& base_bytes,
                                       const std::string& scratch,
-                                      const std::string& what)
+                                      const std::string& what,
+                                      const std::vector<std::pair<std::string, std::string>>*
+                                          recorded_chain = nullptr)
 {
     std::vector<std::string> chain;
     std::set<std::string> visited;
@@ -1551,10 +1705,10 @@ std::string extract_projeny_base_tree(const std::string& referencing_path,
     chain.push_back(referencing_path);
     std::string dir = extract_committed_projeny(
         base_bytes, join_path(dirname_of(referencing_path), pf.base), chain,
-        visited, what, scratch);
-    // The referencing project's own Origname: must match the extraction's
-    // top directory, exactly like every chain link's does.
-    std::string top = checked_extraction_top(referencing_path, pf, dir);
+        visited, what, scratch, recorded_chain);
+    // The extraction's single top-level directory, read from the extraction
+    // itself — exactly like every chain link's.
+    std::string top = single_extraction_top(referencing_path, dir);
     return join_path(dir, top);
 }
 
@@ -1564,11 +1718,12 @@ std::string build_projeny_tree(const std::string& referencing_path,
                                const std::string& patch,
                                const std::string& patch_what,
                                const std::string& scratch,
-                               const std::string& what)
+                               const std::string& what,
+                               const std::vector<std::pair<std::string, std::string>>*
+                                   recorded_chain = nullptr)
 {
-    std::string tree =
-        extract_projeny_base_tree(referencing_path, pf, base_bytes, scratch,
-                                  what);
+    std::string tree = extract_projeny_base_tree(
+        referencing_path, pf, base_bytes, scratch, what, recorded_chain);
     apply_fresh_patch(tree, pf.name, patch, patch_what);
     return tree;
 }
@@ -1609,17 +1764,50 @@ StatusEmbeddedBase status_projeny_base(const Ctx& ctx)
 // silently supply a stale base while the header names a different one).
 // The live bytes of the newly named base OVERWRITE the frozen snapshot (the
 // sanctioned re-freeze besides `rebase`) and become the base the fresh tree
-// builds from. Called after the status-recorded trees are built (setup's
-// E-tree), so the reconstruction of what the last setup used still sees the
-// snapshot's old bytes. No adoption without a status file (`emb.has` false:
-// the frozen-or-first-freeze law governs, documented and tested).
+// builds from.
+//
+// The SAME base file gets the content-drift adoption: when the status
+// records this very base file but the live file's bytes have moved since
+// the last setup (a git pull of an upstream rebase of the base, say), the
+// setup adopts the new content — the frozen snapshot is OVERWRITTEN with
+// the live bytes (the sanctioned re-freeze) and the fresh tree builds from
+// it. This is what makes setup of a chained project behave like a
+// zero-argument rebase while leaving the project's own .projeny file
+// untouched: the recorded chain in the status file (see collect_base_chain)
+// still reconstructs the OLD state for the E-tree, the merged checkout
+// lands on the NEW base, and the status write re-records both. The
+// deleted-from-git law is preserved: a MISSING live base file is skipped
+// silently here (the frozen snapshot serves — the snapshot survives a
+// deleted base file), and a missing snapshot is skipped too (the
+// first-use freeze in resolve_committed_base_bytes writes exactly the live
+// bytes anyway).
+//
+// Called after the status-recorded trees are built (setup's E-tree), so the
+// reconstruction of what the last setup used still sees the snapshot's old
+// bytes. No adoption without a status file (`emb.has` false: the
+// frozen-or-first-freeze law governs, documented and tested).
 void adopt_projeny_base(const Ctx& ctx, const ProjenyFile& pf,
                         const StatusEmbeddedBase& emb, const std::string& what)
 {
     if (!emb.has)
         return;
-    if (emb.projeny && emb.base == pf.base)
+    if (emb.projeny && emb.base == pf.base) {
+        // Same base file as the status records: content-drift adoption.
+        std::string base_path = join_path(ctx.pdir, pf.base);
+        if (!path_exists(base_path))
+            return; // deleted from git: the frozen snapshot serves
+        std::string snap = projeny_snapshot_path_for(ctx.projeny_arg);
+        if (!path_exists(snap))
+            return; // first use: the first-use freeze adopts the live bytes
+        std::string live = read_file_bytes(base_path);
+        if (live == read_file_bytes(snap))
+            return; // no drift: the snapshot already holds the live bytes
+        write_file_bytes(snap, live);
+        printf("projeny: the base file '%s' changed content since the last "
+               "setup; this setup adopts the new content\n",
+               pf.base.c_str());
         return;
+    }
     std::string base_path = join_path(ctx.pdir, pf.base);
     if (!path_exists(base_path))
         die("base file '" + base_path + "' does not exist; it is needed to " +
@@ -1663,7 +1851,9 @@ std::string extract_projeny_base_tree(const std::string& referencing_path,
                                       const ProjenyFile& pf,
                                       const std::string& base_bytes,
                                       const std::string& scratch,
-                                      const std::string& what);
+                                      const std::string& what,
+                                      const std::vector<std::pair<std::string, std::string>>*
+                                          recorded_chain);
 std::string build_setup_projeny_tree_with_conflicts(
     const Ctx& ctx, const ProjenyFile& pf, const StatusEmbeddedBase& emb,
     const std::string& patch, const std::string& what,
@@ -1725,25 +1915,36 @@ std::string setup_base_identity(const ProjenyFile& pf)
 
 // The committed-extraction TREE (the single top-level directory inside
 // extract_committed_projeny's result) of the .projeny file whose bytes are
-// `bytes` and whose real path is `file_path`: the bytes' own Origname: names
-// it (the extraction enforces that at every link). `rebase`'s engine works
-// on these trees directly and deliberately skips the REFERENCING project's
-// own Origname: check — a rebase self-heals a stale Origname: header — so
-// the callers go through here instead of build_projeny_tree, seeding
-// chain/visited with the referencing project themselves (cycle-checked:
-// a chain that reaches back to the project dies with the circular-chain
-// error).
+// `bytes` and whose real path is `file_path`: the extraction top is
+// whatever the chain yields — chained files carry no Origname: header, so
+// the name is read from the extraction itself (see single_extraction_top),
+// never from the bytes' own header. `rebase`'s engine works on these trees
+// directly (the new-base extraction and the patch-free bases it diffs),
+// and the callers go through here instead of build_projeny_tree, seeding
+// chain/visited with the referencing project themselves (cycle-checked: a
+// chain that reaches back to the project dies with the circular-chain
+// error). `recorded_chain` threads the status's record into beneath
+// resolutions (see extract_committed_projeny); the rebase callers leave it
+// null on purpose — their trees are CURRENT-state builds on the live/adopted
+// chain.
 std::string extract_committed_projeny_tree(const std::string& bytes,
                                            const std::string& file_path,
                                            std::vector<std::string>& chain,
                                            std::set<std::string>& visited,
                                            const std::string& what,
-                                           const std::string& scratch_parent)
+                                           const std::string& scratch_parent,
+                                           const std::vector<std::pair<std::string, std::string>>*
+                                               recorded_chain = nullptr)
 {
-    ProjenyFile pf = ProjenyFile::parse_bytes(bytes, "'" + file_path + "'");
+    // Parse for its validation (and to keep this function's "these bytes
+    // are a usable .projeny file" contract ahead of the walk); the
+    // extraction top comes from the extraction, so no parsed field is
+    // consulted.
+    ProjenyFile::parse_bytes(bytes, "'" + file_path + "'");
     std::string dir = extract_committed_projeny(bytes, file_path, chain,
-                                                visited, what, scratch_parent);
-    return join_path(dir, pf.origname);
+                                                visited, what, scratch_parent,
+                                                recorded_chain);
+    return join_path(dir, single_extraction_top(file_path, dir));
 }
 
 // Validate the .projeny-base form of rebase/create's base argument (the
@@ -1761,8 +1962,11 @@ std::string extract_committed_projeny_tree(const std::string& bytes,
 //     link's own directory) must not reach the target or repeat a file —
 //     both are cycle refusals, checked BEFORE anything is touched.
 //
-// Returns the resolved base path and fills *out_pf with the base's parse
-// (create needs its Origname:; rebase needs it too). Every die is a pure
+// Returns the resolved base path and fills *out_pf with the base's parse.
+// Neither caller consumes the parse's Origname: any more (chained files
+// carry no Origname: — the extraction top comes from the extraction), but
+// the parse itself stays the base's existence-and-well-formedness gate.
+// Every die is a pure
 // refusal: nothing has been read but these files.
 std::string validate_projeny_base_arg(const std::string& raw,
                                       const std::string& target_path,
@@ -2149,9 +2353,10 @@ void write_status(const Ctx& ctx, const StatusData& sd,
     // network — whenever it already matches a URL: hash. Projeny:-based
     // projects have no archive either: their frozen base snapshot (see
     // projeny_snapshot_path_for) is created-if-missing from the live base
-    // file's bytes here and never overwritten — the snapshot is frozen, and
-    // only an adoption setup (a hand-edited Projeny: header) or a rebase
-    // re-freezes it.
+    // file's bytes here and never overwritten by this funnel — the snapshot
+    // is frozen, and only an adoption setup (a hand-edited Projeny: header
+    // naming a different base file, or the same base file whose content
+    // moved — see adopt_projeny_base) or a rebase re-freezes it.
     //
     // sync_archive gates ALL of that bookkeeping, and only the callers that
     // genuinely ADOPTED the base content this status records may pass true:
@@ -2206,9 +2411,35 @@ void write_status(const Ctx& ctx, const StatusData& sd,
 // projects keep the hard die on an unapplicable patch, byte-identically.
 std::string build_fresh_tree(const Ctx& ctx, const ProjenyFile& cur,
                              TempDir& tmp,
-                             std::vector<std::string>* out_conflicts = nullptr)
+                             std::vector<std::string>* out_conflicts = nullptr,
+                             bool strict_projeny_patch = false)
 {
     if (cur.is_projeny_based()) {
+        if (strict_projeny_patch) {
+            // The STRICT flavor (the pristine re-setup path): a current
+            // patch that does not apply onto the adopted chain extraction
+            // is a hard error (die_projeny_patch_vs_base), with no conflict
+            // markers and no workdir/status mutation — the die happens
+            // inside the tree build, before anything is replaced. (The
+            // base adoption — adopt_projeny_base below, via
+            // build_setup_projeny_tree — may have re-frozen the snapshot
+            // first; that is base bookkeeping the recoveries re-freeze
+            // anyway, not checkout state.) setup does not rewrite the
+            // .projeny file, so the committed patch is not repairable
+            // here; `rebase` is the recovery that keeps the workdir.
+            std::string tree;
+            try {
+                TolerantPatchApply tol;
+                tree = build_setup_projeny_tree(
+                    ctx, cur, status_projeny_base(ctx), cur.patch,
+                    "patch in '" + ctx.projeny_arg + "' (base '" + cur.base +
+                        "')",
+                    tmp.path, "set up '" + ctx.projeny_arg + "'");
+            } catch (const PatchApplyError&) {
+                die_projeny_patch_vs_base(ctx, cur.base);
+            }
+            return tree;
+        }
         if (out_conflicts != nullptr)
             return build_setup_projeny_tree_with_conflicts(
                 ctx, cur, status_projeny_base(ctx), cur.patch,
@@ -2241,14 +2472,19 @@ std::string build_fresh_tree(const Ctx& ctx, const ProjenyFile& cur,
 // itself, and its fresh setup must still report what the new base drops.
 // `out_conflicts` (see build_fresh_tree) collects a Projeny:-based
 // project's conflict-markered paths; the caller records and reports them.
+// `strict_projeny_patch` (see build_fresh_tree) turns a Projeny:-based
+// project's unapplicable patch into the die_projeny_patch_vs_base hard
+// error instead of conflict markers.
 void do_fresh_setup(const Ctx& ctx, const ProjenyFile& cur,
                     std::vector<std::string>* out_conflicts = nullptr,
                     const std::string& tracked_tree = std::string(),
-                    std::vector<std::string>* out_deletions = nullptr)
+                    std::vector<std::string>* out_deletions = nullptr,
+                    bool strict_projeny_patch = false)
 {
     std::string workdir = join_path(ctx.pdir, cur.name);
     TempDir tmp(make_scratch(ctx.pdir, ctx.filebase, "setup"));
-    std::string fresh = build_fresh_tree(ctx, cur, tmp, out_conflicts);
+    std::string fresh =
+        build_fresh_tree(ctx, cur, tmp, out_conflicts, strict_projeny_patch);
     if (path_exists(workdir))
         reconcile_binaries(workdir, fresh, true, tracked_tree);
     if (out_deletions != nullptr && !tracked_tree.empty())
@@ -3289,7 +3525,16 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
         // snapshot when it exists. A Projeny:-based harder base extracts
         // its committed content from the project's frozen base snapshot
         // instead (the same resolution every other read of this project's
-        // base uses).
+        // base uses). The status's record pins the beneath links for the
+        // RECORDED side only: the recorded chain is used when the harder
+        // base IS the status's embedded copy (see collect_base_chain); a
+        // journal-derived side falls back to the snapshot walk (the
+        // lookup keys on path identity and misses it).
+        const std::vector<std::pair<std::string, std::string>>* harder_chain =
+            (union_status != nullptr &&
+             harder_base->raw == union_status->embedded)
+                ? chain_or_null(*union_status)
+                : nullptr;
         if (harder_base->is_projeny_based()) {
             // Tolerant: the frozen-chain-moved state (an upstream Projeny:
             // link was rebased) bricks this reconstruction like any other;
@@ -3305,7 +3550,8 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
                             "'"),
                     harder_base->patch,
                     "embedded patch in '" + ctx.statusfile + "'", tE.path,
-                    "reconstruct the base tree for '" + ctx.projeny_arg + "'");
+                    "reconstruct the base tree for '" + ctx.projeny_arg + "'",
+                    harder_chain);
             } catch (const PatchApplyError&) {
                 die_projeny_chain_moved("set up", ctx.projeny_arg);
             }
@@ -3441,6 +3687,14 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
     std::string Otree;
     if (local.is_projeny_based()) {
         // Tolerant with recovery guidance, like every frozen-chain build.
+        // The status's record pins the beneath links for the RECORDED
+        // side only: the recorded chain is used when the local side IS
+        // the status's embedded copy (the common git-conflict case); a
+        // journal-derived side falls back to the snapshot walk.
+        const std::vector<std::pair<std::string, std::string>>* local_chain =
+            (union_status != nullptr && local.raw == union_status->embedded)
+                ? chain_or_null(*union_status)
+                : nullptr;
         try {
             TolerantPatchApply tol;
             Otree = build_projeny_tree(
@@ -3450,7 +3704,8 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
                     "reconstruct the local side of '" + ctx.projeny_arg + "'"),
                 local.patch, "local side of '" + ctx.projeny_arg + "'",
                 tO.path, "reconstruct the local side of '" + ctx.projeny_arg +
-                             "'");
+                             "'",
+                local_chain);
         } catch (const PatchApplyError&) {
             die_projeny_chain_moved("set up", ctx.projeny_arg);
         }
@@ -3466,17 +3721,28 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
 
     // Merge base: the shared base archive when both sides name the same
     // tarball and top dir (the common git-conflict case) — or, for two
-    // Projeny:-based sides, the shared base file and top dir, extracted
-    // from the frozen snapshot with NEITHER side's patch. Otherwise there
-    // is no common ancestor, so the base stays an empty dir (missing files):
-    // anything both sides changed differently then conflicts instead of
-    // silently picking a side. No data loss either way. Built from the same
-    // already-resolved local base as Otree.
+    // Projeny:-based sides, the shared base FILE, extracted from the frozen
+    // snapshot with NEITHER side's patch (chained files carry no Origname:
+    // — the top dir is whatever the chain yields, so there is no top-dir
+    // clause to compare). Otherwise there is no common ancestor, so the
+    // base stays an empty dir (missing files): anything both sides changed
+    // differently then conflicts instead of silently picking a side. No
+    // data loss either way. Built from the same already-resolved local base
+    // as Otree.
     std::string Btree = tB.path;
     if (local.is_projeny_based() && cur.is_projeny_based()) {
-        if (local.base == cur.base && local.origname == cur.origname) {
+        if (local.base == cur.base) {
             // Tolerant with recovery guidance, like every frozen-chain
-            // build.
+            // build. Same recorded-chain rule as Otree above: the record
+            // pins the RECORDED side only (the local side when it is the
+            // status's embedded copy), and any other side walks the
+            // frozen snapshots.
+            const std::vector<std::pair<std::string, std::string>>*
+                shared_chain =
+                    (union_status != nullptr &&
+                     local.raw == union_status->embedded)
+                        ? chain_or_null(*union_status)
+                        : nullptr;
             try {
                 TolerantPatchApply tol;
                 Btree = build_projeny_tree(
@@ -3487,7 +3753,8 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
                             "'"),
                     "", "", tB.path,
                     "reconstruct the shared base of '" + ctx.projeny_arg +
-                        "'");
+                        "'",
+                    shared_chain);
             } catch (const PatchApplyError&) {
                 die_projeny_chain_moved("set up", ctx.projeny_arg);
             }
@@ -3512,8 +3779,36 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
     // the same frozen snapshot the local side used (resolve_committed_base_
     // bytes never overwrites an existing snapshot).
     std::string Ntree;
+    // Whether the upstream tree below walked the status's recorded base
+    // chain (see the N-tree comment): the status write at the end must
+    // record exactly the resolution this tree used, so the recorded state
+    // always describes the checkout the merge leaves behind.
+    bool upstream_used_record = false;
     if (cur.is_projeny_based()) {
         // Tolerant with recovery guidance, like every frozen-chain build.
+        // The recorded side of this merge walks the status's record (see
+        // Etree and Otree above); the UPSTREAM side — the base this merge
+        // ADOPTS, whose extraction the merged checkout AND the newly
+        // recorded state are built on — walks the record only when it IS
+        // the status's embedded copy: that is the setup-journal recovery
+        // rerun, which recomputes the recorded merge, and walking the
+        // recorded chain then reproduces the recorded outcome
+        // deterministically. Otherwise — the common git-conflict case,
+        // where the upstream side differs from the embedded copy — it
+        // walks the CURRENT snapshot law, so a beneath link whose
+        // snapshot was re-frozen since the record was written contributes
+        // its NEW bytes: the pulled beneath content lands in the resolved
+        // checkout and matches what the status write below records.
+        // Mixing across the sides is intentional and safe: the recorded
+        // side must reconstruct the true recorded state (that is what
+        // keeps the harder path's uncommitted diff free of spurious
+        // beneath reversals), while the outcome must land on the chain
+        // the new status records.
+        const std::vector<std::pair<std::string, std::string>>* upstream_chain =
+            (union_status != nullptr && cur.raw == union_status->embedded)
+                ? chain_or_null(*union_status)
+                : nullptr;
+        upstream_used_record = upstream_chain != nullptr;
         try {
             TolerantPatchApply tol;
             Ntree = build_projeny_tree(
@@ -3524,7 +3819,8 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
                         "'"),
                 cur.patch, "upstream side of '" + ctx.projeny_arg + "'",
                 tN.path,
-                "check out the upstream side of '" + ctx.projeny_arg + "'");
+                "check out the upstream side of '" + ctx.projeny_arg + "'",
+                upstream_chain);
         } catch (const PatchApplyError&) {
             die_projeny_chain_moved("set up", ctx.projeny_arg);
         }
@@ -3686,6 +3982,25 @@ int setup_conflicted_merge(const Ctx& ctx, const std::string& local_text,
     // Hashed once up front, before the tree builds (the same-name
     // content-change announcement read it there).
     sd.archive_hash = adopted_archive_hash;
+    // The resolved base chain of the upstream side, recorded so every
+    // recorded-state walk of the checkout this merge leaves behind is
+    // immune to beneath links' snapshots moving later (see
+    // collect_base_chain). The record describes EXACTLY the resolution
+    // the adopted upstream tree (Ntree above) used: when that tree walked
+    // the status's record (the journal-recovery rerun — see the N-tree),
+    // the same bytes the walk consumed are re-recorded, so the rerun stays
+    // deterministic; otherwise the tree walked the CURRENT snapshot law
+    // and collect_base_chain resolves by that very law (per link,
+    // snapshot-or-first-freeze) — identical bytes either way, so the
+    // recorded state always describes the merged checkout.
+    if (cur.is_projeny_based()) {
+        if (upstream_used_record && union_status != nullptr)
+            sd.base_chain = union_status->base_chain;
+        else
+            sd.base_chain = collect_base_chain(
+                ctx.projeny_arg, cur,
+                "record which base chain this setup used in the status file");
+    }
     write_status(ctx, sd, true);
     write_file_bytes(ctx.projeny_arg, upstream_text);
     if (!actual_workdir.empty())
@@ -4049,6 +4364,99 @@ bool is_tracked_rel(const std::string& rel, const std::string& fresh_root,
 // resolves the Ctx exactly once for the whole command.
 int setup_impl(const Ctx& ctx);
 
+// Serialize concurrent setups of one project. Chain-setup makes two
+// parallel-multi workers (or two processes) setting up two consumers of the
+// same base run NESTED setups of that base concurrently — that races on the
+// base's status file and workdir (the writers of one setup must not
+// interleave with another's reads and writes of the same bookkeeping). The
+// lock is the .<f>.projeny.lock file next to the .projeny file, held with
+// flock(LOCK_EX) for the whole cmd_setup run (setup_impl plus its trailing
+// frozen-mtime stamp pass). Locks are acquired strictly in chain order
+// (consumer first, then its base), and chains are acyclic — the recursion
+// guard dies on a cycle BEFORE a second lock on the same file is taken (see
+// check_setup_chain_cycle) — so no cycle in the lock order is reachable and
+// blocking flocks cannot deadlock. The lock file stays in place after
+// release (unlinking it would race against a waiter holding the now-unlinked
+// inode while a third process creates a fresh file); erase-setup removes it
+// with the rest of the setup state (see erase_one_project).
+class SetupFileLock {
+  public:
+    explicit SetupFileLock(const Ctx& ctx)
+    {
+        path_ = dotname(ctx.projeny_arg) + ".lock";
+        fd_ = open(path_.c_str(), O_RDWR | O_CREAT, 0666);
+        if (fd_ < 0)
+            die("cannot open the setup lock file '" + path_ + "': " +
+                strerror(errno));
+        while (flock(fd_, LOCK_EX) != 0) {
+            if (errno != EINTR) {
+                std::string err = strerror(errno);
+                close(fd_);
+                fd_ = -1;
+                die("cannot lock the setup lock file '" + path_ + "': " +
+                    err);
+            }
+        }
+    }
+    ~SetupFileLock()
+    {
+        if (fd_ >= 0)
+            close(fd_); // releases the flock
+    }
+    SetupFileLock(const SetupFileLock&) = delete;
+    SetupFileLock& operator=(const SetupFileLock&) = delete;
+
+  private:
+    std::string path_;
+    int fd_ = -1;
+};
+
+// The chain-setup recursion guard: the physical paths of the setups
+// currently in flight on this thread. setup recursively sets up a chain
+// consumer's bases first (see setup_impl's chain-setup block), so a
+// circular chain would recurse forever without this. thread_local, like
+// every other per-thread bookkeeping: parallel-multi workers never see each
+// other's chains, and each chain runs on exactly one thread.
+thread_local std::vector<std::string> g_setup_chain_stack;
+
+// RAII push/pop for the recursion guard's stack: pushed by cmd_setup once
+// the cycle check passed, popped on every exit path (a die throws through
+// the destructor like any other).
+struct SetupChainGuard {
+    explicit SetupChainGuard(const std::string& self)
+    {
+        g_setup_chain_stack.push_back(self);
+    }
+    ~SetupChainGuard() { g_setup_chain_stack.pop_back(); }
+    SetupChainGuard(const SetupChainGuard&) = delete;
+    SetupChainGuard& operator=(const SetupChainGuard&) = delete;
+};
+
+// Die when the setup of `ctx`'s project re-enters a setup already in flight
+// on this thread — a circular Projeny: chain reached through chain-setup
+// (a base that transitively names its own consumer). The message is the
+// same shape the chain walk dies with: the walk so far, then the repeated
+// entry. MUST run before the SetupFileLock is taken: the guard is what
+// keeps a second lock on the same file unreachable, and a self-referential
+// chain would otherwise deadlock on the blocking flock of an already-held
+// lock file.
+void check_setup_chain_cycle(const Ctx& ctx)
+{
+    std::string self = physical_or_lexical(ctx.projeny_arg);
+    if (std::find(g_setup_chain_stack.begin(), g_setup_chain_stack.end(),
+                  self) == g_setup_chain_stack.end())
+        return;
+    std::string shown;
+    for (const std::string& step : g_setup_chain_stack) {
+        if (!shown.empty())
+            shown += " -> ";
+        shown += "'" + step + "'";
+    }
+    shown += " -> '" + ctx.projeny_arg + "'";
+    die("the Projeny: base chain is circular: " + shown +
+        "; Projeny: chains must not contain cycles");
+}
+
 } // namespace
 
 int cmd_setup(const std::string& projeny_arg)
@@ -4060,7 +4468,21 @@ int cmd_setup(const std::string& projeny_arg)
     // otherwise fail on a dead CWD.
     std::string pj = absolutize(resolve_projeny_path(projeny_arg, "setup"));
     Ctx ctx = resolve_ctx(pj);
-    int rc = setup_impl(ctx);
+    // The chain-setup recursion guard fires BEFORE the setup lock is taken:
+    // it is what keeps a second lock on the same file unreachable (a
+    // circular chain would otherwise deadlock on the blocking flock of the
+    // lock file the outer frame already holds).
+    check_setup_chain_cycle(ctx);
+    // One lock for the whole run — setup_impl plus the stamp pass below —
+    // so a nested chain-setup of this project's base (and any concurrent
+    // setup of the same project, from another worker or another process)
+    // never interleaves with this setup's status-file and workdir writes.
+    SetupFileLock setup_lock(ctx);
+    int rc;
+    {
+        SetupChainGuard guard(physical_or_lexical(ctx.projeny_arg));
+        rc = setup_impl(ctx);
+    }
     // setup must ALWAYS leave frozen-mtime files stamped (the whole point of
     // the attribute: whatever the checkout went through — fresh unpack,
     // adopt-into-existing, re-setup, merge, or conflicted recovery — the
@@ -4146,10 +4568,19 @@ bool probe_recorded_checkout(const std::string& data,
     std::vector<std::string> lines = split_lines(data);
     size_t delim_i = lines.size(); // no delimiter found (yet)
     bool saw_status = false;
+    // Set when the scan reached the optional base-chain section's
+    // delimiter: its entries hold arbitrary bytes (newlines included), so
+    // the line scan cannot cross it and the embedded copy's offset must be
+    // found in the raw bytes past it (see below).
+    bool saw_chain_delim = false;
     for (size_t k = 0; k < lines.size(); ++k) {
         const std::string& l = lines[k];
         if (l == kStatusDelim) {
             delim_i = k;
+            break;
+        }
+        if (l == kStatusChainDelim) {
+            saw_chain_delim = true;
             break;
         }
         if (l.empty())
@@ -4173,16 +4604,46 @@ bool probe_recorded_checkout(const std::string& data,
     }
     if (!saw_status)
         return false; // "missing the Status: line"
-    if (delim_i == lines.size())
+    if (!saw_chain_delim && delim_i == lines.size())
         return false; // no delimiter: the embedded copy would be empty,
                       // and ProjenyFile::parse_bytes would die on it
 
     // The embedded copy is byte-exact: the raw bytes after the delimiter
     // line through EOF — the same newline walk StatusData::parse_bytes
     // runs, so interior CR bytes and the trailing-newline state survive
-    // identically.
-    std::string embedded;
-    {
+    // identically. With a base-chain section in between, the content
+    // delimiter is located in the RAW bytes after the chain delimiter's
+    // line (the section is length-framed, so it cannot be line-scanned):
+    // the first line equal to kStatusDelim past it opens the embedded
+    // copy. That raw search could in principle stop inside a chain blob
+    // (a .projeny file may carry that exact line at column 0), but the
+    // probe's embedded-acceptance checks below then fail and the probe
+    // falls back to false — over-accepting is impossible, and the real
+    // parse (which reads the framing exactly) always decides.
+    size_t emb_off = data.size();
+    if (saw_chain_delim) {
+        size_t pos = 0;
+        for (size_t k = 0; k < lines.size(); ++k) {
+            size_t nl = data.find('\n', pos);
+            if (nl == std::string::npos)
+                break; // the chain delimiter's line ran to EOF: no section
+            pos = nl + 1;
+            if (lines[k] == kStatusChainDelim)
+                break;
+        }
+        for (;;) {
+            size_t nl = data.find('\n', pos);
+            if (nl == std::string::npos)
+                return false; // the content delimiter never came
+            std::string l = data.substr(pos, nl - pos);
+            pos = nl + 1;
+            if (l == kStatusDelim)
+                break;
+        }
+        emb_off = pos;
+    } else {
+        if (delim_i == lines.size())
+            return false; // unreachable (checked above); belt and braces
         size_t pos = 0;
         for (size_t k = 0; k <= delim_i; ++k) {
             size_t nl = data.find('\n', pos);
@@ -4192,8 +4653,9 @@ bool probe_recorded_checkout(const std::string& data,
             }
             pos = nl + 1;
         }
-        embedded = data.substr(pos);
+        emb_off = pos;
     }
+    std::string embedded = data.substr(emb_off);
 
     // -- embedded acceptance, part one: the non-dying validator covers NUL
     //    bytes, git conflict markers, the required headers, and the
@@ -4259,8 +4721,14 @@ bool probe_recorded_checkout(const std::string& data,
         }
     }
     // Value-level required headers (parse_bytes checks the VALUES; the
-    // validator above only checks header presence).
-    if (name.empty() || origname.empty() ||
+    // validator above only checks header presence). A Projeny:-based copy
+    // carries no Origname: under the current law — its origname is the base
+    // chain's extraction top — so the Origname: requirement and the
+    // plain-filename check on its value apply only to Archive:/URL:-based
+    // copies; recorded copies from before the change may still carry the
+    // header (parse_bytes drops the value leniently for chained files), and
+    // a present value is simply not consulted.
+    if (name.empty() || (base.empty() && origname.empty()) ||
         (archive.empty() && !have_url && base.empty()))
         return false;
     // Base exclusivity (parse_bytes: any two base headers at once die).
@@ -4278,8 +4746,8 @@ bool probe_recorded_checkout(const std::string& data,
     if (!base.empty() && (base.find('/') != std::string::npos ||
                           base == "." || base == ".."))
         return false;
-    if (origname.find('/') != std::string::npos || origname == "." ||
-        origname == "..")
+    if (base.empty() && (origname.find('/') != std::string::npos ||
+                         origname == "." || origname == ".."))
         return false;
     if (name.find('/') != std::string::npos || name == "." || name == "..")
         return false;
@@ -4344,6 +4812,83 @@ int setup_impl(const Ctx& ctx)
     ProjenyFile cur =
         ProjenyFile::parse_bytes(raw, "'" + ctx.projeny_arg + "'");
     std::string workdir = join_path(ctx.pdir, cur.name);
+
+    // A Projeny:-based file carrying an Origname: header is obsolete but
+    // usable: parse_bytes clears the parsed value (the chained origname is
+    // the base chain's extraction top), so the leftover header is ignored
+    // everywhere — but setup tells the user, since the header can drift
+    // out of sync with the base's actual extraction and the file can be
+    // cleaned mechanically ('projeny rebase <file>' strips the line from
+    // an already-set-up project). The warning is non-fatal on purpose:
+    // refusing it would make setup of every pre-existing chained .projeny
+    // file an error. `cur` keeps the header line verbatim in head (the
+    // parsed origname is empty), so header_value finds it even though
+    // parse_bytes dropped the value.
+    if (cur.is_projeny_based() && !cur.header_value("Origname").empty())
+        warn("'" + ctx.projeny_arg +
+             "' has an obsolete Origname: header: a Projeny:-based file "
+             "does not name one (the base .projeny file already names the "
+             "origname, and the value here is ignored); remove the "
+             "Origname: line (if the project is already set up, 'projeny "
+             "rebase " + ctx.projeny_arg + "' removes it for you)");
+
+    // CHAIN-SETUP: a Projeny:-based project whose live base file exists is
+    // set up BASE FIRST — recursively, so the whole chain is brought to its
+    // committed state before this project's own setup runs. This is what
+    // makes setup of a chained project behave like the zero-argument rebase
+    // while NOT mutating the project's own .projeny file: the base's setup
+    // adopts ITS base's drift, merges ITS workdir, commits nothing but
+    // updates its own bookkeeping, and this setup then builds on the base's
+    // newly recorded extraction — with this project's patch landing on it
+    // or dying with die_projeny_patch_vs_base when it no longer applies.
+    // The nested cmd_setup runs the FULL base setup (its own chain-setup
+    // recursion, drift adoption, merges, status writes), so every cmd_setup
+    // entry benefits: rebase's setup-first fallback, the package/extract
+    // preamble, the parallel-multi workers, and create's trailing setup.
+    // The run is serialized per project by the setup lock cmd_setup holds
+    // (consumer first, then base — chain order — so the blocking flocks
+    // cannot deadlock on an acyclic chain; the recursion guard above dies
+    // on a cycle before a second lock on the same file).
+    //
+    // When the live base file does NOT exist, chain-setup is skipped
+    // silently: the frozen-snapshot law governs (the snapshot survives a
+    // base file deleted from git, and a setup that staled nothing must not
+    // start dying because the base file is gone). A directory at the base
+    // path is likewise skipped — the resolver would only guess at a
+    // .projeny inside it, and the base is not a usable file anyway.
+    if (cur.is_projeny_based()) {
+        std::string base_path = join_path(ctx.pdir, cur.base);
+        if (path_exists(base_path) && !is_dir(base_path)) {
+            printf("projeny: setting up base '%s' of '%s' first\n",
+                   cur.base.c_str(), ctx.projeny_arg.c_str());
+            // Attribute the nested run's labeled output (die/warn/note) to
+            // the base project in parallel-multi mode, where the worker
+            // thread carries the consumer's label; single-project runs
+            // carry no label and keep their unlabeled output exactly as
+            // every other single-project line. Restored even when the
+            // nested setup dies.
+            const std::string prev_label = output_label();
+            const bool swap_label = !prev_label.empty();
+            if (swap_label)
+                set_output_label(basename_of(base_path));
+            int base_rc;
+            try {
+                base_rc = cmd_setup(base_path);
+            } catch (...) {
+                if (swap_label)
+                    set_output_label(prev_label);
+                throw;
+            }
+            if (swap_label)
+                set_output_label(prev_label);
+            if (base_rc != 0)
+                die("cannot set up '" + ctx.projeny_arg +
+                    "': setting up its base '" + cur.base +
+                    "' left conflicts; resolve them (and commit) in the "
+                    "base project first, then run 'projeny setup " +
+                    ctx.projeny_arg + "' again");
+        }
+    }
 
     // The checkout directory is missing: before treating the recorded
     // state as stale, probe the status file TOLERANTLY (never dying, never
@@ -4432,6 +4977,13 @@ int setup_impl(const Ctx& ctx)
         // This setup adopted the current archive: record its content
         // identity and sync the snapshot to it.
         sd.archive_hash = status_archive_hash(ctx.pdir, cur);
+        // The resolved base chain this setup used (see collect_base_chain),
+        // recorded so every recorded-state walk of the checkout this setup
+        // leaves behind is immune to beneath links' snapshots moving later.
+        if (cur.is_projeny_based())
+            sd.base_chain = collect_base_chain(
+                ctx.projeny_arg, cur,
+                "record which base chain this setup used in the status file");
         write_status(ctx, sd, true);
         if (!sd.conflicts.empty()) {
             printf("projeny: set up '%s' from '%s' with %zu conflict(s):\n",
@@ -4476,6 +5028,12 @@ int setup_impl(const Ctx& ctx)
         sd.embedded = cur.raw;
         // Adoption of the current archive (see the fresh path above).
         sd.archive_hash = status_archive_hash(ctx.pdir, cur);
+        // The resolved base chain this setup used (see the fresh path
+        // above).
+        if (cur.is_projeny_based())
+            sd.base_chain = collect_base_chain(
+                ctx.projeny_arg, cur,
+                "record which base chain this setup used in the status file");
         write_status(ctx, sd, true);
         if (!sd.conflicts.empty()) {
             printf("projeny: set up '%s' from '%s' (into existing directory) "
@@ -4593,6 +5151,11 @@ int setup_impl(const Ctx& ctx)
         // chain), the merge cannot know the base — die with the recovery
         // guidance instead of the bare apply report (rebase from the
         // workdir, or erase-setup --force + setup with conflict markers).
+        // The status's recorded base chain pins the beneath links (see
+        // collect_base_chain), so a beneath link whose snapshot was
+        // re-frozen by ITS own setup since this checkout was recorded
+        // reconstructs from the recorded bytes, not from the moved
+        // snapshot.
         try {
             TolerantPatchApply tol;
             Etree = build_projeny_tree(
@@ -4603,7 +5166,8 @@ int setup_impl(const Ctx& ctx)
                         "'"),
                 oldpf.patch, "embedded patch in '" + ctx.statusfile + "'",
                 tE.path,
-                "reconstruct the tree recorded by '" + ctx.statusfile + "'");
+                "reconstruct the tree recorded by '" + ctx.statusfile + "'",
+                chain_or_null(old));
         } catch (const PatchApplyError&) {
             die_projeny_chain_moved("set up", ctx.projeny_arg);
         }
@@ -4750,13 +5314,15 @@ int setup_impl(const Ctx& ctx)
         // (documented choice); previously recorded conflicts are unioned,
         // never silently dropped (like the conflicted-.projeny path
         // below). A Projeny:-based file whose own patch no longer applies
-        // onto the adopted chain (a git pull repointed the base at another
-        // .projeny whose committed changes collide with the patch) sets up
-        // WITH CONFLICT MARKERS here — the same recovery as the
-        // missing-workdir and missing-status fresh paths above: the
-        // checkout carries <<<<<<< current / >>>>>>> patched regions the
-        // user resolves, then commits. Classic Archive:/URL: files keep
-        // the hard die, byte-identically.
+        // onto the adopted chain dies with die_projeny_patch_vs_base here:
+        // setup of a chained project is a NON-MUTATING rebase — it must not
+        // land markers into a recorded state it cannot rewrite — so the
+        // user is sent to `rebase` (rewrites the patch, keeps the workdir)
+        // or erase-setup --force + setup (re-applies with markers, deletes
+        // the checkout). The conflict-marker recovery remains the fresh
+        // behavior on the missing-workdir and missing-status paths above,
+        // where there is no recorded state to preserve. Classic
+        // Archive:/URL: files keep the hard die, byte-identically.
         std::vector<std::string> fresh_conflicts;
         // The pristine path's upstream deletions: files the previous setup
         // held that this fresh setup drops (collected inside do_fresh_setup,
@@ -4773,7 +5339,16 @@ int setup_impl(const Ctx& ctx)
         if (oldpf.name != cur.name && is_dir(old_workdir) &&
             path_exists(workdir))
             stale_rename_unexplained_dir(workdir, old_workdir);
-        do_fresh_setup(ctx, cur, &fresh_conflicts, Etree, &upstream_deletions);
+        // STRICT flavor: setup of a chained project is a non-mutating
+        // rebase, so a patch that does not apply onto the adopted chain is
+        // a hard error naming the recovery (`projeny rebase`, which rewrites
+        // the patch, or erase-setup --force + setup, which does not keep the
+        // workdir) — not conflict markers. The marker recovery stays the
+        // documented fresh-setup behavior on the missing-workdir and
+        // missing-status paths above, where there is no recorded state to
+        // preserve.
+        do_fresh_setup(ctx, cur, &fresh_conflicts, Etree, &upstream_deletions,
+                       /*strict_projeny_patch=*/true);
         // The recorded checkout was consumed: this setup merged it (it was
         // pristine) and the fresh tree replaced it at the new name, so the
         // old-name directory must not linger as junk — remove it, exactly
@@ -4801,6 +5376,12 @@ int setup_impl(const Ctx& ctx)
         // hash was computed once up front, before the tree builds (the
         // same-name content-change announcement read it there).
         sd.archive_hash = adopted_archive_hash;
+        // The resolved base chain this setup used (see the fresh path
+        // above).
+        if (cur.is_projeny_based())
+            sd.base_chain = collect_base_chain(
+                ctx.projeny_arg, cur,
+                "record which base chain this setup used in the status file");
         write_status(ctx, sd, true);
         if (!fresh_conflicts.empty()) {
             printf("projeny: re-set up '%s' from '%s' (no local changes) "
@@ -4833,23 +5414,29 @@ int setup_impl(const Ctx& ctx)
     // MERGE: fresh setup from current .projeny into a temp tree N, then apply
     // U onto N file-by-file, then move N into place. U carries the OLD wid
     // (oldpf.name); N carries the CURRENT wid (cur.name). A Projeny:-based
-    // current file builds N from its frozen base's committed extraction,
-    // under the status-aware law: a hand-edited Projeny: header naming a
-    // different base file than the status records is ADOPTED here (after E
-    // above, so E still reconstructed the old snapshot), and the newly
-    // named base's live bytes overwrite the frozen snapshot and become N's
-    // base — likewise a status-recorded base of ANOTHER mode (a
-    // hand-conversion into the Projeny: form): without the adoption, the
-    // lingering snapshot of the old era would silently supply a stale base.
+    // current file builds N from its base's committed extraction on the
+    // ADOPTED chain, under the status-aware law: a hand-edited Projeny:
+    // header naming a different base file than the status records is ADOPTED
+    // here (after E above, so E still reconstructed the old snapshot), the
+    // newly named base's live bytes overwrite the frozen snapshot and become
+    // N's base — likewise a status-recorded base of ANOTHER mode (a
+    // hand-conversion into the Projeny: form) and, new, the SAME base file
+    // whose content moved since the last setup (the content-drift adoption
+    // in adopt_projeny_base): without the adoption, the lingering snapshot
+    // of the old era would silently supply a stale base.
     std::string Ntree;
     if (cur.is_projeny_based()) {
         StatusEmbeddedBase emb;
         emb.has = true;
         emb.projeny = oldpf.is_projeny_based();
         emb.base = oldpf.base;
-        // Tolerant with the same recovery as the E build above: the
-        // current patch failing onto the moved chain extraction is the
-        // same frozen-chain-moved state.
+        // The current patch failing onto the ADOPTED chain extraction is
+        // the patch-vs-adopted-base hard error: setup is a non-mutating
+        // rebase and does not rewrite the patch, so the recovery is
+        // `rebase` (rewrites the patch, keeps the workdir) or erase-setup
+        // --force + setup (re-applies with markers, deletes the checkout).
+        // The old frozen-chain-moved wording would be wrong here — N builds
+        // on the adopted chain, not on the frozen one.
         try {
             TolerantPatchApply tol;
             Ntree = build_setup_projeny_tree(
@@ -4858,7 +5445,7 @@ int setup_impl(const Ctx& ctx)
                     "')",
                 tN.path, "set up '" + ctx.projeny_arg + "'");
         } catch (const PatchApplyError&) {
-            die_projeny_chain_moved("set up", ctx.projeny_arg);
+            die_projeny_patch_vs_base(ctx, cur.base);
         }
     } else {
         Ntree = build_tree_from_patch(
@@ -4984,6 +5571,13 @@ int setup_impl(const Ctx& ctx)
     // archive file. Hashed once up front, before the tree builds (the
     // same-name content-change announcement read it there).
     sd.archive_hash = adopted_archive_hash;
+    // The resolved base chain this setup used (see the fresh path above):
+    // recorded from the adopted chain the merged tree was cut from, so the
+    // recorded state's walks reconstruct exactly what this setup built on.
+    if (cur.is_projeny_based())
+        sd.base_chain = collect_base_chain(
+            ctx.projeny_arg, cur,
+            "record which base chain this setup used in the status file");
     write_status(ctx, sd, true);
     // The upstream-deletion report comes before whichever summary applies:
     // a real merge, or the untracked-only rider case that must not claim
@@ -5112,14 +5706,20 @@ int cmd_commit(const std::string& projeny_arg)
         // frozen-mtime refresh source below (they stand in for the archive
         // members). Tolerant: a chain whose patch no longer applies (an
         // upstream link was rebased) cannot yield a diff base — die with
-        // the recovery guidance instead of the bare apply report.
+        // the recovery guidance instead of the bare apply report. The
+        // status's recorded base chain pins the beneath links (see
+        // collect_base_chain): commit's diff base is a RECORDED-state walk,
+        // so it reconstructs exactly what the last setup built on even
+        // after a beneath link's snapshot was re-frozen by that link's own
+        // setup.
         try {
             TolerantPatchApply tol;
             base = build_projeny_tree(
                 ctx.projeny_arg, cur,
                 resolve_committed_base_bytes(
                     ctx.projeny_arg, cur, "commit '" + ctx.projeny_arg + "'"),
-                "", "", tmp.path, "commit '" + ctx.projeny_arg + "'");
+                "", "", tmp.path, "commit '" + ctx.projeny_arg + "'",
+                chain_or_null(st));
         } catch (const PatchApplyError&) {
             die_projeny_chain_moved("commit", ctx.projeny_arg);
         }
@@ -5206,14 +5806,15 @@ int cmd_commit(const std::string& projeny_arg)
                     cur.patch,
                     "patch in '" + ctx.projeny_arg + "' (base '" + cur.base +
                         "')",
-                    tmpE.path, "commit '" + ctx.projeny_arg + "'");
+                    tmpE.path, "commit '" + ctx.projeny_arg + "'",
+                    chain_or_null(st));
             } catch (const PatchApplyError&) {
                 std::string bytes = resolve_committed_base_bytes(
                     ctx.projeny_arg, cur, "commit '" + ctx.projeny_arg + "'");
                 std::vector<std::string> ignored;
                 Etree = extract_projeny_base_tree(
                     ctx.projeny_arg, cur, bytes, tmpE.path,
-                    "commit '" + ctx.projeny_arg + "'");
+                    "commit '" + ctx.projeny_arg + "'", chain_or_null(st));
                 if (!normalize_patch_text(cur.patch).empty())
                     vcs_apply_with_conflicts(Etree, cur.patch, cur.name,
                                              &ignored,
@@ -5326,11 +5927,13 @@ int cmd_commit(const std::string& projeny_arg)
     StatusData sd;
     sd.status = "setup";
     sd.embedded = cur.raw;
-    // Commit does not change the base: carry the recorded Archive-hash over
-    // (never re-derive it from the live archive) and skip the snapshot
-    // bookkeeping — re-syncing here would destroy the record of the base
-    // the patch was just diffed against.
+    // Commit does not change the base: carry the recorded Archive-hash and
+    // the recorded base chain over verbatim (never re-derive either from
+    // the live files) and skip the snapshot bookkeeping — re-syncing here
+    // would destroy the record of the base the patch was just diffed
+    // against.
     sd.archive_hash = st.archive_hash;
+    sd.base_chain = st.base_chain;
     write_status(ctx, sd);
     printf("projeny: committed new patch to '%s'\n", ctx.projeny_arg.c_str());
     return 0;
@@ -6393,8 +6996,10 @@ int cmd_rebase(const std::string& projeny_arg,
             // committed extraction plus the current patch — the same source
             // commit's diff base uses (the status-embedded == live
             // guarantee above makes the simple frozen-snapshot law apply).
-            // Tolerant: a patch that no longer applies onto the moved chain
-            // extraction is the fallback trigger below, not a refusal.
+            // The status's recorded base chain pins the beneath links (see
+            // collect_base_chain). Tolerant: a patch that no longer applies
+            // onto the moved chain extraction is the fallback trigger
+            // below, not a refusal.
             try {
                 TolerantPatchApply tol;
                 expect = build_projeny_tree(
@@ -6405,7 +7010,8 @@ int cmd_rebase(const std::string& projeny_arg,
                     cur.patch,
                     "patch in '" + ctx.projeny_arg + "' (base '" + cur.base +
                         "')",
-                    tC.path, "rebase '" + ctx.projeny_arg + "'");
+                    tC.path, "rebase '" + ctx.projeny_arg + "'",
+                    chain_or_null(st));
                 built = true;
             } catch (const PatchApplyError& e) {
                 if (!is_dir(workdir))
@@ -6530,10 +7136,13 @@ int cmd_rebase(const std::string& projeny_arg,
                 std::set<std::string> fvisited;
                 fvisited.insert(physical_or_lexical(ctx.projeny_arg));
                 fchain.push_back(ctx.projeny_arg);
+                // The frozen chain's patch-free extraction is a
+                // RECORDED-state walk: the status's record pins the beneath
+                // links (see collect_base_chain).
                 std::string frozen_base = extract_committed_projeny_tree(
                     frozen_bytes, join_path(ctx.pdir, cur.base), fchain,
                     fvisited, "rebase '" + ctx.projeny_arg + "'",
-                    tFrozen.path);
+                    tFrozen.path, chain_or_null(st));
                 // The patch's touched-path set, keyed exactly like the
                 // fallback passes below key their per-file shapes:
                 // modifies (and renames) under every side they name, adds
@@ -6633,7 +7242,8 @@ int cmd_rebase(const std::string& projeny_arg,
                     cur.patch,
                     "patch in '" + ctx.projeny_arg + "' (base '" + cur.base +
                         "')",
-                    tT.path, "rebase '" + ctx.projeny_arg + "'");
+                    tT.path, "rebase '" + ctx.projeny_arg + "'",
+                    chain_or_null(st));
             } else {
                 unpack_single_top(
                     materialize_archive(ctx.pdir, cur,
@@ -6698,10 +7308,16 @@ int cmd_rebase(const std::string& projeny_arg,
             new_projeny_path = projeny_base;
         }
         new_projeny_bytes = read_file_bytes(new_projeny_path);
-        // The new base's own parse names the extraction's top directory
-        // (and the rewritten Origname: below); the base's own
-        // Origname-vs-extraction consistency is enforced by the extraction
-        // itself, exactly like every chain link's.
+        // The new base's own parse stays the well-formedness gate, but its
+        // Origname: no longer means anything here: the chained new base
+        // carries none (parse_bytes drops the redundant header's value for
+        // Projeny:-based files), so new_origname ends up empty for the
+        // chained modes and NOTHING in those modes consumes it — the
+        // extraction top comes from the extraction itself (see
+        // extract_committed_projeny_tree / single_extraction_top), and the
+        // header rewrite below strips the Origname: line from the chained
+        // target. The value stays assigned for the non-chained modes, whose
+        // unpacks below unpack_single_top(dest_archive, ..., new_origname).
         ProjenyFile newpf = ProjenyFile::parse_bytes(
             new_projeny_bytes, "'" + new_projeny_path + "'");
         new_origname = newpf.origname;
@@ -6851,13 +7467,13 @@ int cmd_rebase(const std::string& projeny_arg,
         } else if (cur.is_projeny_based()) {
             // The OLD base is the FROZEN snapshot's committed extraction —
             // the FULL extraction (the base's own committed patch included),
-            // because the project's patch is relative to it. Like the new
-            // tree above, deliberately NOT routed through the project's own
-            // Origname: check (the header may carry the new base's top dir
-            // already when the rewrite below has not happened yet — the
-            // merge only needs the trees). Unreachable in fallback mode
-            // with this failure class: the fallback exists precisely
-            // because this extraction dies.
+            // because the project's patch is relative to it. A recorded-
+            // state walk: the status's record pins the beneath links (see
+            // collect_base_chain). The extraction top is whatever the chain
+            // yields (chained files carry no Origname:, so there is no
+            // Origname: check to skip — the merge only needs the trees).
+            // Unreachable in fallback mode with this failure class: the
+            // fallback exists precisely because this extraction dies.
             std::string frozen_bytes = resolve_committed_base_bytes(
                 ctx.projeny_arg, cur, "rebase '" + ctx.projeny_arg + "'");
             std::vector<std::string> ochain;
@@ -6866,7 +7482,8 @@ int cmd_rebase(const std::string& projeny_arg,
             ochain.push_back(ctx.projeny_arg);
             old_tree = extract_committed_projeny_tree(
                 frozen_bytes, join_path(ctx.pdir, cur.base), ochain, ovisited,
-                "rebase '" + ctx.projeny_arg + "'", tO.path);
+                "rebase '" + ctx.projeny_arg + "'", tO.path,
+                chain_or_null(st));
         } else {
             unpack_single_top(
                 materialize_archive(ctx.pdir, cur,
@@ -7279,8 +7896,30 @@ int cmd_rebase(const std::string& projeny_arg,
         cur.head = replace_header_value(cur.head, "Archive", new_base);
         cur.archive = new_base;
     }
-    cur.head = replace_header_value(cur.head, "Origname", new_origname);
-    cur.origname = new_origname;
+    if (projeny_mode || zero_arg_mode) {
+        // The POST-rebase file is Projeny:-based — a base-switch keeps it
+        // chained, the zero-arg form is chained by definition, and a
+        // base-switch from the Archive:/URL: form INTO the chain lands here
+        // too — so it drops Origname: entirely: the chained origname is
+        // determined by its base chain (the chain bottom's archive
+        // top-level directory, which the extraction resolves on its own),
+        // and a leftover header — including the legacy one the pre-rebase
+        // file may still carry — can only drift out of sync with the
+        // chain. Strip every Origname: line from the head (the line stays
+        // nowhere; head keeps everything else verbatim) and clear the
+        // parsed value. new_origname is meaningless for these modes: the
+        // new chained base has no Origname: to inherit (see the parse
+        // above), and the extraction top comes from the extraction.
+        cur.head = remove_header_value(cur.head, "Origname");
+        cur.origname.clear();
+    } else {
+        // The URL:, tarball, and tarball-conversion-away-from-Projeny:
+        // forms require Origname: (it names the archive's top-level
+        // directory, which their unpacks enforce), so they keep the
+        // header — refreshed from the validated archive.
+        cur.head = replace_header_value(cur.head, "Origname", new_origname);
+        cur.origname = new_origname;
+    }
     // Regenerate the patch against the new base so hunk positions/counts are
     // exact (content is base+patch by construction). The regenerated patch
     // carries the refreshed frozen-mtime headers, including attribute-only
@@ -7374,6 +8013,16 @@ int cmd_rebase(const std::string& projeny_arg,
     sd.archive_hash = new_archive_hash.empty()
                           ? status_archive_hash(ctx.pdir, cur)
                           : new_archive_hash;
+    // The resolved base chain of the rebased file, recorded so every
+    // recorded-state walk of the checkout this rebase leaves behind is
+    // immune to beneath links' snapshots moving later (see
+    // collect_base_chain). The rebase just re-froze the top snapshot with
+    // the new base's live bytes, so the collector's resolution is exactly
+    // the chain the new tree was cut from.
+    if (cur.is_projeny_based())
+        sd.base_chain = collect_base_chain(
+            ctx.projeny_arg, cur,
+            "record which base chain this rebase used in the status file");
     write_status(ctx, sd, true);
     // The rebased tree's frozen files may have been rewritten by the applier
     // ("now" timestamps): re-stamp them to the refreshed values the new
@@ -7758,7 +8407,12 @@ LiveDiff compute_live_diff(const std::string& pdir, const StatusData& st,
         // the recovery the guidance names — rebase, commit — is itself
         // refused while conflicts are unresolved, so the guidance is
         // circular there) reports the failure through `chain_moved`
-        // instead, leaving the response to the caller.
+        // instead, leaving the response to the caller. The status's
+        // recorded base chain pins the beneath links (see
+        // collect_base_chain): the expected tree is a RECORDED-state walk,
+        // so `status` and erase-setup's check phase reconstruct exactly
+        // what the last setup built on even after a beneath link's
+        // snapshot was re-frozen by that link's own setup.
         try {
             TolerantPatchApply tol;
             Etree = build_projeny_tree(join_path(pdir, filebase), emb,
@@ -7767,7 +8421,8 @@ LiveDiff compute_live_diff(const std::string& pdir, const StatusData& st,
                                            "'",
                                        tmp.path,
                                        "reconstruct the tree recorded by '" +
-                                           statusfile + "'");
+                                           statusfile + "'",
+                                       chain_or_null(st));
         } catch (const PatchApplyError&) {
             if (tolerate_chain_moved) {
                 live.chain_moved = true;
@@ -8014,7 +8669,9 @@ int cmd_diff_projeny(const std::string& projeny_arg)
     if (cur.is_projeny_based()) {
         // Tolerant: the frozen-chain-moved state bricks the diff exactly
         // like status — die with the recovery guidance instead of the bare
-        // apply report.
+        // apply report. The status's recorded base chain pins the beneath
+        // links (see collect_base_chain): the diff base is a
+        // RECORDED-state walk.
         try {
             TolerantPatchApply tol;
             Etree = build_projeny_tree(
@@ -8023,7 +8680,8 @@ int cmd_diff_projeny(const std::string& projeny_arg)
                                              "diff '" + ctx.projeny_arg + "'"),
                 cur.patch,
                 "patch in '" + ctx.projeny_arg + "' (base '" + cur.base + "')",
-                tmp.path, "diff '" + ctx.projeny_arg + "'");
+                tmp.path, "diff '" + ctx.projeny_arg + "'",
+                chain_or_null(st));
         } catch (const PatchApplyError&) {
             die_projeny_chain_moved("diff", ctx.projeny_arg);
         }
@@ -8700,6 +9358,8 @@ int cmd_package(const std::string& projeny_arg, const std::string& output)
     std::string ref;
     if (cur.is_projeny_based()) {
         // Tolerant with recovery guidance, like every frozen-chain build.
+        // The status's recorded base chain pins the beneath links (see
+        // collect_base_chain): the reference tree is a RECORDED-state walk.
         try {
             TolerantPatchApply tol;
             ref = build_projeny_tree(
@@ -8707,7 +9367,7 @@ int cmd_package(const std::string& projeny_arg, const std::string& output)
                 resolve_committed_base_bytes(ctx.projeny_arg, cur,
                                              "package '" + pj + "'"),
                 cur.patch, "patch in '" + pj + "' (base '" + cur.base + "')",
-                tref.path, "package '" + pj + "'");
+                tref.path, "package '" + pj + "'", chain_or_null(st));
         } catch (const PatchApplyError&) {
             die_projeny_chain_moved("package", ctx.projeny_arg);
         }
@@ -8778,6 +9438,8 @@ int cmd_extract(const std::string& projeny_arg, const std::string& dest_dir)
     std::string ref;
     if (cur.is_projeny_based()) {
         // Tolerant with recovery guidance, like every frozen-chain build.
+        // The status's recorded base chain pins the beneath links (see
+        // collect_base_chain): the reference tree is a RECORDED-state walk.
         try {
             TolerantPatchApply tol;
             ref = build_projeny_tree(
@@ -8785,7 +9447,7 @@ int cmd_extract(const std::string& projeny_arg, const std::string& dest_dir)
                 resolve_committed_base_bytes(ctx.projeny_arg, cur,
                                              "extract '" + pj + "'"),
                 cur.patch, "patch in '" + pj + "' (base '" + cur.base + "')",
-                tref.path, "extract '" + pj + "'");
+                tref.path, "extract '" + pj + "'", chain_or_null(st));
         } catch (const PatchApplyError&) {
             die_projeny_chain_moved("extract", ctx.projeny_arg);
         }
@@ -9570,6 +10232,7 @@ struct ErasePlan {
     std::string status;          // .<f>.projeny.status (the canonical form)
     std::string legacy_status;   // <f>.projeny.status (deleted when present)
     std::string journal;         // <f>.projeny.setup-journal (silent)
+    std::string lock;            // .<f>.projeny.lock, the setup lock (silent)
     std::string snapshot;        // .<archive>.snapshot, or the frozen
                                  // .<stem>.snapshot of a Projeny:-based
                                  // project (--erase-snapshots)
@@ -9635,6 +10298,15 @@ int erase_one_project(const ErasePlan& p)
     // The crash-recovery setup journal: always attempted, never warned
     // about when absent, never in the note.
     erase_file_at(p.journal, "", false, false);
+
+    // The setup lock file (see SetupFileLock): same silent treatment as the
+    // journal, so an erase-setup leaves no litter behind. Removing a lock
+    // file another setup is WAITING on is safe: the waiter holds the old
+    // inode's flock, the file unlinks, the waiter's release closes that
+    // inode, and the next setup creates a fresh lock file — no deadlock, no
+    // corruption, and an erase-setup of a project nobody is setting up is
+    // the overwhelmingly common case.
+    erase_file_at(p.lock, "", false, false);
 
     // With --erase-snapshots: the exact snapshot the next setup would use,
     // under both of its names (migrate_snapshot would otherwise rename the
@@ -9813,6 +10485,7 @@ ErasePlan make_erase_plan(const std::string& abs_file, bool erase_snapshots,
     p.status = dotname(abs_file) + ".status";
     p.legacy_status = abs_file + ".status";
     p.journal = abs_file + ".setup-journal";
+    p.lock = dotname(abs_file) + ".lock";
     if (erase_snapshots) {
         // The exact snapshot the next setup would use: for a URL
         // project url_snapshot_path's dotted form, for a classic one
@@ -10189,12 +10862,13 @@ int cmd_create(const std::string& file_arg,
         // same-directory law, the base's existence and parse, and the
         // live-chain cycle pre-check — all before any erase, so a refusal
         // leaves the replaced project's checkout, status file, and .projeny
-        // bytes untouched. The base's own Origname: is the created file's
-        // Origname: (the created file's base is the base file's COMMITTED
-        // EXTRACTION, whose top-level directory the base's header names).
+        // bytes untouched. NO Origname: inference: the created file is
+        // Projeny:-based and chained files carry no Origname: (its
+        // origname is the base chain's extraction top, determined when the
+        // tree is built, not by this header) — `origname` stays empty in
+        // projeny mode and --origname only names the checkout (Name:).
         base_path = validate_projeny_base_arg(projeny_base, f, "create",
                                               &base_pf);
-        origname = base_pf.origname;
     } else if (url_mode) {
         // Download+verify every URL BEFORE any erase: a failed download
         // must leave the replaced project's checkout, status file, and
@@ -10223,15 +10897,16 @@ int cmd_create(const std::string& file_arg,
         origname = archive_single_top_name(tarball);
     }
 
-    if (origname_opt && *origname_opt != origname)
-        die(projeny_mode
-                ? "the base file '" + base_path + "' extracts to '" +
-                      origname + "', not '" + *origname_opt +
-                      "' (setup requires Origname: to match the base "
-                      "file's extraction)"
-                : "the archive '" + (url_mode ? urls[0].url : tarball) +
-                      "' unpacks to '" + origname + "', not '" +
-                      *origname_opt + "' (setup requires them to match)");
+    // The --origname-vs-archive mismatch die is the Archive:/URL: forms'
+    // only: it keeps the archive's top-level directory and the header in
+    // sync (their unpacks enforce the match). The projeny form has no
+    // archive to compare against — its origname is the base chain's
+    // extraction top, not a header — so --origname there names the checkout
+    // (Name:) and nothing else.
+    if (origname_opt && !projeny_mode && *origname_opt != origname)
+        die("the archive '" + (url_mode ? urls[0].url : tarball) +
+            "' unpacks to '" + origname + "', not '" + *origname_opt +
+            "' (setup requires them to match)");
 
     // ---- the --origname corner guard: checked read-only here, fired below ----
     // With --origname, a pre-existing <pdir>/<name> directory would be
@@ -10356,8 +11031,10 @@ int cmd_create(const std::string& file_arg,
 
     // ---- compose the file ----
     // Header block in the conventional order: the base-location line (the
-    // URL: lines per mirror, or Archive:, or Projeny:), then Origname:,
-    // then Name: — the shape every tool-written .projeny file uses.
+    // URL: lines per mirror, or Archive:, or Projeny:), then Origname: —
+    // never for the projeny form, which does not need it (the chained
+    // origname is the base chain's extraction top) — then Name:, the shape
+    // every tool-written .projeny file uses.
     ProjenyFile pf;
     std::string head;
     if (projeny_mode) {
@@ -10371,7 +11048,8 @@ int cmd_create(const std::string& file_arg,
     } else {
         head += "Archive: " + new_base + "\n";
     }
-    head += "Origname: " + origname + "\n";
+    if (!projeny_mode)
+        head += "Origname: " + origname + "\n";
     head += "Name: " + name + "\n";
     pf.head = head;
     if (!comment.empty()) {
@@ -10398,10 +11076,15 @@ int cmd_create(const std::string& file_arg,
 
     // Self-check: parse the composed bytes back and require every field to
     // round-trip before anything is written — a cheap guard against
-    // composition bugs.
+    // composition bugs. The projeny form must round-trip with NO Origname:
+    // header (parse_bytes drops any stray one's value, so the header
+    // absence is what this check pins); the other forms must round-trip
+    // with exactly the Origname: they were given.
     {
         ProjenyFile check = ProjenyFile::parse_bytes(pf.raw, "'" + f + "'");
-        bool ok = check.name == name && check.origname == origname &&
+        bool ok = check.name == name &&
+                  (projeny_mode ? check.origname.empty()
+                                : check.origname == origname) &&
                   (projeny_mode ? check.base == basename_of(base_path)
                                 : check.archive == new_base) &&
                   check.urls.size() == urls.size();
@@ -10431,10 +11114,10 @@ int cmd_create(const std::string& file_arg,
                f.c_str(), name.c_str(), origname.c_str(), new_base.c_str(),
                urls[0].url.c_str());
     else if (projeny_mode)
-        printf("projeny: created '%s' (Name: '%s', Origname: '%s', base "
-               "'%s')\n",
-               f.c_str(), name.c_str(), origname.c_str(),
-               basename_of(base_path).c_str());
+        // The chained form carries no Origname: header, so the created
+        // line reports none.
+        printf("projeny: created '%s' (Name: '%s', base '%s')\n",
+               f.c_str(), name.c_str(), basename_of(base_path).c_str());
     else
         printf("projeny: created '%s' (Name: '%s', Origname: '%s', archive "
                "'%s')\n",
@@ -10731,6 +11414,8 @@ int cmd_freeze_mtime(const std::string& projeny_arg,
         // base — require_status_matches above guarantees the embedded copy
         // and the live file agree, so the simple snapshot law applies.
         // Tolerant with recovery guidance, like every frozen-chain build.
+        // The status's recorded base chain pins the beneath links (see
+        // collect_base_chain).
         try {
             TolerantPatchApply tol;
             rawtree = build_projeny_tree(
@@ -10739,7 +11424,8 @@ int cmd_freeze_mtime(const std::string& projeny_arg,
                     t.ctx.projeny_arg, t.cur,
                     "freeze mtimes in '" + t.ctx.projeny_arg + "'"),
                 "", "", tmp.path,
-                "freeze mtimes in '" + t.ctx.projeny_arg + "'");
+                "freeze mtimes in '" + t.ctx.projeny_arg + "'",
+                chain_or_null(t.st));
         } catch (const PatchApplyError&) {
             die_projeny_chain_moved("freeze mtimes in", t.ctx.projeny_arg);
         }
@@ -10890,7 +11576,9 @@ int cmd_get_attributes(const std::string& projeny_arg,
     if (cur.is_projeny_based()) {
         // Tolerant: the frozen-chain-moved state bricks the tracking rule
         // exactly like status — die with the recovery guidance instead of
-        // the bare apply report.
+        // the bare apply report. The status's recorded base chain pins the
+        // beneath links (see collect_base_chain); a status-less project has
+        // an empty record, so the walk keeps the snapshot law.
         try {
             TolerantPatchApply tol;
             fresh = build_projeny_tree(
@@ -10898,7 +11586,8 @@ int cmd_get_attributes(const std::string& projeny_arg,
                 resolve_committed_base_bytes(
                     ctx.projeny_arg, cur, "get the attributes of '" + pj + "'"),
                 cur.patch, "patch in '" + pj + "' (base '" + cur.base + "')",
-                tmp.path, "get the attributes of '" + pj + "'");
+                tmp.path, "get the attributes of '" + pj + "'",
+                chain_or_null(st));
         } catch (const PatchApplyError&) {
             die_projeny_chain_moved("get the attributes of", ctx.projeny_arg);
         }
@@ -11143,32 +11832,65 @@ int cmd_help_topic(const std::string& arg0, const std::string& topic)
                "directory as the referencing file — the same search law the\n"
                "Archive: header uses — so a base always lives next to the\n"
                "file that names it. Exactly one of Archive:, URL:, and\n"
-               "Projeny: may appear. The base is the COMMITTED EXTRACTION of\n"
-               "the named file: its archive (snapshot-preferred) plus its\n"
+               "Projeny: may appear. A Projeny:-based file does not need\n"
+               "Origname: the origname of a chained project is determined\n"
+               "by its base chain (the chain bottom's archive\n"
+               "top-level directory), so a locally carried header is\n"
+               "redundant and can drift. The extraction's top-level\n"
+               "directory is whatever the chain yields. An Origname: line\n"
+               "left on a chained file is obsolete but harmless — its value\n"
+               "is ignored — and setup only warns about it\n"
+               "(`projeny rebase <file>` strips the line); recorded copies\n"
+               "from before this rule parse leniently and migrate on the\n"
+               "next setup. The base is the COMMITTED EXTRACTION of the\n"
+               "named file: its archive (snapshot-preferred) plus its\n"
                "committed patch — the base file's own workdir (its checkout\n"
-               "with uncommitted changes) is ignored everywhere. Chains\n"
-               "compose: a Projeny:-based base is itself extracted through\n"
-               "its own chain, each link resolving ITS base through its own\n"
-               "frozen snapshot. A chain that closes on itself is a hard\n"
-               "error naming the whole walk; Projeny: chains must not\n"
-               "contain cycles.\n"
+               "with uncommitted changes) is merged by the base's own setup,\n"
+               "never read directly. Chains compose: a Projeny:-based base\n"
+               "is itself extracted through its own chain, each link\n"
+               "resolving ITS base through its own frozen snapshot. A chain\n"
+               "that closes on itself is a hard error naming the whole walk;\n"
+               "Projeny: chains must not contain cycles.\n"
+               "\n"
+               "setup of a chained project sets up its base(s) FIRST —\n"
+               "recursively, base before consumer — printing\n"
+               "`projeny: setting up base '<base>' of '<file>' first` per\n"
+               "link, and refuses when the base's setup left conflicts\n"
+               "(resolve and commit them in the base project first). A\n"
+               "base file whose content changed since the last setup is\n"
+               "adopted at the next consumer setup\n"
+               "(`projeny: the base file '<base>' changed content since the\n"
+               "last setup; this setup adopts the new content`) — setup of\n"
+               "a chained project behaves like the zero-argument rebase,\n"
+               "with one difference: it never mutates the consumer's own\n"
+               ".projeny file. A consumer patch that no longer applies onto\n"
+               "the adopted base is therefore a hard error directing you to\n"
+               "`projeny rebase <file>` (rewrites the patch, keeps the\n"
+               "workdir) or `projeny erase-setup --force <file>` followed by\n"
+               "`projeny setup <file>` (re-applies with conflict markers,\n"
+               "deletes the checkout) — setup does not rewrite the patch.\n"
                "\n"
                "A Projeny:-based project keeps a FROZEN snapshot of its base\n"
                "file's bytes as .<stem>.snapshot next to the .projeny file\n"
-               "(bar.projeny keeps .bar.snapshot). Every setup, commit,\n"
-               "status, diff, package, and extract of the project\n"
-               "reconstructs exactly the base that snapshot records — so\n"
-               "setup/commit keep using the old base even after the base\n"
-               "file itself gains committed changes, until a `rebase`\n"
-               "re-extracts it. Only a missing snapshot (first use: the\n"
-               "base file's current bytes are frozen into it — not an error\n"
-               "while the base file exists), a setup that adopts a\n"
-               "hand-edited Projeny: header naming a DIFFERENT base file\n"
-               "(the newly named base's current bytes overwrite the\n"
-               "snapshot and become the base), or a `rebase` ever (re)\n"
-               "writes it. `erase-setup --erase-snapshots` deletes exactly\n"
-               "that snapshot file, and a workdir-gone setup stales it like\n"
-               "any other snapshot bookkeeping.\n"
+               "(bar.projeny keeps .bar.snapshot), and records the whole\n"
+               "resolved base chain in its .<f>.projeny.status file so\n"
+               "reconstructed trees stay immune to beneath links' snapshots\n"
+               "moving. Every setup, commit, status, diff, package, and\n"
+               "extract of the project reconstructs exactly the base that\n"
+               "snapshot records — so setup/commit keep using the old base\n"
+               "even after the base file itself gains committed changes,\n"
+               "until a `rebase` re-extracts it or a consumer `setup` adopts\n"
+               "it. Only a missing snapshot (first use: the base file's\n"
+               "current bytes are frozen into it — not an error while the\n"
+               "base file exists), a setup that adopts a hand-edited\n"
+               "Projeny: header naming a DIFFERENT base file (the newly\n"
+               "named base's current bytes overwrite the snapshot and become\n"
+               "the base), a setup that adopts the same base file's NEW\n"
+               "content (the snapshot is overwritten with the live bytes),\n"
+               "or a `rebase` ever (re)writes it. `erase-setup\n"
+               "--erase-snapshots` deletes exactly that snapshot file, and a\n"
+               "workdir-gone setup stales it like any other snapshot\n"
+               "bookkeeping.\n"
                "\n"
                "Status and snapshot files keep their older undotted names\n"
                "(<f>.projeny.status, <Archive>.snapshot) working too: on\n"
@@ -11351,9 +12073,12 @@ int cmd_help_topic(const std::string& arg0, const std::string& topic)
                "[<url> [<blake3-hash>]...]\n"
                "\n"
                "Point the project at a new base: apply the current patch\n"
-               "onto it, rewrite the base-location and Origname:\n"
-               "headers, regenerate the patch, and move the result into\n"
-               "the workdir. The tree must be clean (no uncommitted\n"
+               "onto it, rewrite the base-location headers (and the\n"
+               "Origname: header, which only the Archive:/URL: forms\n"
+               "carry — a chained target gets any leftover Origname: line\n"
+               "stripped, since its origname is the base chain's\n"
+               "extraction top), regenerate the patch, and move the result\n"
+               "into the workdir. The tree must be clean (no uncommitted\n"
                "changes) and have no pending conflicts; when never set\n"
                "up, runs `setup` first. Conflicts leave markers and are\n"
                "recorded in the status file. Pending add/rm/mv operations\n"
@@ -11372,14 +12097,14 @@ int cmd_help_topic(const std::string& arg0, const std::string& topic)
                "this), the project re-extracts its COMMITTED base: what\n"
                "the base file named by the Projeny: header holds NOW — its\n"
                "own archive plus its committed patch — not the frozen\n"
-               "snapshot the last setup froze. This is how committed\n"
-               "changes to the base file itself flow into the project: the\n"
-               "patch moves onto the new extraction, Origname: is refreshed\n"
-               "from the base (the header may have been hand-edited), and\n"
-               "the frozen .<stem>.snapshot is overwritten with the base\n"
-               "file's current bytes. The Projeny: header itself is\n"
-               "unchanged, and the base file's own workdir is ignored\n"
-               "(exactly like every other read of a base).\n"
+               "snapshot the last setup froze. This is how committed changes\n"
+               "to the base file itself flow into the project: the patch\n"
+               "moves onto the new extraction, any leftover Origname: line\n"
+               "is stripped (a chained file does not need it), and the\n"
+               "frozen .<stem>.snapshot is overwritten with the base file's\n"
+               "current bytes. The Projeny: header itself is unchanged, and\n"
+               "the base file's own workdir is ignored (exactly like every\n"
+               "other read of a base).\n"
                "\n"
                "With one <base.projeny> argument, the project switches to a\n"
                "different base file: it must live in the same directory as\n"
@@ -11388,10 +12113,11 @@ int cmd_help_topic(const std::string& arg0, const std::string& topic)
                ".projeny file, and must not close a cycle in the Projeny:\n"
                "chain — basing a file on something that transitively\n"
                "depends on it is refused before anything is touched. The\n"
-               "Projeny: header is rewritten to the new base, Origname:\n"
-               "comes from the new base's own parse, the patch moves onto\n"
-               "the new base's committed extraction, and the frozen\n"
-               "snapshot is overwritten with the new base's bytes.\n"
+               "Projeny: header is rewritten to the new base, any leftover\n"
+               "Origname: line is stripped (a chained file does not need\n"
+               "it — the extraction top comes from the chain), the patch\n"
+               "moves onto the new base's committed extraction, and the\n"
+               "frozen snapshot is overwritten with the new base's bytes.\n"
                "\n"
                "Giving tarball or URL arguments to a Projeny:-based project\n"
                "converts it away from the Projeny: form: the Projeny:\n"
@@ -11471,14 +12197,14 @@ int cmd_help_topic(const std::string& arg0, const std::string& topic)
                "another .projeny file's committed extraction: the file gets\n"
                "a Projeny: header naming the base — a plain filename, so\n"
                "the base must live in the same directory as the new file —\n"
-               "and the first setup below freezes the base file's current\n"
-               "bytes as the .<stem>.snapshot. Origname: comes from the\n"
-               "base file's own parse, so --origname must match the base\n"
-               "file's extraction (its Origname: — the top-level directory\n"
-               "its own committed content unpacks to), not an archive's.\n"
-               "Basing the new file on a chain that would close on itself\n"
-               "(the base transitively depends on the file being created)\n"
-               "is refused before anything is written.\n"
+               "and no Origname: header (a chained file does not need one:\n"
+               "its origname is the base chain's extraction top, determined\n"
+               "when the tree is built). The first setup below freezes the\n"
+               "base file's current bytes as the .<stem>.snapshot.\n"
+               "--origname names only the checkout directory (Name:) in this\n"
+               "form. Basing the new file on a chain that would close on\n"
+               "itself (the base transitively depends on the file being\n"
+               "created) is refused before anything is written.\n"
                "\n"
                "With one local tarball path, the file gets an Archive:\n"
                "header and the tarball is copied next to the new .projeny\n"
@@ -11505,18 +12231,20 @@ int cmd_help_topic(const std::string& arg0, const std::string& topic)
                "\n"
                "Headers are composed in the conventional order: the\n"
                "base-location line (the URL: lines, or Archive:, or\n"
-               "Projeny:), then Origname:, then Name:, followed\n"
-               "by the prose. Origname: is inferred from the archive\n"
-               "itself: its single top-level directory (an archive holding\n"
-               "several is a hard error) — or, for the projeny form, taken\n"
-               "from the base file's own Origname:. --origname <name> overrides the\n"
-               "checkout name: the created file gets BOTH Name: <name> AND\n"
-               "Origname: <name> — the workdir is always named by Name:,\n"
-               "so the checkout directory becomes <pdir>/<name> while the\n"
-               ".projeny file stays <f.projeny> — and <name> must match\n"
-               "the archive's top directory, or the base file's extraction\n"
-               "for the projeny form (otherwise the create refuses\n"
-               "before anything is written).\n"
+               "Projeny:), then Origname: — which the Archive:/URL: forms\n"
+               "carry and the Projeny: form does not — then Name:, followed\n"
+               "by the prose. Origname: is inferred from the archive itself:\n"
+               "its single top-level directory (an archive holding several\n"
+               "is a hard error); the projeny form carries no Origname:\n"
+               "header at all (the chained origname is the base chain's\n"
+               "extraction top). --origname <name> overrides the checkout\n"
+               "name: the created file gets Name: <name> (and, for the\n"
+               "Archive:/URL: forms, Origname: <name> — the workdir is\n"
+               "always named by Name:, so the checkout directory becomes\n"
+               "<pdir>/<name> while the .projeny file stays <f.projeny>) and\n"
+               "<name> must match the archive's top directory for those\n"
+               "forms (otherwise the create refuses before anything is\n"
+               "written).\n"
                "\n"
                "--comment <text> stores <text> as the file's free-text\n"
                "prose, indented like every tool-written .projeny file's\n"

@@ -38,13 +38,22 @@ struct ProjenyUrl {
 // A parsed .projeny file.
 //
 // Layout: "Key: value" headers at the top, terminated by a blank line,
-// then free text and a git-style patch. The required keys are Origname:,
-// Name:, and exactly one base header naming the tarball the project starts
-// from: Archive: (a tarball checked into git next to the .projeny file), one
+// then free text and a git-style patch. The required keys are Name: and
+// exactly one base header naming the source the project starts from:
+// Archive: (a tarball checked into git next to the .projeny file), one
 // or more URL: lines (the tarball is downloaded and verified against each
 // line's blake3 hash), or Projeny: (a plain filename of another .projeny
-// file in the same directory, whose committed extraction this project is
-// based on); everything else is preserved verbatim:
+// file, whose committed extraction this project is based on). An
+// Archive:- or URL:-based file also requires Origname: (the archive's
+// single top-level directory); a Projeny:-based file does not need one —
+// its origname is the base chain's extraction top, determined by the chain
+// and not by the file itself — and the parsed `origname` of such a file is
+// defined to be empty (parse_bytes drops the redundant header's value
+// leniently; recorded bytes of pre-existing checkouts may still carry it).
+// An Origname: header left on a Projeny:-based file is obsolete and
+// ignored; setup warns about it and 'projeny rebase <file>' strips the
+// line, but the file stays usable either way.
+// Everything else is preserved verbatim:
 //   head    = the header block (without the trailing blank line)
 //   patch   = everything from the "diff --git" block onward (may be empty)
 //   middle  = free text between the blank line and the first "diff --git"
@@ -197,6 +206,23 @@ struct StatusData {
     // status files written before the field existed — in which case every
     // consumer skips its base verification, exactly as it did before.
     std::string archive_hash;
+    // The resolved base chain the last setup used, recorded so every
+    // RECORDED-state reconstruction (the E-tree of a merge-path setup,
+    // commit/status/diff/package/extract expected trees, rebase's
+    // clean-check and old-side trees) is immune to BENEATH links' snapshots
+    // moving later: each entry is (path identity, byte-exact .projeny
+    // bytes) for one file of the chain, ordered top-base first, then its
+    // base, ... through the chain bottom. The path identity is the lexical
+    // absolute form of the chain file's path (normalize_lexical of the
+    // absolutized path). A recorded-state walk consults the record when it
+    // would resolve a beneath link's base, using the recorded bytes instead
+    // of re-resolving through that link's (possibly since-refreshed) frozen
+    // snapshot; CURRENT-state builds (setup's fresh and merge N-trees,
+    // rebase's new-base extraction) deliberately ignore it — they must see
+    // the live/adopted chain. Empty for every non-Projeny:-based project
+    // and for status files written before the field existed (every consumer
+    // then falls back to the frozen-snapshot walk, exactly as before).
+    std::vector<std::pair<std::string, std::string>> base_chain;
     std::string embedded; // verbatim .projeny copy, exactly as stored
 
     static StatusData parse(const std::string& path);
@@ -206,3 +232,8 @@ struct StatusData {
 };
 
 extern const char* kStatusDelim;
+// The optional recorded-base-chain section's delimiter line, written (only
+// when a chain was recorded) BETWEEN the header lines and the embedded
+// .projeny copy — see StatusData::serialize for why the framing lives
+// there.
+extern const char* kStatusChainDelim;

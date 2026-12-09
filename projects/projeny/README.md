@@ -230,19 +230,26 @@ Paths into the work tree may be CWD-relative, absolute, or workdir-relative
   above unchanged — fresh setup, re-setup, the three-way merge of local
   changes, conflicted-setup journal recovery, untracked carry-along —
   except that its base is the frozen base file's committed extraction,
+  its base is SET UP FIRST (see
+  [Chain-setup: setup sets the base up first](#chain-setup-setup-sets-the-base-up-first)),
   and the progress lines say `from '<base file>'` (the `Projeny:` value)
-  where an archive name would appear. A circular `Projeny:` chain and an
-  `Origname:` that does not match the base extraction's top-level
-  directory are hard errors, and a setup whose base file and its frozen
+  where an archive name would appear. A circular `Projeny:` chain is a
+  hard error, and a setup whose base file and its frozen
   snapshot are both missing dies with recovery guidance naming both
   files (all quoted in
-  [Projeny-based projects](#projeny-based-projects)). When the frozen
+  [Projeny-based projects](#projeny-based-projects)). A chained file
+  that still carries the obsolete `Origname:` header is only warned
+  about by setup (the header's value is ignored) until `projeny rebase`
+  strips it. When the frozen
   base chain no longer reconstructs the recorded base and the patch no
   longer applies onto the moved content — the aftermath of an upstream
   link being rebased — the read-only consumers of the checkout die with
   per-command recovery guidance (`status` while nothing is conflicted;
   once the recovery lands conflict markers, `status` prints the recorded
-  state and exits 0 instead) while `rebase` recovers from the workdir
+  state and exits 0 instead), setup of the consumer lands on the adopted
+  base and refuses when the committed patch does not apply onto it
+  (`projeny rebase` is the recovery that rewrites the patch), and
+  `rebase` recovers from the workdir
   as-is (all quoted in
   [Chains and rebasing an upstream link](#chains-and-rebasing-an-upstream-link)).
 - `commit`: requires the `.projeny` file to match the status copy exactly
@@ -341,8 +348,8 @@ Paths into the work tree may be CWD-relative, absolute, or workdir-relative
     [Projeny-based projects](#projeny-based-projects)): commit changes
     in `foo.projeny`, then `projeny rebase projects/bar.projeny` moves
     bar's patch on top. The standard rebase mechanics apply (per-file
-    three-way merge, `Origname:` refreshed from the base's own parse,
-    conflicts leave markers and the
+    three-way merge, any leftover `Origname:` line stripped — a chained
+    file does not need it, conflicts leave markers and the
     `projeny: rebased onto '<x>' with N conflict(s):` report), and the
     frozen `.<stem>.snapshot` is OVERWRITTEN with the base file's current
     bytes. A clean tree takes the normal path. The clean-tree
@@ -367,7 +374,8 @@ Paths into the work tree may be CWD-relative, absolute, or workdir-relative
     in the SAME directory as `<f>`, must exist and parse, and must not
     close a cycle in the `Projeny:` chain (the live chain is pre-checked
     before anything is touched). The `Projeny:` header is rewritten,
-    `Origname:` comes from the new base's own parse, the patch moves
+    any leftover `Origname:` line is stripped (a chained file does not
+    need it — the extraction top comes from the chain), the patch moves
     onto the new base's committed extraction, and the frozen snapshot is
     overwritten with the new base's bytes. A URL:-based project refuses
     this form like it refuses a tarball path.
@@ -426,13 +434,13 @@ Paths into the work tree may be CWD-relative, absolute, or workdir-relative
   - `create <f> <base.projeny>` bases the new file on another
     `.projeny` file's committed extraction: the file gets a `Projeny:`
     header naming the base — a plain filename, so the base must live in
-    the same directory as the new file — and `Origname:` comes from the
-    base's own parse. Extra arguments after the `.projeny` file die
+    the same directory as the new file — and no `Origname:` header (a
+    chained file does not need one: its origname is the base chain's
+    extraction top, determined when the tree is built). Extra arguments
+    after the `.projeny` file die
     (`create takes exactly one .projeny base file (no hash pairs);
-    '<extra>' is extra`), `--origname` must equal the base's
-    `Origname:` (the create refuses otherwise: `the base file '<p>'
-    extracts to '<o>', not '<g>' (setup requires Origname: to match the
-    base file's extraction)`), and a base whose live chain would close
+    '<extra>' is extra`), `--origname` names only the checkout directory
+    (Name:) in this form, and a base whose live chain would close
     a cycle through the new file is refused before anything is written.
     The created-line reports `base '<foo.projeny>'` for this form, and
     the setup it runs freezes the base file's current bytes as the new
@@ -454,18 +462,22 @@ Paths into the work tree may be CWD-relative, absolute, or workdir-relative
     `.projeny` parse applies — so the setup below downloads nothing.
 
   Headers are composed in the conventional order: the `Projeny:`/
-  `Archive:`/`URL:` lines, then `Origname:`, then `Name:`, followed by
+  `Archive:`/`URL:` lines, then `Origname:` — which the
+  `Archive:`/`URL:` forms carry and the `Projeny:` form does not — then
+  `Name:`, followed by
   the prose.
   `Origname:` is inferred from the archive itself: its single top-level
-  directory (an archive holding several is a hard error) — or, for the
-  `.projeny` form, taken from the base file's own `Origname:`.
+  directory (an archive holding several is a hard error); the `.projeny`
+  form carries no `Origname:` header at all (the chained origname is the
+  base chain's extraction top).
   `--origname
   <name>` names the checkout directory instead: the created file gets
-  BOTH `Name: <name>` AND `Origname: <name>` — the workdir is always
+  `Name: <name>` (plus `Origname: <name>` for the `Archive:`/`URL:`
+  forms) — the workdir is always
   named by `Name:`, so the checkout directory becomes `<pdir>/<name>`
   while the `.projeny` file stays `<f.projeny>` — and `<name>` must
-  match the archive's top directory, or the base file's extraction for
-  the `.projeny` form (the create refuses before anything
+  match the archive's top directory for those forms (the create refuses
+  before anything
   is written otherwise). `--comment <text>` stores `<text>` as the
   file's free-text prose, indented like every tool-written `.projeny`
   file's comments; repeating the option keeps only the last text.
@@ -893,9 +905,20 @@ project:
 
 ```
 Projeny: foo.projeny
-Origname: foo-1.2
 Name: bar
 ```
+
+Note that a Projeny:-based file does not need an `Origname:` header — the
+origname of a chained project is determined by its base chain (the chain
+bottom's archive top-level directory), so a locally carried header is
+redundant and can drift out of sync with the base's actual extraction.
+The extraction's top-level directory is whatever the chain yields, and an
+`Origname:` line left on a chained file is obsolete but harmless — its
+value is ignored — with `setup` printing only a warning about it
+(`projeny rebase <f>` strips the line). Recorded copies (status embedded
+copies, frozen snapshots) written before this rule parse leniently — their
+redundant header's value is dropped on read — and the next setup
+re-records clean bytes.
 
 The `Projeny:` value is a plain filename (no `/`, not `.` or `..`;
 anything else dies with `file '<p>': Projeny: must be a plain filename`),
@@ -911,7 +934,9 @@ URL: and Projeny: headers; they are mutually exclusive (either fetch the
 tarball with one or more URL: lines, or base the project on another
 .projeny file with Projeny:)`). A file with none of the three dies with
 `file '<p>' is missing a required header (need Archive:, at least one
-URL: line, or a Projeny: line, plus Origname: and Name:)`. A `Projeny:`
+URL: line, or a Projeny: line, plus Name: — and Origname: too for an
+Archive:/URL:-based file (a Projeny:-based file does not need
+Origname:))`. A `Projeny:`
 line with an empty value is refused in its own right (`file '<p>': empty
 Projeny: value (name the base .projeny file after 'Projeny:')`), ahead of
 the exclusivity and required-header checks — with `Archive:` or `URL:`
@@ -925,8 +950,11 @@ contributes — the committed extraction, the frozen snapshot, chains, and
 the rebase workflow — is described in
 [Projeny-based projects](#projeny-based-projects).
 
-Headers (`Origname:`, `Name:` — required, plus exactly one of `Archive:`,
-at least one `URL:` line, or a `Projeny:` line; extra headers are
+Headers (`Name:` — always required; `Origname:` too for an
+`Archive:`-/`URL:`-based file, and obsolete-but-allowed (warned about by
+setup, its value ignored) on a `Projeny:`-based file;
+plus exactly one of `Archive:`, at least one `URL:` line, or a
+`Projeny:` line; extra headers are
 preserved verbatim) end at the first blank line. Everything up to the first
 `diff --git` line is free text. Every non-empty free-text line starts with
 a space or tab (projeny prepends a single space on write when one is
@@ -966,6 +994,10 @@ Added: src/new.c         (repeatable, optional)
 Removed: src/old.c       (repeatable, optional)
 Renamed: src/a.c -> src/b.c   (repeatable, optional)
 Archive-hash: <blake3 hex>    (optional, Archive:-based bases only)
+--- projeny base chain ---    (optional, Projeny:-based only)
+=== <chain-file-path> (<byte-count>) ===
+<exactly <byte-count> raw bytes of that chain file>
+=== ... ===
 --- projeny content ---
 <verbatim copy of the .projeny file as of the last setup/commit>
 ```
@@ -973,7 +1005,22 @@ Archive-hash: <blake3 hex>    (optional, Archive:-based bases only)
 `Status: setup` means the workdir was set up; the embedded copy lets
 `setup` reconstruct the expected tree later (even across `Archive:`
 changes); conflicts and pending add/rm/mv operations are listed above the
-delimiter.
+delimiters.
+
+The optional base-chain section records the RESOLVED base chain the last
+setup used (see
+[The recorded base chain in the status file](#the-recorded-base-chain-in-the-status-file)):
+one length-framed entry per chain file, ordered top-base first through
+the chain bottom, each with the chain file's path and the byte-exact
+`.projeny` bytes that resolution yielded. It is written only when a
+chain was recorded — status files for every other project, and every
+file written by an older projeny, keep the old shape exactly, and every
+consumer then walks the frozen snapshots as before. The section sits
+BEFORE the embedded copy on purpose: the embedded copy's framing is "to
+EOF, byte-exact, nothing added" (a missing trailing newline is
+meaningful and must survive), so nothing can follow it, while the
+length-framed entries parse unambiguously ahead of it even though the
+bytes they carry contain newlines.
 
 The `Archive-hash:` line records the blake3 hash of the checked-in
 tarball's bytes the recorded tree was built from. Every setup that adopts
@@ -1093,23 +1140,30 @@ A [Projeny:-based project](#projeny-based-projects) keeps its base in a
 snapshot too, but the name follows the REFERENCING file, not an archive:
 `bar.projeny` keeps `.bar.snapshot` (dot + the file's basename minus
 `.projeny` + `.snapshot`) next to `bar.projeny`, holding the byte-exact
-bytes of its base file as-of when bar adopted it. The snapshot never
-tracks the base file: every `setup`, `commit`, `status`, `diff`,
-`package`, and `extract` of bar goes through it, so the checkout keeps
+bytes of its base file as-of when bar adopted it. Every `setup`, `commit`,
+`status`, `diff`, `package`, and `extract` of bar goes through it, so the
+checkout keeps
 using the recorded base even after the base file gains committed changes
-— or after the base file is deleted from git, when the frozen snapshot is
-the only copy of the base left, exactly like an archive snapshot after
-the tarball was `git rm`'d (when BOTH the live base file and the snapshot
-are missing, setup dies with recovery guidance naming both files). It is
-re-frozen (overwritten) only by the lost-snapshot fallback — any first
+— until a consumer `setup` adopts the new content (below), a `rebase`
+re-extracts it, or the base file is deleted from git, when the frozen
+snapshot is the only copy of the base left, exactly like an archive
+snapshot after the tarball was `git rm`'d (when BOTH the live base file
+and the snapshot are missing, setup dies with recovery guidance naming
+both files). It is
+re-frozen (overwritten) by the lost-snapshot fallback — any first
 use while the snapshot is missing freezes the live base file's current
 bytes into it, mirroring the classic archive-snapshot fallback — by a
 `rebase` in either of its Projeny forms (the zero-argument
-re-extract and the base switch), or by a setup that adopts a hand-edited
+re-extract and the base switch), by a setup that adopts a hand-edited
 `Projeny:` header — one naming a different base file than the status
 records, or one whose status records a base of ANOTHER mode entirely (a
 hand-conversion back into the form; see
-[Adoption: hand-editing the Projeny: header](#adoption-hand-editing-the-projeny-header)).
+[Adoption: hand-editing the Projeny: header](#adoption-hand-editing-the-projeny-header)) —
+or by a setup that adopts the same base file's NEW content (the
+content-drift adoption; see
+[Adoption: hand-editing the Projeny: header](#adoption-hand-editing-the-projeny-header)
+and
+[Chain-setup: setup sets the base up first](#chain-setup-setup-sets-the-base-up-first)).
 Every status-file write ensures the snapshot exists (created from the
 live base file when missing) but never overwrites it.
 `erase-setup --erase-snapshots` deletes exactly that snapshot file — this
@@ -1148,27 +1202,27 @@ project (`Origname: foo-1.2`), and `projects/bar.projeny` names it:
 
 ```
 Projeny: foo.projeny
-Origname: foo-1.2
 Name: bar
 ```
 
-`projeny setup projects/bar.projeny` extracts foo's committed content
+`projeny setup projects/bar.projeny` sets foo up first (see below), then
+extracts foo's committed content
 (foo's tarball plus foo's committed patch — the top-level directory
-stays `foo-1.2`), applies bar's own patch on top, checks the result out
+stays `foo-1.2`, whatever the chain yields), applies bar's own patch on
+top, checks the result out
 as the workdir named by `Name:` (`projects/bar/`), and freezes
-foo.projeny's current bytes into `.bar.snapshot` on the way. bar's
-`Origname:` must equal the base extraction's top-level directory — the
-base file's own `Origname:`; a mismatch is a hard error wherever the
-tree is built (`file '<path>': Origname: is '<orig>' but the base
-extraction's top-level directory is '<actual>'; fix the Origname: header
-or rebase`). Organically `create` and `rebase` keep the header synced
-with the base extraction, so this only fires for a hand-edited file
-(and `rebase` self-heals it, refreshing `Origname:` from the new base).
+foo.projeny's current bytes into `.bar.snapshot` on the way. bar carries
+no `Origname:` header — the extraction's top-level directory is whatever
+the chain yields, and a chained file that still carries the legacy
+header only draws a setup warning (the header's value is ignored) until
+`projeny rebase` (or a hand edit) removes it.
 
 From here bar is a fully ordinary project, and every setup flow works
 unchanged — fresh setup, re-setup, the three-way merge of local changes,
 conflicted-setup journal recovery, untracked carry-along (see
-[Usage](#usage)) — except that the base is the frozen base extraction,
+[Usage](#usage)) — except that the base is the frozen base extraction
+(and `setup` sets the base up first, see
+[Chain-setup: setup sets the base up first](#chain-setup-setup-sets-the-base-up-first)),
 and the progress lines say `from 'foo.projeny'` where an archive name
 would appear. `commit` diffs the workdir against the frozen base's FULL
 extraction (the base's committed patch is part of the base, since bar's
@@ -1182,6 +1236,102 @@ carries that application's timestamp, exactly as `commit`'s refresh
 sees it), and
 `get-attributes`/`apply`/`unfreeze-mtime`/`list-frozen-mtimes` work
 unchanged.
+
+### Chain-setup: setup sets the base up first
+
+`setup` of a Projeny:-based project whose base file exists sets the BASE
+up first — recursively, base before consumer, so a chain is walked bottom
+to top. Each link prints `projeny: setting up base '<base>' of '<file>'
+first` before its nested setup runs, and a link whose setup left
+conflicts refuses the whole chain (`cannot set up '<f>': setting up its
+base '<base>' left conflicts; resolve them (and commit) in the base
+project first, then run 'projeny setup <f>' again`). A missing live base
+file is skipped silently — the frozen-snapshot law governs (the snapshot
+survives a base file deleted from git), and a setup that would otherwise
+succeed must not start dying because the base file is gone.
+
+This is what makes `setup` of a chained project behave like the
+zero-argument rebase, with one difference: setup must NOT mutate the
+consumer's own `.projeny` file — the committed patch is the recorded
+state's anchor, and every read of the checkout is reconstructed from it.
+Concretely, a consumer `setup`:
+
+- brings the base's own checkout to its committed state first (the
+  base's setup runs in full: its chain, its drift adoption, its merges),
+- adopts the base file's CURRENT bytes when they moved since the last
+  consumer setup — the frozen snapshot is overwritten with the live
+  bytes (the sanctioned re-freeze) and the announcement
+  `projeny: the base file '<base>' changed content since the last
+  setup; this setup adopts the new content` prints (see
+  [The frozen base snapshot of a Projeny:-based project](#the-frozen-base-snapshot-of-a-projeny-based-project)),
+- merges the consumer's uncommitted changes (when they cannot conflict)
+  onto the adopted base, re-freezing the recorded chain in the status
+  file (see below), and
+- refuses with a hard error when the consumer's committed patch does not
+  apply onto the adopted base — setup does not rewrite the patch, so the
+  user is told to run `projeny rebase <f>` (which rebases from the
+  workdir as-is, rewriting the patch and keeping the uncommitted work)
+  or `projeny erase-setup --force <f>` followed by
+  `projeny setup <f>` (which re-extracts and re-applies with conflict
+  markers but deletes the checkout directory and discards the
+  uncommitted work it holds; `projeny rebase` keeps it). The hard error
+  is the merge path's and the pristine re-setup path's law alike; the
+  fresh paths (no workdir, no status file) keep the conflict-marker
+  landing, since there is no recorded state to preserve there.
+
+The base's workdir is still never read directly by the consumer's tree
+builds — the base's own setup is what merges it and folds nothing into
+its committed patch until the base's `commit` runs; the consumer sees
+exactly the committed extraction either way.
+
+Setups of projects that share a base are serialized per project by a
+setup lock (the `.<f>.projeny.lock` file next to the `.projeny` file,
+held with flock for the whole run), so two consumers set up in one
+parallel run — or from two processes — never race on the shared base's
+status file and workdir. Locks are taken strictly in chain order
+(consumer first, then base), and chains are acyclic (a circular chain
+dies before a second lock on the same file), so the blocking flocks
+cannot deadlock. `erase-setup` removes the lock file with the rest of
+the setup state.
+
+### The recorded base chain in the status file
+
+Every setup that adopts a base (the four setup paths, the conflicted
+merge, a rebase) records the RESOLVED base chain into the status file —
+one entry per chain file, ordered top-base first through the chain
+bottom, each carrying the byte-exact `.projeny` bytes that resolution
+yielded and the chain file's path (see
+[`.status` format](#status-format)). Every RECORDED-state reconstruction
+— `setup`'s expected-tree build (E), `commit`'s diff base,
+`status`'s/`diff`'s live diff, `package`/`extract`'s reference trees,
+`freeze-mtime`/`get-attributes`, `rebase`'s clean-check and old-side
+trees — consumes those recorded bytes for the BENEATH links instead of
+re-resolving through their (possibly since-refreshed) frozen snapshots.
+Without the record, a beneath link whose snapshot was re-frozen by ITS
+own setup (which chain-setup now does routinely, adopting that link's
+base drift) would make the recorded state reconstruct differently and
+turn the beneath delta into a spurious "local change" — the corruption
+class the chain-walk limitation below documents. CURRENT-state builds
+(setup's fresh and merge trees, rebase's new-base extraction) keep the
+live/adopted chain on purpose: they must see what the base files hold
+now. Status files without the record (every file written by an older
+projeny) keep the plain frozen-snapshot walk.
+
+The conflicted merge applies the record PER SIDE. Its RECORDED sides —
+the expected tree the uncommitted workdir diff is cut against, the local
+(ours) tree, and the shared merge base — walk the record; that is what
+keeps that diff free of spurious beneath reversals. Its upstream side,
+the base the merge ADOPTS, walks the record only when it IS the status's
+embedded copy (the setup-journal recovery rerun, which then reproduces
+the recorded merge deterministically); otherwise — the common
+git-conflict case, where the upstream side differs from the embedded
+copy — it walks the current snapshot law, so a beneath link that moved
+since the record was written contributes its NEW bytes and the pulled
+beneath content lands in the resolved checkout. The status write records
+exactly the resolution that adopted tree used: the recorded chain when
+it walked the record, the freshly collected resolution otherwise —
+identical bytes either way, so the recorded state always describes the
+checkout the merge leaves behind.
 
 ### Adoption: hand-editing the Projeny: header
 
@@ -1206,6 +1356,18 @@ nothing is adopted without a status file: no status means no recorded
 base to differ from, and the frozen-or-first-freeze law governs (see
 [The frozen base snapshot of a Projeny:-based project](#the-frozen-base-snapshot-of-a-projeny-based-project)).
 
+The SAME base file gets the content-drift adoption: when the live base
+file's bytes have moved since the last setup (a git pull of an upstream
+rebase of the base, say), the next consumer `setup` overwrites the
+frozen snapshot with the live bytes and announces
+`projeny: the base file '<base>' changed content since the last setup;
+this setup adopts the new content`. The deleted-from-git law is
+preserved: a MISSING live base file is skipped silently (the frozen
+snapshot serves), and a missing snapshot is skipped too (the first-use
+freeze adopts the live bytes anyway). This adoption is what makes setup
+of a chained project a non-mutating rebase (see
+[Chain-setup: setup sets the base up first](#chain-setup-setup-sets-the-base-up-first)).
+
 ### Rebasing onto the base's committed changes
 
 The point of the mode: committed changes to foo flow into bar on
@@ -1224,7 +1386,8 @@ standard per-file three-way merge: a clean rebase reports
 `projeny: rebased onto 'foo.projeny'`, a conflicting one exits 0 with
 inline markers and `projeny: rebased onto 'foo.projeny' with N
 conflict(s):` (fix the files, `resolve` each one, `commit`, as always).
-`Origname:` is refreshed when the base's own differs, `.bar.snapshot`
+Any leftover `Origname:` line is stripped (a chained file does not need
+it), `.bar.snapshot`
 is OVERWRITTEN with foo.projeny's current bytes, and the status embedded
 copy is updated. The tree must be clean, as rebase always requires — the
 exceptions being the moved-chain fallbacks described in
@@ -1242,7 +1405,14 @@ holds now is its whole point — so a missing live base file dies
 every non-Projeny project refuses the form outright (`cannot rebase
 '<f>' without a new base argument: it is not a Projeny-based project
 (pass a tarball path or URL(s), or, for a Projeny-based project, no
-argument at all to re-extract its committed base)`).
+argument at all to re-extract its committed base)`). A plain consumer
+`setup` also adopts the base's new content without a rebase — see
+[Chain-setup: setup sets the base up first](#chain-setup-setup-sets-the-base-up-first)
+— and reaches the same checkout; the difference is that `rebase` also
+rewrites the committed patch (regenerating its hunk positions against the
+moved base), while `setup` never touches the consumer's `.projeny` file
+and refuses when the committed patch no longer applies onto the adopted
+base.
 
 ### Chains and rebasing an upstream link
 
@@ -1281,10 +1451,15 @@ the expected tree builds — it has simply moved: `projeny status` reports
 the upstream deltas as `Modified:` entries, a dirty state that is not the
 user's own work. Committing in this state folds the spurious deltas into
 the downstream patch — permanently reverting the upstream change for this
-project — so do not; a merge-path `setup` is no safer, because it takes
-the workdir's divergence from the moved tree as the local side of its
-merge and carries it into the tree as if it were ordinary uncommitted
-work, which the next commit then folds in. Zero-argument `rebase` (and
+project — so do not. A plain consumer `setup` no longer sits in this
+state: it adopts the moved base's content (chain-setup, see
+[Chain-setup: setup sets the base up first](#chain-setup-setup-sets-the-base-up-first))
+and lands the checkout on the new content, refusing only when the
+committed patch does not apply onto it — the recorded-state
+reconstructions are pinned by the status's chain record, so the beneath
+delta never masquerades as local work there (see
+[The recorded base chain in the status file](#the-recorded-base-chain-in-the-status-file)).
+Zero-argument `rebase` (and
 the base-switch form) no longer refuses this state wholesale: it
 classifies the workdir's mismatch from the moved tree first, building the
 fallback candidate old side — a copy of the workdir with the embedded
@@ -1534,14 +1709,15 @@ seeded with the target file itself, before anything is touched
 ('<base>' transitively depends on '<f>'); Projeny: chains must not
 contain cycles`, plus a variant naming the file reached twice in the
 chain). On success the `Projeny:` header is rewritten to the new base,
-`Origname:` comes from the new base's own parse, the patch moves onto
+any leftover `Origname:` line is stripped (a chained file does not need
+it — the extraction top comes from the chain), the patch moves onto
 the new base's committed extraction, and the frozen snapshot is
 overwritten with the new base's bytes. A URL:-based project accepts
 only URL arguments (see [Usage](#usage)), so it cannot rebase itself
 onto a `.projeny` file. `create <f.projeny> <base.projeny>` (see
 [Usage](#usage)) applies the same same-directory, existence,
-parseability, and cycle rules to a brand-new file, plus `--origname`'s
-match with the base's `Origname:`.
+parseability, and cycle rules to a brand-new file, which then carries
+`Projeny:` and `Name:` headers only (no `Origname:`).
 
 ### Mode conversions
 
@@ -2110,7 +2286,8 @@ overwrite, keeping the foreign files; it refuses with the offending paths
 listed otherwise), and snapshot copy-on-fallback from the tarball (by
 `setup` and `status`), plus the Projeny:-base sections, which cover the
 third base mode — `create` from another `.projeny` file (the composed
-`Projeny:`/`Origname:`/`Name:` headers, `--origname` match/mismatch, the
+`Projeny:`/`Name:` headers with no `Origname:` header, `--origname`
+naming only the checkout, the
 same-directory law, the arity rule, and the frozen snapshot holding the
 base file's bytes), a hand-written Projeny:-based file whose setup
 extracts the base's COMMITTED EXTRACTION, the frozen law
@@ -2183,7 +2360,8 @@ equals `projeny hash`) forms, the copied-in tarball and the verified
 snapshot, `--comment` (last occurrence wins), the existing-file rule
 (refuse / `--force` with the no-force check / `--force --force`
 unconditional / `--erase-snapshots` passthrough), `--origname` naming the
-checkout directory (`Name:` AND `Origname:` become `<name>`; a mismatch
+checkout directory (`Name:` becomes `<name>`, and the `Archive:`/`URL:`
+forms also get `Origname:` `<name>`; a mismatch
 with the archive's top dir refuses before anything is written), the
 `--origname` corner guard (a pre-existing checkout directory is erased
 only when attributable — the replaced file itself counts first, so a
