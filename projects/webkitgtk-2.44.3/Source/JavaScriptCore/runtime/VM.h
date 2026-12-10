@@ -33,7 +33,6 @@
 #include "ConcurrentJSLock.h"
 #include "DFGDoesGCCheck.h"
 #include "DeleteAllCodeEffort.h"
-#include "ExceptionEventLocation.h"
 #include "FunctionHasExecutedCache.h"
 #include "Heap.h"
 #include "ImplementationVisibility.h"
@@ -768,7 +767,6 @@ public:
 #if ENABLE(C_LOOP)
     void* cloopStackLimit() { return m_cloopStackLimit; }
     void setCLoopStackLimit(void* limit) { m_cloopStackLimit = limit; }
-    JS_EXPORT_PRIVATE void* currentCLoopStackPointer() const;
 #endif
 
     inline bool isSafeToRecurseSoft() const;
@@ -973,12 +971,6 @@ public:
 
     void promiseRejected(JSPromise*);
 
-#if ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-    StackTrace* nativeStackTraceOfLastThrow() const { return m_nativeStackTraceOfLastThrow.get(); }
-    Thread* throwingThread() const { return m_throwingThread.get(); }
-    bool needExceptionCheck() const { return m_needExceptionCheck; }
-#endif
-
     WTF::RunLoop& runLoop() const { return m_runLoop; }
 
     static void setCrashOnVMCreation(bool);
@@ -1042,9 +1034,6 @@ private:
 
     Exception* exception() const
     {
-#if ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-        m_needExceptionCheck = false;
-#endif
         return m_exception;
     }
 
@@ -1060,10 +1049,6 @@ private:
     JS_EXPORT_PRIVATE Exception* throwException(JSGlobalObject*, JSValue);
     JS_EXPORT_PRIVATE Exception* throwException(JSGlobalObject*, JSObject*);
 
-#if ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-    void verifyExceptionCheckNeedIsSatisfied(unsigned depth, ExceptionEventLocation&);
-#endif
-    
     static void primitiveGigacageDisabledCallback(void*);
     void primitiveGigacageDisabled();
 
@@ -1081,16 +1066,6 @@ private:
     void* m_cloopStackLimit { nullptr };
 #endif
     void* m_lastStackTop { nullptr };
-
-#if ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-    ExceptionScope* m_topExceptionScope { nullptr };
-    ExceptionEventLocation m_simulatedThrowPointLocation;
-    unsigned m_simulatedThrowPointRecursionDepth { 0 };
-    mutable bool m_needExceptionCheck { false };
-    std::unique_ptr<StackTrace> m_nativeStackTraceOfLastThrow;
-    std::unique_ptr<StackTrace> m_nativeStackTraceOfLastSimulatedThrow;
-    RefPtr<Thread> m_throwingThread;
-#endif
 
 public:
     bool didEnterVM { false };

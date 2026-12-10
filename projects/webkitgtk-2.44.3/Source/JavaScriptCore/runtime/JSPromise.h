@@ -26,6 +26,7 @@
 #pragma once
 
 #include "JSInternalFieldObjectImpl.h"
+#include "ThrowScope.h"
 
 namespace JSC {
 
@@ -86,7 +87,7 @@ public:
     JS_EXPORT_PRIVATE void rejectAsHandled(JSGlobalObject*, Exception*);
     JS_EXPORT_PRIVATE void performPromiseThen(JSGlobalObject*, JSFunction*, JSFunction*, JSValue);
 
-    JS_EXPORT_PRIVATE JSPromise* rejectWithCaughtException(JSGlobalObject*, ThrowScope&);
+    JS_EXPORT_PRIVATE JSPromise* rejectWithCaughtException(JSGlobalObject*, ThrowScope);
 
     struct DeferredData {
         WTF_FORBID_HEAP_ALLOCATION;

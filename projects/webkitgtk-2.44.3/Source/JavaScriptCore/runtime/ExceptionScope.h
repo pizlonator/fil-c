@@ -26,60 +26,12 @@
 #pragma once
 
 #include "VM.h"
-#include <wtf/StackPointer.h>
 
 namespace JSC {
-    
+
 class Exception;
-    
-#if ENABLE(EXCEPTION_SCOPE_VERIFICATION)
 
-#define EXCEPTION_ASSERT(assertion) RELEASE_ASSERT(assertion)
-#define EXCEPTION_ASSERT_UNUSED(variable, assertion) RELEASE_ASSERT(assertion)
-#define EXCEPTION_ASSERT_WITH_MESSAGE(assertion, message) RELEASE_ASSERT_WITH_MESSAGE(assertion, message)
-
-#if ENABLE(C_LOOP)
-#define EXCEPTION_SCOPE_POSITION_FOR_ASAN(vm__) (vm__).currentCLoopStackPointer()
-#elif ASAN_ENABLED && COMPILER(GCC_COMPATIBLE)
-#define EXCEPTION_SCOPE_POSITION_FOR_ASAN(vm__) currentStackPointer()
-#else
-#define EXCEPTION_SCOPE_POSITION_FOR_ASAN(vm__) nullptr
-#endif
-
-class ExceptionScope {
-public:
-    VM& vm() const { return m_vm; }
-    unsigned recursionDepth() const { return m_recursionDepth; }
-    Exception* exception() const { return m_vm.exception(); }
-
-    ALWAYS_INLINE void assertNoException() { RELEASE_ASSERT_WITH_MESSAGE(!exception(), "%s", unexpectedExceptionMessage().data()); }
-    ALWAYS_INLINE void releaseAssertNoException() { RELEASE_ASSERT_WITH_MESSAGE(!exception(), "%s", unexpectedExceptionMessage().data()); }
-    ALWAYS_INLINE void assertNoExceptionExceptTermination() { RELEASE_ASSERT_WITH_MESSAGE(!exception() || m_vm.hasPendingTerminationException(), "%s", unexpectedExceptionMessage().data()); }
-    ALWAYS_INLINE void releaseAssertNoExceptionExceptTermination() { RELEASE_ASSERT_WITH_MESSAGE(!exception() || m_vm.hasPendingTerminationException(), "%s", unexpectedExceptionMessage().data()); }
-
-#if ASAN_ENABLED || ENABLE(C_LOOP)
-    const void* stackPosition() const {  return m_location.stackPosition; }
-#else
-    const void* stackPosition() const {  return this; }
-#endif
-
-protected:
-    ExceptionScope(VM&, ExceptionEventLocation);
-    ExceptionScope(const ExceptionScope&) = delete;
-    ExceptionScope(ExceptionScope&&) = default;
-    ~ExceptionScope();
-
-    JS_EXPORT_PRIVATE CString unexpectedExceptionMessage();
-
-    VM& m_vm;
-    ExceptionScope* m_previousScope;
-    ExceptionEventLocation m_location;
-    unsigned m_recursionDepth;
-};
-
-#else // not ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-    
-#define EXCEPTION_ASSERT(x) ASSERT(x)
+#define EXCEPTION_ASSERT(assertion) ASSERT(assertion)
 #define EXCEPTION_ASSERT_UNUSED(variable, assertion) ASSERT_UNUSED(variable, assertion)
 #define EXCEPTION_ASSERT_WITH_MESSAGE(assertion, message) ASSERT_WITH_MESSAGE(assertion, message)
 
@@ -97,15 +49,9 @@ protected:
     ALWAYS_INLINE ExceptionScope(VM& vm)
         : m_vm(vm)
     { }
-    ExceptionScope(const ExceptionScope&) = delete;
-    ExceptionScope(ExceptionScope&&) = default;
-
-    ALWAYS_INLINE CString unexpectedExceptionMessage() { return { }; }
 
     VM& m_vm;
 };
-
-#endif // ENABLE(EXCEPTION_SCOPE_VERIFICATION)
 
 #define RETURN_IF_EXCEPTION(scope__, value__) do { \
         JSC::VM& vm = (scope__).vm(); \

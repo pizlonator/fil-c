@@ -368,17 +368,17 @@ JSObject* createReinstallPrivateMethodError(JSGlobalObject* globalObject)
     return createTypeError(globalObject, "Cannot install same private methods on object more than once"_s, defaultSourceAppender, TypeNothing);
 }
 
-Exception* throwOutOfMemoryError(JSGlobalObject* globalObject, ThrowScope& scope)
+Exception* throwOutOfMemoryError(JSGlobalObject* globalObject, ThrowScope scope)
 {
     return throwException(globalObject, scope, createOutOfMemoryError(globalObject));
 }
 
-Exception* throwOutOfMemoryError(JSGlobalObject* globalObject, ThrowScope& scope, const String& message)
+Exception* throwOutOfMemoryError(JSGlobalObject* globalObject, ThrowScope scope, const String& message)
 {
     return throwException(globalObject, scope, createOutOfMemoryError(globalObject, message));
 }
 
-Exception* throwStackOverflowError(JSGlobalObject* globalObject, ThrowScope& scope)
+Exception* throwStackOverflowError(JSGlobalObject* globalObject, ThrowScope scope)
 {
     VM& vm = globalObject->vm();
     ErrorHandlingScope errorScope(vm);

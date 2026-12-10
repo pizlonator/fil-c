@@ -989,7 +989,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/CachedTypes.h
     runtime/CagedBarrierPtr.h
     runtime/CallData.h
-    runtime/CatchScope.h
     runtime/CellSize.h
     runtime/ClassInfo.h
     runtime/ClonedArguments.h
@@ -1033,10 +1032,8 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/ErrorType.h
     runtime/EvalExecutable.h
     runtime/Exception.h
-    runtime/ExceptionEventLocation.h
     runtime/ExceptionExpectation.h
     runtime/ExceptionHelpers.h
-    runtime/ExceptionScope.h
     runtime/ExecutableBase.h
     runtime/ExecutableBaseInlines.h
     runtime/Float32Array.h
@@ -1250,7 +1247,6 @@ set(JavaScriptCore_PRIVATE_FRAMEWORK_HEADERS
     runtime/TemporalNow.h
     runtime/TemporalObject.h
     runtime/TestRunnerUtils.h
-    runtime/ThrowScope.h
     runtime/ToNativeFromValue.h
     runtime/TypeError.h
     runtime/TypeInfoBlob.h

@@ -28,9 +28,7 @@
 #include "ExceptionScope.h"
 
 namespace JSC {
-    
-#if ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-    
+
 // If a function can clear JS exceptions, it should declare a CatchScope at the
 // top of the function (as early as possible) using the DECLARE_CATCH_SCOPE macro.
 // Declaring a CatchScope in a function means that the function intends to clear
@@ -38,28 +36,9 @@ namespace JSC {
 
 class CatchScope : public ExceptionScope {
 public:
-    JS_EXPORT_PRIVATE CatchScope(VM&, ExceptionEventLocation);
-    CatchScope(const CatchScope&) = delete;
-    CatchScope(CatchScope&&) = default;
-
-    JS_EXPORT_PRIVATE ~CatchScope();
-
-    void clearException();
-    bool clearExceptionExceptTermination();
-};
-
-#define DECLARE_CATCH_SCOPE(vm__) \
-    JSC::CatchScope((vm__), JSC::ExceptionEventLocation(EXCEPTION_SCOPE_POSITION_FOR_ASAN(vm__), __FUNCTION__, __FILE__, __LINE__))
-
-#else // not ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-
-class CatchScope : public ExceptionScope {
-public:
     ALWAYS_INLINE CatchScope(VM& vm)
         : ExceptionScope(vm)
     { }
-    CatchScope(const CatchScope&) = delete;
-    CatchScope(CatchScope&&) = default;
 
     ALWAYS_INLINE void clearException();
     ALWAYS_INLINE bool clearExceptionExceptTermination();
@@ -68,8 +47,6 @@ public:
 #define DECLARE_CATCH_SCOPE(vm__) \
     JSC::CatchScope((vm__))
 
-#endif // ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-
 ALWAYS_INLINE void CatchScope::clearException()
 {
     m_vm.clearException();
@@ -77,12 +54,8 @@ ALWAYS_INLINE void CatchScope::clearException()
 
 ALWAYS_INLINE bool CatchScope::clearExceptionExceptTermination()
 {
-    if (UNLIKELY(m_vm.hasPendingTerminationException())) {
-#if ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-        m_vm.exception();
-#endif
+    if (UNLIKELY(m_vm.hasPendingTerminationException()))
         return false;
-    }
     m_vm.clearException();
     return true;
 }

@@ -31,6 +31,7 @@
 #include "JSFunction.h"
 #include "JSRemoteFunction.h"
 #include "NativeExecutable.h"
+#include "ThrowScope.h"
 
 namespace JSC {
 
@@ -156,7 +157,7 @@ inline double JSFunction::originalLength(VM& vm)
 }
 
 template<typename... StringTypes>
-ALWAYS_INLINE String makeNameWithOutOfMemoryCheck(JSGlobalObject* globalObject, ThrowScope& throwScope, const char* messagePrefix, StringTypes... strings)
+ALWAYS_INLINE String makeNameWithOutOfMemoryCheck(JSGlobalObject* globalObject, ThrowScope throwScope, const char* messagePrefix, StringTypes... strings)
 {
     String name = tryMakeString(strings...);
     if (UNLIKELY(!name)) {

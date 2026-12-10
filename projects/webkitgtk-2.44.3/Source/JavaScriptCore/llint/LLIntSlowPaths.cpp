@@ -2363,7 +2363,7 @@ LLINT_SLOW_PATH_DECL(slow_path_out_of_line_jump_target)
     LLINT_END_IMPL();
 }
 
-static void throwArityCheckStackOverflowError(JSGlobalObject* globalObject, ThrowScope& scope)
+static void throwArityCheckStackOverflowError(JSGlobalObject* globalObject, ThrowScope scope)
 {
     JSObject* error = createStackOverflowError(globalObject);
     throwException(globalObject, scope, error);
@@ -2484,7 +2484,7 @@ static void handleIteratorNextCheckpoint(VM& vm, CallFrame* callFrame, JSGlobalO
         valueRegister = iteratorResultObject.get(globalObject, vm.propertyNames->value);
 }
 
-static inline LLIntPair dispatchToNextInstructionDuringExit(ThrowScope& scope, CodeBlock* codeBlock, JSInstructionStream::Ref pc)
+static inline LLIntPair dispatchToNextInstructionDuringExit(ThrowScope scope, CodeBlock* codeBlock, JSInstructionStream::Ref pc)
 {
     if (scope.exception())
         return encodeLLIntPair(returnToThrow(scope.vm()), nullptr);

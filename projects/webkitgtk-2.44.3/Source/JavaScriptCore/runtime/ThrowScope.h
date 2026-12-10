@@ -32,46 +32,21 @@ namespace JSC {
 class CallFrame;
 class JSObject;
 
-#if ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-
 // If a function can throw a JS exception, it should declare a ThrowScope at the
 // top of the function (as early as possible) using the DECLARE_THROW_SCOPE macro.
 // Declaring a ThrowScope in a function means that the function may throw an
 // exception that its caller will have to handle.
-
-class ThrowScope : public ExceptionScope {
-public:
-    JS_EXPORT_PRIVATE ThrowScope(VM&, ExceptionEventLocation);
-    JS_EXPORT_PRIVATE ~ThrowScope();
-
-    ThrowScope(const ThrowScope&) = delete;
-    ThrowScope(ThrowScope&&) = default;
-
-    JS_EXPORT_PRIVATE Exception* throwException(JSGlobalObject*, Exception*);
-    JS_EXPORT_PRIVATE Exception* throwException(JSGlobalObject*, JSValue);
-
-    void release() { m_isReleased = true; }
-
-    void clearException() { m_vm.clearException(); }
-
-private:
-    void simulateThrow();
-
-    bool m_isReleased { false };
-};
-
-#define DECLARE_THROW_SCOPE(vm__) \
-    JSC::ThrowScope((vm__), JSC::ExceptionEventLocation(EXCEPTION_SCOPE_POSITION_FOR_ASAN(vm__), __FUNCTION__, __FILE__, __LINE__))
-
-#else // not ENABLE(EXCEPTION_SCOPE_VERIFICATION)
+//
+// A ThrowScope does not have any state of its own: it is just a wrapper around a
+// VM&. This means that ThrowScope (along with its ExceptionScope and CatchScope
+// base classes) is trivially copyable and should always be passed by value.
+// Passing it by value is the same as passing the VM&.
 
 class ThrowScope : public ExceptionScope {
 public:
     ALWAYS_INLINE ThrowScope(VM& vm)
         : ExceptionScope(vm)
     { }
-    ThrowScope(const ThrowScope&) = delete;
-    ThrowScope(ThrowScope&&) = default;
 
     ALWAYS_INLINE Exception* throwException(JSGlobalObject* globalObject, Exception* exception) { return m_vm.throwException(globalObject, exception); }
     ALWAYS_INLINE Exception* throwException(JSGlobalObject* globalObject, JSValue value) { return m_vm.throwException(globalObject, value); }
@@ -84,25 +59,23 @@ public:
 #define DECLARE_THROW_SCOPE(vm__) \
     JSC::ThrowScope((vm__))
 
-#endif // ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-
-ALWAYS_INLINE Exception* throwException(JSGlobalObject* globalObject, ThrowScope& scope, Exception* exception)
+ALWAYS_INLINE Exception* throwException(JSGlobalObject* globalObject, ThrowScope scope, Exception* exception)
 {
     return scope.throwException(globalObject, exception);
 }
 
-ALWAYS_INLINE Exception* throwException(JSGlobalObject* globalObject, ThrowScope& scope, JSValue value)
+ALWAYS_INLINE Exception* throwException(JSGlobalObject* globalObject, ThrowScope scope, JSValue value)
 {
     return scope.throwException(globalObject, value);
 }
 
-ALWAYS_INLINE EncodedJSValue throwVMException(JSGlobalObject* globalObject, ThrowScope& scope, Exception* exception)
+ALWAYS_INLINE EncodedJSValue throwVMException(JSGlobalObject* globalObject, ThrowScope scope, Exception* exception)
 {
     throwException(globalObject, scope, exception);
     return encodedJSValue();
 }
 
-ALWAYS_INLINE EncodedJSValue throwVMException(JSGlobalObject* globalObject, ThrowScope& scope, JSValue value)
+ALWAYS_INLINE EncodedJSValue throwVMException(JSGlobalObject* globalObject, ThrowScope scope, JSValue value)
 {
     throwException(globalObject, scope, value);
     return encodedJSValue();

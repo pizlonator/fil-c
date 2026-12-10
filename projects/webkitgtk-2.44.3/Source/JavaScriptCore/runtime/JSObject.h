@@ -44,6 +44,7 @@
 #include "Structure.h"
 #include "StructureTransitionTable.h"
 #include "VM.h"
+#include "ThrowScope.h"
 #include "JSString.h"
 #include "SparseArrayValueMap.h"
 #include <wtf/StdLibExtras.h>
@@ -74,7 +75,7 @@ class ThrowScope;
 struct HashTable;
 struct HashTableValue;
 
-JS_EXPORT_PRIVATE Exception* throwTypeError(JSGlobalObject*, ThrowScope&, const String&);
+JS_EXPORT_PRIVATE Exception* throwTypeError(JSGlobalObject*, ThrowScope, const String&);
 extern JS_EXPORT_PRIVATE const ASCIILiteral NonExtensibleObjectPropertyDefineError;
 extern JS_EXPORT_PRIVATE const ASCIILiteral ReadonlyPropertyWriteError;
 extern JS_EXPORT_PRIVATE const ASCIILiteral ReadonlyPropertyChangeError;

@@ -176,7 +176,7 @@ static Symbol* createSymbolForEntryPointModule(VM& vm)
     return Symbol::create(vm, privateName.uid());
 }
 
-static JSInternalPromise* rejectPromise(ThrowScope& scope, JSGlobalObject* globalObject)
+static JSInternalPromise* rejectPromise(ThrowScope scope, JSGlobalObject* globalObject)
 {
     VM& vm = globalObject->vm();
     JSInternalPromise* promise = JSInternalPromise::create(vm, globalObject->internalPromiseStructure());

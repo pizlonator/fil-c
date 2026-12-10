@@ -1503,7 +1503,7 @@ void GlobalObject::promiseRejectionTracker(JSGlobalObject*, JSPromise*, JSPromis
 #endif // ENABLE(FUZZILLI)
 
 template <typename T>
-static CString toCString(JSGlobalObject* globalObject, ThrowScope& scope, T& string)
+static CString toCString(JSGlobalObject* globalObject, ThrowScope scope, T& string)
 {
     Expected<CString, UTF8ConversionError> expectedString = string.tryGetUTF8();
     if (expectedString)

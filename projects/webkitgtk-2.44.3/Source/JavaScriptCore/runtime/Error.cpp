@@ -298,42 +298,42 @@ String makeDOMAttributeSetterTypeErrorMessage(const char* interfaceName, const S
     return makeString("The "_s, interfaceName, '.', attributeName, " setter can only be used on instances of "_s, interfaceName);
 }
 
-Exception* throwConstructorCannotBeCalledAsFunctionTypeError(JSGlobalObject* globalObject, ThrowScope& scope, const char* constructorName)
+Exception* throwConstructorCannotBeCalledAsFunctionTypeError(JSGlobalObject* globalObject, ThrowScope scope, const char* constructorName)
 {
     return throwTypeError(globalObject, scope, makeString("calling "_s, constructorName, " constructor without new is invalid"_s));
 }
 
-Exception* throwTypeError(JSGlobalObject* globalObject, ThrowScope& scope)
+Exception* throwTypeError(JSGlobalObject* globalObject, ThrowScope scope)
 {
     return throwException(globalObject, scope, createTypeError(globalObject));
 }
 
-Exception* throwTypeError(JSGlobalObject* globalObject, ThrowScope& scope, ASCIILiteral errorMessage)
+Exception* throwTypeError(JSGlobalObject* globalObject, ThrowScope scope, ASCIILiteral errorMessage)
 {
     return throwTypeError(globalObject, scope, String(errorMessage));
 }
 
-Exception* throwTypeError(JSGlobalObject* globalObject, ThrowScope& scope, const String& message)
+Exception* throwTypeError(JSGlobalObject* globalObject, ThrowScope scope, const String& message)
 {
     return throwException(globalObject, scope, createTypeError(globalObject, message));
 }
 
-Exception* throwSyntaxError(JSGlobalObject* globalObject, ThrowScope& scope)
+Exception* throwSyntaxError(JSGlobalObject* globalObject, ThrowScope scope)
 {
     return throwException(globalObject, scope, createSyntaxError(globalObject));
 }
 
-Exception* throwSyntaxError(JSGlobalObject* globalObject, ThrowScope& scope, const String& message)
+Exception* throwSyntaxError(JSGlobalObject* globalObject, ThrowScope scope, const String& message)
 {
     return throwException(globalObject, scope, createSyntaxError(globalObject, message));
 }
 
-JSValue throwDOMAttributeGetterTypeError(JSGlobalObject* globalObject, ThrowScope& scope, const ClassInfo* classInfo, PropertyName propertyName)
+JSValue throwDOMAttributeGetterTypeError(JSGlobalObject* globalObject, ThrowScope scope, const ClassInfo* classInfo, PropertyName propertyName)
 {
     return throwException(globalObject, scope, createGetterTypeError(globalObject, makeDOMAttributeGetterTypeErrorMessage(classInfo->className, String(propertyName.uid()))));
 }
 
-JSValue throwDOMAttributeSetterTypeError(JSGlobalObject* globalObject, ThrowScope& scope, const ClassInfo* classInfo, PropertyName propertyName)
+JSValue throwDOMAttributeSetterTypeError(JSGlobalObject* globalObject, ThrowScope scope, const ClassInfo* classInfo, PropertyName propertyName)
 {
     return throwException(globalObject, scope, createTypeError(globalObject, makeDOMAttributeSetterTypeErrorMessage(classInfo->className, String(propertyName.uid()))));
 }

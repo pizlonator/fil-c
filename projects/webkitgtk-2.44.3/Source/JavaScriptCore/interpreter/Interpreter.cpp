@@ -881,7 +881,7 @@ NEVER_INLINE CatchInfo Interpreter::unwind(VM& vm, CallFrame*& callFrame, Except
     if (seenRemoteFunction) {
         ASSERT(!vm.isTerminationException(exception));
         sanitizeRemoteFunctionException(vm, seenRemoteFunction, exception);
-        exception = scope.exception(); // clear m_needExceptionCheck
+        exception = scope.exception();
     }
 
     if (vm.hasCheckpointOSRSideState())

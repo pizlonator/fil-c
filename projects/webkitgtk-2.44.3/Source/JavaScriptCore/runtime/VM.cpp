@@ -136,7 +136,6 @@
 #include <wtf/ProcessID.h>
 #include <wtf/ReadWriteLock.h>
 #include <wtf/SimpleStats.h>
-#include <wtf/StackTrace.h>
 #include <wtf/StringPrintStream.h>
 #include <wtf/SystemTracing.h>
 #include <wtf/Threading.h>
@@ -911,11 +910,6 @@ bool VM::hasExceptionsAfterHandlingTraps()
 
 void VM::clearException()
 {
-#if ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-    m_needExceptionCheck = false;
-    m_nativeStackTraceOfLastThrow = nullptr;
-    m_throwingThread = nullptr;
-#endif
     m_exception = nullptr;
     traps().clearTrapBit(VMTraps::NeedExceptionHandling);
 }
@@ -967,10 +961,6 @@ Exception* VM::throwException(JSGlobalObject* globalObject, Exception* exception
 
     setException(exceptionToThrow);
 
-#if ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-    m_nativeStackTraceOfLastThrow = StackTrace::captureStackTrace(Options::unexpectedExceptionStackTraceLimit());
-    m_throwingThread = &Thread::current();
-#endif
     return exceptionToThrow;
 }
 
@@ -1397,46 +1387,7 @@ bool VM::isSafeToRecurseSoftCLoop() const
 {
     return interpreter.cloopStack().isSafeToRecurse();
 }
-
-void* VM::currentCLoopStackPointer() const
-{
-    return interpreter.cloopStack().currentStackPointer();
-}
 #endif // ENABLE(C_LOOP)
-
-#if ENABLE(EXCEPTION_SCOPE_VERIFICATION)
-void VM::verifyExceptionCheckNeedIsSatisfied(unsigned recursionDepth, ExceptionEventLocation& location)
-{
-    if (!Options::validateExceptionChecks())
-        return;
-
-    if (UNLIKELY(m_needExceptionCheck)) {
-        auto throwDepth = m_simulatedThrowPointRecursionDepth;
-        auto& throwLocation = m_simulatedThrowPointLocation;
-
-        dataLog(
-            "ERROR: Unchecked JS exception:\n"
-            "    This scope can throw a JS exception: ", throwLocation, "\n"
-            "        (ExceptionScope::m_recursionDepth was ", throwDepth, ")\n"
-            "    But the exception was unchecked as of this scope: ", location, "\n"
-            "        (ExceptionScope::m_recursionDepth was ", recursionDepth, ")\n"
-            "\n");
-
-        StringPrintStream out;
-        std::unique_ptr<StackTrace> currentTrace = StackTrace::captureStackTrace(Options::unexpectedExceptionStackTraceLimit());
-
-        if (Options::dumpSimulatedThrows()) {
-            out.println("The simulated exception was thrown at:");
-            out.println(StackTracePrinter { *m_nativeStackTraceOfLastSimulatedThrow, "    " });
-        }
-        out.println("Unchecked exception detected at:");
-        out.println(StackTracePrinter { *currentTrace, "    " });
-
-        dataLog(out.toCString());
-        RELEASE_ASSERT(!m_needExceptionCheck);
-    }
-}
-#endif
 
 ScratchBuffer* VM::scratchBufferForSize(size_t size)
 {
