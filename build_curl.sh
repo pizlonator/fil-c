@@ -33,7 +33,7 @@ cd projects
 rm -rf curl/extracted-source
 ../filc/projeny extract curl.projeny curl/extracted-source
 cd curl/extracted-source
-# --enable-websockets: WebSocket support is on by default in curl 8.23.0 (it
+# --enable-websockets: WebSocket support is on by default in curl 8.24.0 (it
 # was still experimental and off by default in curl 8.9.1), but pass it
 # explicitly since lute's net module implements its websocket client on top of
 # libcurl's connect-only mode (CURLOPT_CONNECT_ONLY=2 + curl_ws_send/

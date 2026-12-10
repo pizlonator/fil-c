@@ -1,13 +1,23 @@
-URL: https://curl.se/download/curl-8.23.0.tar.xz c048df2e61382c619b609f94156ea73d29c96f536ff2de5abb8e9a1a871c63ac
-URL: https://github.com/curl/curl/releases/download/curl-8_23_0/curl-8.23.0.tar.xz c048df2e61382c619b609f94156ea73d29c96f536ff2de5abb8e9a1a871c63ac
-Origname: curl-8.23.0
+URL: https://curl.se/download/curl-8.24.0.tar.xz 0d6679358071f674f99f9543bfafc4c7426a01c76596b9c54c576c90ebd43b08
+URL: https://github.com/curl/curl/releases/download/curl-8_24_0/curl-8.24.0.tar.xz 0d6679358071f674f99f9543bfafc4c7426a01c76596b9c54c576c90ebd43b08
+Origname: curl-8.24.0
 Name: curl
 
-    Fil-C patch for curl
+    Fil-C patch for curl, rebased from 8.23.0 to 8.24.0 (itself rebased
+    through 8.22.0, 8.23.0, and earlier).  The patch carries over cleanly:
+    libtool's exported-symbol detection is restricted to pizlonated_
+    symbols (the configure sympat regexp plus the
+    -export-symbols-regex '^pizlonated_curl_.*' in lib/Makefile.in), a
+    missing libpsl only errors when libpsl was explicitly requested
+    (auto-detection falls back to building without it, like curl 8.9.1
+    did), and libcurl gains a curl_ca_bundle module (added to
+    lib/Makefile.inc) that resolves the CA bundle and CA path at runtime
+    via Curl_ca_bundle()/Curl_ca_path() instead of baking compile-time
+    paths into version.c, getinfo.c, and vtls_config.c.
 diff --git a/curl/configure b/curl/configure
 --- a/curl/configure
 +++ b/curl/configure
-@@ -10710,7 +10710,7 @@
+@@ -10707,7 +10707,7 @@
  symcode='[BCDEGRST]'
 
  # Regexp to match symbols that can be accessed directly from C.
@@ -16,7 +26,7 @@ diff --git a/curl/configure b/curl/configure
 
  # Define system-specific variables.
  case $host_os in
-@@ -10776,14 +10776,14 @@
+@@ -10773,14 +10773,14 @@
  # so use this general approach.
  lt_cv_sys_global_symbol_to_cdecl="$SED -n"\
  $lt_cdecl_hook\
@@ -34,7 +44,7 @@ diff --git a/curl/configure b/curl/configure
 
  # Transform an extracted symbol line into symbol name with lib prefix and
  # symbol address.
-@@ -10791,7 +10791,7 @@
+@@ -10788,7 +10788,7 @@
  $lt_c_name_lib_hook\
  " -e 's/^: \(.*\) .*$/  {\"\1\", (void *) 0},/p'"\
  " -e 's/^$symcode$symcode* .* \(lib.*\)$/  {\"\1\", (void *) \&\1},/p'"\
@@ -43,7 +53,7 @@ diff --git a/curl/configure b/curl/configure
 
  # Handle CRLF in mingw tool chain
  opt_cr=
-@@ -10867,8 +10867,8 @@
+@@ -10864,8 +10864,8 @@
        fi
 
        # Make sure that we snagged all the symbols we need.
@@ -54,7 +64,7 @@ diff --git a/curl/configure b/curl/configure
  	  cat <<_LT_EOF > conftest.$ac_ext
  /* Keep this code in sync between libtool.m4, ltmain, lt_system.h, and tests.  */
  #if defined _WIN32 || defined __CYGWIN__ || defined _WIN32_WCE
-@@ -10901,7 +10901,7 @@
+@@ -10898,7 +10898,7 @@
  {
    { "@PROGRAM@", (void *) 0 },
  _LT_EOF
@@ -63,7 +73,7 @@ diff --git a/curl/configure b/curl/configure
  	  cat <<\_LT_EOF >> conftest.$ac_ext
    {0, (void *) 0}
  };
-@@ -31220,7 +31220,10 @@
+@@ -31152,7 +31152,10 @@
  fi
 
 
@@ -78,7 +88,7 @@ diff --git a/curl/configure b/curl/configure
 diff --git a/curl/configure.ac b/curl/configure.ac
 --- a/curl/configure.ac
 +++ b/curl/configure.ac
-@@ -2337,7 +2337,10 @@
+@@ -2333,7 +2333,10 @@
        LIBS=$CLEANLIBS
    )
 
@@ -102,7 +112,7 @@ diff --git a/curl/lib/Makefile.in b/curl/lib/Makefile.in
  @USE_CPPFLAG_CURL_STATICLIB_TRUE@am__append_8 = -DCURL_STATICLIB
  @HAVE_WINDRES_TRUE@@USE_CPPFLAG_CURL_STATICLIB_FALSE@am__append_9 = $(LIB_RCFILES)
  @DOING_CURL_SYMBOL_HIDING_TRUE@am__append_10 = -DCURL_HIDDEN_SYMBOLS
-@@ -357,7 +357,8 @@
+@@ -356,7 +356,8 @@
  	libcurl_la-u8_strset.lo libcurl_la-u32_ptrset.lo \
  	libcurl_la-uint-bset.lo libcurl_la-uint-spbset.lo \
  	libcurl_la-uint-table.lo libcurl_la-url.lo \
@@ -112,7 +122,7 @@ diff --git a/curl/lib/Makefile.in b/curl/lib/Makefile.in
  am__dirstamp = $(am__leading_dot)dirstamp
  am__objects_2 = vauth/libcurl_la-cleartext.lo vauth/libcurl_la-cram.lo \
  	vauth/libcurl_la-digest.lo vauth/libcurl_la-digest_sspi.lo \
-@@ -3510,6 +3511,13 @@
+@@ -3487,6 +3488,13 @@
  @AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='ws.c' object='libcurl_la-ws.lo' libtool=yes @AMDEPBACKSLASH@
  @AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
  @am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) $(LIBTOOLFLAGS) --mode=compile $(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(libcurl_la_CPPFLAGS) $(CPPFLAGS) $(libcurl_la_CFLAGS) $(CFLAGS) -c -o libcurl_la-ws.lo `test -f 'ws.c' || echo '$(srcdir)/'`ws.c
@@ -140,14 +150,14 @@ diff --git a/curl/lib/Makefile.inc b/curl/lib/Makefile.inc
    bufq.c             \
    bufref.c           \
    cf-h1-proxy.c      \
-@@ -322,6 +326,7 @@
+@@ -321,6 +325,7 @@
    cookie.h           \
    creds.h            \
    curl_addrinfo.h    \
 +  curl_ca_bundle.h   \
    curl_ctype.h       \
-   curl_endian.h      \
    curl_fnmatch.h     \
+   curl_fopen.h       \
 diff --git a/curl/lib/curl_ca_bundle.c b/curl/lib/curl_ca_bundle.c
 new file mode 100644
 --- /dev/null
@@ -287,15 +297,15 @@ new file mode 100644
 diff --git a/curl/lib/getinfo.c b/curl/lib/getinfo.c
 --- a/curl/lib/getinfo.c
 +++ b/curl/lib/getinfo.c
-@@ -30,6 +30,7 @@
- #include "connect.h" /* Curl_getconnectinfo() */
+@@ -31,6 +31,7 @@
  #include "bufref.h"
+ #include "url.h" /* Curl_uc_to_curlcode() */
  #include "curlx/strparse.h"
 +#include "curl_ca_bundle.h"
 
  /*
   * Initialize statistical and informational data.
-@@ -195,18 +196,10 @@
+@@ -201,18 +202,10 @@
      *param_charp = data->info.conn_scheme;
      break;
    case CURLINFO_CAPATH:
@@ -327,7 +337,7 @@ diff --git a/curl/lib/version.c b/curl/lib/version.c
 
  #ifdef USE_ARES
  #  include <ares.h>
-@@ -553,16 +554,8 @@
+@@ -551,16 +552,8 @@
    0,    /* nghttp2 version number */
    NULL, /* nghttp2 version string */
    NULL, /* quic library string */
@@ -346,7 +356,7 @@ diff --git a/curl/lib/version.c b/curl/lib/version.c
    0,    /* zstd_ver_num */
    NULL, /* zstd version */
    NULL, /* Hyper version */
-@@ -671,6 +664,9 @@
+@@ -669,6 +662,9 @@
 
    feature_names[n] = NULL;  /* Terminate array. */
    version_info.features = features;
@@ -367,7 +377,7 @@ diff --git a/curl/lib/vtls/vtls_config.c b/curl/lib/vtls/vtls_config.c
  #include "vtls/vtls.h"
  #include "vtls/vtls_config.h"
 
-@@ -275,9 +276,7 @@
+@@ -278,9 +279,7 @@
    struct ssl_filter_config *ssl_proxy)
  {
    struct ssl_easy_config *sslc = &data->set.ssl;
@@ -377,7 +387,7 @@ diff --git a/curl/lib/vtls/vtls_config.c b/curl/lib/vtls/vtls_config.c
 
    ssl_easy_config_compl_options(origin, data->state.initial_origin, sslc,
                                  ssl_origin);
-@@ -287,20 +286,22 @@
+@@ -290,20 +289,22 @@
      if(!sslc->custom_capath && !sslc->custom_cafile && !sslc->custom_cablob)
        ssl_origin->native_ca_store = TRUE;
  #endif
@@ -410,7 +420,7 @@ diff --git a/curl/lib/vtls/vtls_config.c b/curl/lib/vtls/vtls_config.c
    }
 
    ssl_origin->version = sslc->version;
-@@ -366,22 +367,24 @@
+@@ -369,22 +370,24 @@
      if(!sslc->custom_capath && !sslc->custom_cafile && !sslc->custom_cablob)
        ssl_proxy->native_ca_store = TRUE;
  #endif
