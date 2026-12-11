@@ -30,6 +30,7 @@
 #include "AuxiliaryProcessMessages.h"
 #include "Logging.h"
 #include "OverrideLanguages.h"
+#include "ResponsivenessTimeout.h"
 #include "UIProcessLogInitialization.h"
 #include "WebPageProxy.h"
 #include "WebPageProxyIdentifier.h"
@@ -67,7 +68,19 @@ static Seconds adjustedTimeoutForThermalState(Seconds timeout)
 }
 
 AuxiliaryProcessProxy::AuxiliaryProcessProxy(bool alwaysRunsAtBackgroundPriority, Seconds responsivenessTimeout)
-    : m_responsivenessTimer(*this, adjustedTimeoutForThermalState(responsivenessTimeout))
+    // Fil-C: this port runs JavaScriptCore's C_LOOP interpreter (no JIT), so a
+    // legitimate JavaScript task - a React boot, a heavy timeline page like
+    // x.com/home - can keep an auxiliary process's main thread inside a single
+    // interpreter call for tens of seconds or even minutes.  The default
+    // responsiveness timeouts (3s for the WebProcess, 6s for the NetworkProcess)
+    // assume a JIT-compiled engine; under C_LOOP they flag slow-but-healthy
+    // processes as unresponsive, which makes the UI process terminate
+    // worker-only WebProcesses and surfaces Epiphany's "Page Unresponsive"
+    // dialog for ordinary page loads.  WEBKIT_RESPONSIVENESS_TIMEOUT_SECS
+    // (seconds; unset keeps the caller-provided default) loosens the timeout
+    // for deployments with slow-but-alive engines; the auxiliary processes'
+    // exit watchdogs honor the same variable (see Shared/ResponsivenessTimeout.h).
+    : m_responsivenessTimer(*this, adjustedTimeoutForThermalState(environmentResponsivenessTimeout().value_or(responsivenessTimeout)))
     , m_alwaysRunsAtBackgroundPriority(alwaysRunsAtBackgroundPriority)
 #if USE(RUNNINGBOARD)
     , m_timedActivityForIPC(3_s)

@@ -45,6 +45,7 @@
 #include "RemoteRemoteCommandListener.h"
 #include "RemoteWebLockRegistry.h"
 #include "RemoteWorkerType.h"
+#include "ResponsivenessTimeout.h"
 #include "SpeechRecognitionRealtimeMediaSourceManager.h"
 #include "StorageAreaMap.h"
 #include "UserData.h"
@@ -271,7 +272,19 @@ NO_RETURN static void callExit(IPC::Connection*)
 static void crashAfter10Seconds(IPC::Connection*)
 {
     // If the connection has been closed and we haven't responded in the main thread for 10 seconds the process will exit forcibly.
-    static const auto watchdogDelay = 10_s;
+    //
+    // Fil-C: this port runs JavaScriptCore's C_LOOP interpreter (no JIT), so a
+    // legitimate JavaScript task - a React boot, a heavy timeline page like
+    // x.com/home - can keep the main thread inside a single interpreter call
+    // for tens of seconds or even minutes.  The hardcoded 10-second delay
+    // assumes a JIT-compiled engine whose main thread reacts to a closed
+    // connection in milliseconds; under C_LOOP, closing the connection while
+    // the engine is mid-interpretation turns this watchdog into
+    // g_error() -> G_BREAKPOINT, killing a perfectly healthy process (the
+    // observed x.com/home crashes).  Honor WEBKIT_RESPONSIVENESS_TIMEOUT_SECS
+    // (seconds; unset keeps the upstream default) so slow-but-alive engines
+    // survive long stalls while a truly hung process still exits eventually.
+    static const auto watchdogDelay = environmentResponsivenessTimeout().value_or(10_s);
     WorkQueue::create("WebKit.WebProcess.WatchDogQueue")->dispatchAfter(watchdogDelay, [] {
         // We use g_error() here to cause a crash and allow debugging this unexpected late exit.
         g_error("WebProcess didn't exit as expected after the UI process connection was closed");

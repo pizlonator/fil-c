@@ -57,6 +57,7 @@
 #include "PreconnectTask.h"
 #include "PrivateClickMeasurementPersistentStore.h"
 #include "ProcessAssertion.h"
+#include "ResponsivenessTimeout.h"
 #include "RTCDataChannelRemoteManagerProxy.h"
 #include "RemoteWorkerType.h"
 #include "ShouldGrandfatherStatistics.h"
@@ -134,7 +135,17 @@ static void callExitSoon(IPC::Connection*)
 {
     // If the connection has been closed and we haven't responded in the main thread for 10 seconds
     // the process will exit forcibly.
-    auto watchdogDelay = 10_s;
+    //
+    // Fil-C: this port runs JavaScriptCore's C_LOOP interpreter (no JIT), so a
+    // legitimate JavaScript task can keep the main thread inside a single
+    // interpreter call for tens of seconds or even minutes; the hardcoded
+    // 10-second delay assumes a JIT-compiled engine whose main thread reacts
+    // to a closed connection in milliseconds.  Honor
+    // WEBKIT_RESPONSIVENESS_TIMEOUT_SECS (seconds; unset keeps the upstream
+    // default) so slow-but-alive engines survive long stalls while a truly
+    // hung process still exits eventually.  See WebProcess.cpp for the
+    // WebProcess-side equivalent.
+    auto watchdogDelay = environmentResponsivenessTimeout().value_or(10_s);
 
     WorkQueue::create("com.apple.WebKit.NetworkProcess.WatchDogQueue")->dispatchAfter(watchdogDelay, [] {
         // We use _exit here since the watchdog callback is called from another thread and we don't want
