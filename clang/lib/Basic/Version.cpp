@@ -19,7 +19,7 @@
 
 #include "VCSVersion.inc"
 
-#define FILC_VERSION "0.687"
+#define FILC_VERSION "0.688"
 
 namespace clang {
 
