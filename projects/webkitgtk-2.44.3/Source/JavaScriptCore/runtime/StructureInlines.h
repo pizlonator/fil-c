@@ -159,28 +159,41 @@ ALWAYS_INLINE Structure* Structure::storedPrototypeStructure(const JSObject* obj
     return nullptr;
 }
 
-ALWAYS_INLINE PropertyOffset Structure::get(VM& vm, PropertyName propertyName)
+ALWAYS_INLINE Structure::OffsetAndAttributes Structure::getWithAttributes(VM& vm, PropertyName propertyName)
 {
-    unsigned attributes;
-    return get(vm, propertyName, attributes);
-}
-    
-ALWAYS_INLINE PropertyOffset Structure::get(VM& vm, PropertyName propertyName, unsigned& attributes)
-{
+    // Fil-C: the two-argument get() used to be implemented by creating a local
+    // `unsigned attributes` and passing its address to the three-argument
+    // overload. The by-reference out-parameter makes that local escape into
+    // the callee, so the pizlonator heap-materializes it on every property
+    // lookup (one of the top allocation sites of the browser in the xprof5
+    // diagnosis). Sharing this POD-returning helper between both overloads
+    // carries the attributes without an out-parameter on the caller side, and
+    // the trivially-copyable return value travels in registers instead of
+    // through a hidden sret reference.
     ASSERT(!isCompilationThread());
     ASSERT(structure()->classInfoForCells() == info());
 
     if (m_seenProperties.ruleOut(bitwise_cast<uintptr_t>(propertyName.uid())))
-        return invalidOffset;
+        return { invalidOffset, 0 };
 
     PropertyTable* propertyTable = ensurePropertyTableIfNotEmpty(vm);
     if (!propertyTable)
-        return invalidOffset;
+        return { invalidOffset, 0 };
 
-    auto [offset, entryAttributes] = propertyTable->get(propertyName.uid());
-    if (offset != invalidOffset)
-        attributes = entryAttributes;
-    return offset;
+    return propertyTable->get(propertyName.uid());
+}
+
+ALWAYS_INLINE PropertyOffset Structure::get(VM& vm, PropertyName propertyName)
+{
+    return getWithAttributes(vm, propertyName).offset;
+}
+
+ALWAYS_INLINE PropertyOffset Structure::get(VM& vm, PropertyName propertyName, unsigned& attributes)
+{
+    auto result = getWithAttributes(vm, propertyName);
+    if (result.offset != invalidOffset)
+        attributes = result.attributes;
+    return result.offset;
 }
 
 template<typename Functor>

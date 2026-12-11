@@ -2170,6 +2170,23 @@ void JSObject::putDirectNonIndexAccessorWithoutTransition(VM& vm, PropertyName p
 // https://tc39.es/ecma262/#sec-hasproperty
 bool JSObject::hasProperty(JSGlobalObject* globalObject, PropertyName propertyName) const
 {
+    // Fil-C: the PropertySlot below escapes through the out-of-line/virtual
+    // getOwnPropertySlot calls of the full lookup walk, so the pizlonator
+    // heap-materializes the 88-byte slot on every call (one of the top
+    // allocation sites of the browser in the xprof5 diagnosis, driven here by
+    // the `in` operator and by the scope-resolution and put-to-scope slow
+    // paths). Answer the common "own non-index property exists" case directly
+    // from the structure first: existence is all hasProperty needs, and the
+    // full walk below would return true for exactly these cases (own data
+    // properties and own accessors both fill the slot and return true). Fall
+    // back to the full walk for everything else so getters, setters, proxies,
+    // index properties, static property tables and the prototype chain keep
+    // their exact semantics.
+    VM& vm = getVM(globalObject);
+    Structure* structure = this->structure();
+    if (isValidOffset(structure->get(vm, propertyName)))
+        return true;
+
     PropertySlot slot(this, PropertySlot::InternalMethodType::HasProperty);
     return const_cast<JSObject*>(this)->getPropertySlot(globalObject, propertyName, slot);
 }

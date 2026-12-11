@@ -876,17 +876,46 @@ bool makeAllDirectories(const String& path)
     return !ec;
 }
 
+// Fil-C: this used to round-trip through std::filesystem::path
+// (toStdFileSystemPath -> operator/ -> fromStdFileSystemPath). Every join
+// therefore paid for several heap allocations (String::utf8 CString copies,
+// std::u8string buffers, and the fs::path concatenation), and the NetworkCache
+// storage pays that cost for every cache record/blob path it builds --
+// millions of short-lived allocations per browsing session (the dominant
+// allocation sites of the NetworkProcess in the xprof5 diagnosis). Building
+// the joined path with a StringBuilder is one allocation for the result and
+// is what the callers always wanted anyway.
+//
+// The result matches std::filesystem::path::operator/= (libc++): an absolute
+// component replaces the path; otherwise a separator is inserted only when the
+// path so far has a filename (non-empty and not ending in a separator).
 String pathByAppendingComponent(StringView path, StringView component)
 {
-    return fromStdFileSystemPath(toStdFileSystemPath(path) / toStdFileSystemPath(component));
+    if (component.length() && component[0] == '/')
+        return component.toString();
+    StringBuilder builder;
+    builder.append(path);
+    if (builder.length() && builder[builder.length() - 1] != '/')
+        builder.append('/');
+    builder.append(component);
+    return builder.toString();
 }
 
 String pathByAppendingComponents(StringView path, const Vector<StringView>& components)
 {
-    auto fsPath = toStdFileSystemPath(path);
-    for (auto& component : components)
-        fsPath /= toStdFileSystemPath(component);
-    return fromStdFileSystemPath(fsPath);
+    StringBuilder builder;
+    builder.append(path);
+    for (auto& component : components) {
+        if (component.length() && component[0] == '/') {
+            builder.clear();
+            builder.append(component);
+            continue;
+        }
+        if (builder.length() && builder[builder.length() - 1] != '/')
+            builder.append('/');
+        builder.append(component);
+    }
+    return builder.toString();
 }
 
 #endif

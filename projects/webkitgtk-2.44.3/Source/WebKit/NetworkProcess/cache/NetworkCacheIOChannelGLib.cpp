@@ -27,13 +27,87 @@
 #include "NetworkCacheIOChannel.h"
 
 #include "NetworkCacheFileSystem.h"
+#include <mutex>
+#include <wtf/Condition.h>
+#include <wtf/Deque.h>
+#include <wtf/Lock.h>
 #include <wtf/MainThread.h>
+#include <wtf/NeverDestroyed.h>
+#include <wtf/NumberOfCores.h>
 #include <wtf/RunLoop.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/glib/RunLoopSourcePriority.h>
 
 namespace WebKit {
 namespace NetworkCache {
+
+// Fil-C: IOChannel::read used to spawn a dedicated WTF::Thread for every read
+// operation. A browsing session performs millions of cache reads (the xprof5
+// diagnosis measured ~7M of them in a 25 minute session), so that meant
+// millions of thread create/destroy cycles. Each spawn maps and later unmaps a
+// thread stack (mmap/munmap churn, which shows up in the kernel as
+// TLB-shootdown IPI storms) and, under Fil-C, registers the new thread with
+// the garbage collector. Storage already limits the number of concurrently
+// active read operations to a handful (NetworkCacheStorage.cpp
+// maximumActiveReadOperationCount = 5), so a small, reusable pool of reader
+// threads keeps the same effective concurrency while eliminating the per-read
+// spawn cost entirely.
+class ReaderThreadPool {
+    WTF_MAKE_NONCOPYABLE(ReaderThreadPool);
+public:
+    // The constructor is public only because LazyNeverDestroyed needs it; the
+    // pool is reached through singleton() below, which constructs exactly one.
+    ReaderThreadPool()
+    {
+        // At most 5 read operations are active at a time (the storage limit
+        // above), so a pool sized to the core count (clamped to [2, 6]) never
+        // queues a read behind another one in practice.
+        unsigned threadCount = std::max(2u, std::min(6u, static_cast<unsigned>(WTF::numberOfProcessorCores())));
+        for (unsigned i = 0; i < threadCount; ++i)
+            Thread::create("NetworkCache reader", [this] {
+                workerLoop();
+            }, ThreadType::Unknown, WorkQueue::QOS::Default)->detach();
+    }
+
+    static ReaderThreadPool& singleton()
+    {
+        static LazyNeverDestroyed<ReaderThreadPool> pool;
+        static std::once_flag onceFlag;
+        std::call_once(onceFlag, [] {
+            pool.construct();
+        });
+        return pool.get();
+    }
+
+    void dispatch(Function<void()>&& task)
+    {
+        {
+            Locker locker { m_lock };
+            m_tasks.append(WTFMove(task));
+        }
+        m_condition.notifyOne();
+    }
+
+private:
+    void workerLoop()
+    {
+        for (;;) {
+            Function<void()> task;
+            {
+                Locker locker { m_lock };
+                m_condition.wait(m_lock, [this] {
+                    return !m_tasks.isEmpty();
+                });
+                task = m_tasks.takeFirst();
+            }
+            task();
+        }
+    }
+
+    Lock m_lock;
+    Condition m_condition;
+    Deque<Function<void()>> m_tasks;
+};
 
 IOChannel::IOChannel(String&& filePath, Type type, std::optional<WorkQueue::QOS> qos)
     : m_path(WTFMove(filePath))
@@ -81,7 +155,7 @@ void IOChannel::read(size_t offset, size_t size, WTF::WorkQueueBase& queue, Func
         return;
     }
 
-    Thread::create("IOChannel::read", [this, protectedThis = WTFMove(protectedThis), offset, size, queue = Ref { queue }, completionHandler = WTFMove(completionHandler)]() mutable {
+    ReaderThreadPool::singleton().dispatch([this, protectedThis = WTFMove(protectedThis), offset, size, queue = Ref { queue }, completionHandler = WTFMove(completionHandler)]() mutable {
         GRefPtr<GFileInfo> info = adoptGRef(g_file_input_stream_query_info(G_FILE_INPUT_STREAM(m_inputStream.get()), G_FILE_ATTRIBUTE_STANDARD_SIZE, nullptr, nullptr));
         if (info) {
             auto fileSize = g_file_info_get_size(info.get());
@@ -107,7 +181,7 @@ void IOChannel::read(size_t offset, size_t size, WTF::WorkQueueBase& queue, Func
             Data data;
             completionHandler(data, -1);
         });
-    }, ThreadType::Unknown, m_qos)->detach();
+    });
 }
 
 void IOChannel::write(size_t offset, const Data& data, WTF::WorkQueueBase& queue, Function<void(int error)>&& completionHandler)

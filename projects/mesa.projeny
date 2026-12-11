@@ -434,7 +434,29 @@ diff --git a/mesa/src/egl/drivers/dri2/platform_drm.c b/mesa/src/egl/drivers/dri
 diff --git a/mesa/src/egl/main/eglapi.c b/mesa/src/egl/main/eglapi.c
 --- a/mesa/src/egl/main/eglapi.c
 +++ b/mesa/src/egl/main/eglapi.c
-@@ -2767,7 +2767,8 @@
+@@ -2519,6 +2519,7 @@
+ {
+    _EGLDisplay *disp = NULL;
+    _EGLResourceType type;
++   _EGLResource *res;
+
+    _EGL_FUNC_START(NULL, EGL_NONE, NULL);
+
+@@ -2559,9 +2560,10 @@
+       RETURN_EGL_ERROR(disp, EGL_BAD_PARAMETER, EGL_BAD_PARAMETER);
+    }
+
+-   if (_eglCheckResource(object, type, disp)) {
+-      _EGLResource *res = (_EGLResource *)object;
+-
++   /* Fil-C: fetch the resource from the display's list instead of casting the
++    * caller's handle; see _eglLookupResource. */
++   res = _eglLookupResource(object, type, disp);
++   if (res) {
+       res->Label = label;
+       RETURN_EGL_EVAL(disp, EGL_SUCCESS);
+    }
+@@ -2767,7 +2769,8 @@
 
     switch (attribute) {
     case EGL_DEVICE_EXT:
@@ -444,6 +466,26 @@ diff --git a/mesa/src/egl/main/eglapi.c b/mesa/src/egl/main/eglapi.c
        break;
     default:
        RETURN_EGL_ERROR(disp, EGL_BAD_ATTRIBUTE, EGL_FALSE);
+diff --git a/mesa/src/egl/main/eglcontext.h b/mesa/src/egl/main/eglcontext.h
+--- a/mesa/src/egl/main/eglcontext.h
++++ b/mesa/src/egl/main/eglcontext.h
+@@ -126,10 +126,12 @@
+ static inline _EGLContext *
+ _eglLookupContext(EGLContext context, _EGLDisplay *disp)
+ {
+-   _EGLContext *ctx = (_EGLContext *)context;
+-   if (!disp || !_eglCheckResource((void *)ctx, _EGL_RESOURCE_CONTEXT, disp))
+-      ctx = NULL;
+-   return ctx;
++   /* Fil-C: return the resource found on the display's list instead of the
++    * caller's handle cast; see _eglLookupResource. */
++   if (!disp)
++      return NULL;
++   return (_EGLContext *)_eglLookupResource((void *)context,
++                                            _EGL_RESOURCE_CONTEXT, disp);
+ }
+
+ /**
 diff --git a/mesa/src/egl/main/egldevice.c b/mesa/src/egl/main/egldevice.c
 --- a/mesa/src/egl/main/egldevice.c
 +++ b/mesa/src/egl/main/egldevice.c
@@ -519,6 +561,142 @@ diff --git a/mesa/src/egl/main/egldevice.h b/mesa/src/egl/main/egldevice.h
        dev = NULL;
     return dev;
  }
+diff --git a/mesa/src/egl/main/egldisplay.c b/mesa/src/egl/main/egldisplay.c
+--- a/mesa/src/egl/main/egldisplay.c
++++ b/mesa/src/egl/main/egldisplay.c
+@@ -365,28 +365,49 @@
+ }
+
+ /**
+- * Return EGL_TRUE if the given resource is valid.  That is, the display does
+- * own the resource.
++ * Return the display's own resource object for the given handle, or NULL if
++ * the display does not own the handle.  The display must be locked.
++ *
++ * Fil-C: the returned pointer is the resource found on the display's own
++ * list, not the caller's handle cast back to a pointer.  Application code
++ * legitimately round-trips handles through integer types (GStreamer's
++ * wrapped-context API, for example, passes EGLContext handles as guintptr),
++ * which strips the pointer's object metadata; under Fil-C, dereferencing
++ * such a raw pointer panics even when the handle is valid.  The resource
++ * found on the display's list is the identical pointer and is safe to
++ * dereference, so callers must use this lookup's result instead of casting
++ * the handle themselves.
+  */
+-EGLBoolean
+-_eglCheckResource(void *res, _EGLResourceType type, _EGLDisplay *disp)
++_EGLResource *
++_eglLookupResource(void *handle, _EGLResourceType type, _EGLDisplay *disp)
+ {
+-   _EGLResource *list = disp->ResourceLists[type];
++   _EGLResource *list;
+
++   if (!disp || !handle)
++      return NULL;
++
+    simple_mtx_assert_locked(&disp->Mutex);
+
+-   if (!res)
+-      return EGL_FALSE;
+-
++   list = disp->ResourceLists[type];
+    while (list) {
+-      if (res == (void *)list) {
++      if (handle == (void *)list) {
+          assert(list->Display == disp);
+          break;
+       }
+       list = list->Next;
+    }
+
+-   return (list != NULL);
++   return list;
++}
++
++/**
++ * Return EGL_TRUE if the given resource is valid.  That is, the display does
++ * own the resource.
++ */
++EGLBoolean
++_eglCheckResource(void *res, _EGLResourceType type, _EGLDisplay *disp)
++{
++   return _eglLookupResource(res, type, disp) != NULL;
+ }
+
+ /**
+diff --git a/mesa/src/egl/main/egldisplay.h b/mesa/src/egl/main/egldisplay.h
+--- a/mesa/src/egl/main/egldisplay.h
++++ b/mesa/src/egl/main/egldisplay.h
+@@ -249,6 +249,9 @@
+ extern void
+ _eglCleanupDisplay(_EGLDisplay *disp);
+
++extern _EGLResource *
++_eglLookupResource(void *handle, _EGLResourceType type, _EGLDisplay *disp);
++
+ extern EGLBoolean
+ _eglCheckResource(void *res, _EGLResourceType type, _EGLDisplay *disp);
+
+diff --git a/mesa/src/egl/main/eglimage.h b/mesa/src/egl/main/eglimage.h
+--- a/mesa/src/egl/main/eglimage.h
++++ b/mesa/src/egl/main/eglimage.h
+@@ -144,10 +144,12 @@
+ static inline _EGLImage *
+ _eglLookupImage(EGLImage image, _EGLDisplay *disp)
+ {
+-   _EGLImage *img = (_EGLImage *)image;
+-   if (!disp || !_eglCheckResource((void *)img, _EGL_RESOURCE_IMAGE, disp))
+-      img = NULL;
+-   return img;
++   /* Fil-C: return the resource found on the display's list instead of the
++    * caller's handle cast; see _eglLookupResource. */
++   if (!disp)
++      return NULL;
++   return (_EGLImage *)_eglLookupResource((void *)image,
++                                          _EGL_RESOURCE_IMAGE, disp);
+ }
+
+ /**
+diff --git a/mesa/src/egl/main/eglsurface.h b/mesa/src/egl/main/eglsurface.h
+--- a/mesa/src/egl/main/eglsurface.h
++++ b/mesa/src/egl/main/eglsurface.h
+@@ -244,10 +244,12 @@
+ static inline _EGLSurface *
+ _eglLookupSurface(EGLSurface surface, _EGLDisplay *disp)
+ {
+-   _EGLSurface *surf = (_EGLSurface *)surface;
+-   if (!disp || !_eglCheckResource((void *)surf, _EGL_RESOURCE_SURFACE, disp))
+-      surf = NULL;
+-   return surf;
++   /* Fil-C: return the resource found on the display's list instead of the
++    * caller's handle cast; see _eglLookupResource. */
++   if (!disp)
++      return NULL;
++   return (_EGLSurface *)_eglLookupResource((void *)surface,
++                                            _EGL_RESOURCE_SURFACE, disp);
+ }
+
+ /**
+diff --git a/mesa/src/egl/main/eglsync.h b/mesa/src/egl/main/eglsync.h
+--- a/mesa/src/egl/main/eglsync.h
++++ b/mesa/src/egl/main/eglsync.h
+@@ -100,10 +100,12 @@
+ static inline _EGLSync *
+ _eglLookupSync(EGLSync handle, _EGLDisplay *disp)
+ {
+-   _EGLSync *sync = (_EGLSync *)handle;
+-   if (!disp || !_eglCheckResource((void *)sync, _EGL_RESOURCE_SYNC, disp))
+-      sync = NULL;
+-   return sync;
++   /* Fil-C: return the resource found on the display's list instead of the
++    * caller's handle cast; see _eglLookupResource. */
++   if (!disp)
++      return NULL;
++   return (_EGLSync *)_eglLookupResource((void *)handle,
++                                         _EGL_RESOURCE_SYNC, disp);
+ }
+
+ /**
 diff --git a/mesa/src/gallium/auxiliary/draw/draw_llvm.c b/mesa/src/gallium/auxiliary/draw/draw_llvm.c
 --- a/mesa/src/gallium/auxiliary/draw/draw_llvm.c
 +++ b/mesa/src/gallium/auxiliary/draw/draw_llvm.c

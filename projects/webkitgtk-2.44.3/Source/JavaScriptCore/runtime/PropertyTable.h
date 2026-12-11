@@ -131,7 +131,11 @@ public:
     ~PropertyTable();
 
     // Find a value in the table.
-    std::tuple<PropertyOffset, unsigned> get(const KeyType&);
+    // Fil-C: returns Structure::OffsetAndAttributes (a trivially-copyable
+    // struct, returned in registers) instead of std::tuple, whose non-trivial
+    // return path made the pizlonator heap-materialize the result at every
+    // property lookup.
+    Structure::OffsetAndAttributes get(const KeyType&);
     // Add a value to the table
     std::tuple<PropertyOffset, unsigned, bool> WARN_UNUSED_RETURN add(VM&, const ValueType& entry);
     // Remove a value from the table.
@@ -361,17 +365,17 @@ inline PropertyTable::FindResult PropertyTable::find(const KeyType& key)
     });
 }
 
-inline std::tuple<PropertyOffset, unsigned> PropertyTable::get(const KeyType& key)
+inline Structure::OffsetAndAttributes PropertyTable::get(const KeyType& key)
 {
     ASSERT(key);
     ASSERT(key->isAtom() || key->isSymbol());
     ASSERT(key != PROPERTY_MAP_DELETED_ENTRY_KEY);
 
     if (!m_keyCount)
-        return std::tuple { invalidOffset, 0 };
+        return { invalidOffset, 0 };
 
     FindResult result = find(key);
-    return std::tuple { result.offset, result.attributes };
+    return { result.offset, result.attributes };
 }
 
 inline std::tuple<PropertyOffset, unsigned, bool> WARN_UNUSED_RETURN PropertyTable::add(VM& vm, const ValueType& entry)

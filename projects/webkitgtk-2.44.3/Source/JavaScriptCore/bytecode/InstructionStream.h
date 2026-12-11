@@ -252,11 +252,12 @@ public:
         uint8_t bytes[2];
         std::memcpy(bytes, &h, sizeof(h));
 
-        // Though not always obvious, we don't have to invert the order of the
-        // bytes written here for CPU(BIG_ENDIAN). This is because the incoming
-        // i value is already ordered in big endian on CPU(BIG_EDNDIAN) platforms.
-        write(bytes[0]);
-        write(bytes[1]);
+        // Fil-C: writing one byte at a time took the address of each byte of
+        // the local buffer on every call, which made the pizlonator
+        // heap-materialize them (millions of 1-byte allocations while
+        // generating bytecode -- see the xprof5 diagnosis). Write the whole
+        // value with one bulk operation instead.
+        writeBytes(bytes, sizeof(bytes));
     }
 
     void write(uint32_t i)
@@ -268,10 +269,28 @@ public:
         // Though not always obvious, we don't have to invert the order of the
         // bytes written here for CPU(BIG_ENDIAN). This is because the incoming
         // i value is already ordered in big endian on CPU(BIG_EDNDIAN) platforms.
-        write(bytes[0]);
-        write(bytes[1]);
-        write(bytes[2]);
-        write(bytes[3]);
+        // Fil-C: see the comment in write(uint16_t) -- one bulk write instead
+        // of one allocation-prone byte write at a time.
+        writeBytes(bytes, sizeof(bytes));
+    }
+
+    void writeBytes(const uint8_t* bytes, size_t count)
+    {
+        ASSERT(!m_finalized);
+        ASSERT(m_position <= m_instructions.size());
+        // Overwrite whatever is already in the stream (this can happen after a
+        // BytecodeRewriter::rewind), then append the tail that goes past the
+        // current end -- the same observable effect as the old byte-by-byte
+        // loop, minus the per-byte work.
+        size_t overlap = std::min<size_t>(m_instructions.size() - m_position, count);
+        if (overlap) {
+            std::memcpy(m_instructions.data() + m_position, bytes, overlap);
+            m_position += overlap;
+        }
+        if (size_t rest = count - overlap) {
+            m_instructions.append(bytes + overlap, rest);
+            m_position += rest;
+        }
     }
 
     void rewind(MutableRef& ref)

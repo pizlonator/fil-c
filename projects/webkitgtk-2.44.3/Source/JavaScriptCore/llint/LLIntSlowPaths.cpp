@@ -1078,8 +1078,9 @@ LLINT_SLOW_PATH_DECL(slow_path_del_by_id)
     LLINT_RETURN(jsBoolean(couldDelete));
 }
 
-static ALWAYS_INLINE JSValue getByVal(VM& vm, JSGlobalObject* globalObject, CodeBlock* codeBlock, JSValue baseValue, JSValue subscript, OpGetByVal bytecode)
+static ALWAYS_INLINE JSValue getByVal(VM& vm, JSGlobalObject* globalObject, CodeBlock* codeBlock, JSValue baseValue, JSValue subscript, OpGetByVal::Metadata& metadata)
 {
+    UNUSED_PARAM(codeBlock);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     if (LIKELY(baseValue.isCell() && subscript.isString())) {
@@ -1093,10 +1094,9 @@ static ALWAYS_INLINE JSValue getByVal(VM& vm, JSGlobalObject* globalObject, Code
             }
         }
     }
-    
+
     if (std::optional<uint32_t> index = subscript.tryGetAsUint32Index()) {
         uint32_t i = *index;
-        auto& metadata = bytecode.metadata(codeBlock);
         ArrayProfile* arrayProfile = &metadata.m_arrayProfile;
 
         if (isJSString(baseValue)) {
@@ -1139,11 +1139,17 @@ LLINT_SLOW_PATH_DECL(slow_path_get_by_val)
 {
     LLINT_BEGIN();
     auto bytecode = pc->as<OpGetByVal>();
+    // Fil-C: the whole 20-byte OpGetByVal used to be passed by value to
+    // getByVal() below, which made the local escape into the callee and
+    // forced the pizlonator to heap-materialize it (plus another copy inside
+    // getByVal) on every get_by_val slow path -- a top allocation site of the
+    // browser in the xprof5 diagnosis. The slow path only needs the metadata
+    // table entry and m_dst, so pass the metadata by reference instead.
+    auto& metadata = bytecode.metadata(codeBlock);
     JSValue baseValue = getOperand(callFrame, bytecode.m_base);
     JSValue subscript = getOperand(callFrame, bytecode.m_property);
 
     if (subscript.isString() || subscript.isSymbol()) {
-        auto& metadata = bytecode.metadata(codeBlock);
         if (metadata.m_seenIdentifiers.count() <= Options::getByValICMaxNumberOfIdentifiers()) {
             const UniquedStringImpl* impl = nullptr;
             if (subscript.isSymbol())
@@ -1159,8 +1165,8 @@ LLINT_SLOW_PATH_DECL(slow_path_get_by_val)
             metadata.m_seenIdentifiers.observe(impl);
         }
     }
-    
-    LLINT_RETURN_PROFILED(getByVal(vm, globalObject, codeBlock, baseValue, subscript, bytecode));
+
+    LLINT_RETURN_PROFILED(getByVal(vm, globalObject, codeBlock, baseValue, subscript, metadata));
 }
 
 LLINT_SLOW_PATH_DECL(slow_path_get_private_name)

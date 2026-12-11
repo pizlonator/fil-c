@@ -626,6 +626,17 @@ public:
 
     PropertyOffset get(VM&, PropertyName);
     PropertyOffset get(VM&, PropertyName, unsigned& attributes);
+    // Fil-C: the POD result carries the attributes without an out-parameter,
+    // so callers that need both the offset and the attributes do not have to
+    // escape a local through a by-reference argument. It is deliberately a
+    // trivially-copyable struct instead of std::tuple: a non-trivially-
+    // copyable return value is passed through a hidden reference (sret),
+    // which makes the pizlonator heap-materialize it at every call site.
+    struct OffsetAndAttributes {
+        PropertyOffset offset;
+        unsigned attributes;
+    };
+    OffsetAndAttributes getWithAttributes(VM&, PropertyName);
 
     bool canPerformFastPropertyEnumerationCommon() const;
     bool canPerformFastPropertyEnumeration() const;

@@ -1462,7 +1462,30 @@ gst_gl_context_egl_fill_info (GstGLContext * context, GError ** error)
 
   display_egl =
       GST_GL_DISPLAY (gst_gl_display_egl_from_gl_display (context->display));
+  /* Fil-C: the EGL handles below arrived as integers (WebKit wraps its
+   * EGLContext and EGLDisplay as guintptr), so they are raw pointers here.
+   * EGL entry points may dereference the handles they are given before
+   * validating them, so a null or garbage handle would panic instead of
+   * failing cleanly with an EGL error; only valid, non-null handles may be
+   * passed. */
+  if (!display_egl) {
+    GST_WARNING_OBJECT (context,
+        "could not acquire the EGL display of the GL context");
+    g_set_error (error, GST_GL_CONTEXT_ERROR,
+        GST_GL_CONTEXT_ERROR_RESOURCE_UNAVAILABLE,
+        "could not acquire the EGL display of the GL context");
+    return FALSE;
+  }
+
   egl_display = (EGLDisplay) gst_gl_display_get_handle (display_egl);
+  if (!egl_display) {
+    GST_WARNING_OBJECT (context, "EGL display handle is EGL_NO_DISPLAY");
+    g_set_error (error, GST_GL_CONTEXT_ERROR,
+        GST_GL_CONTEXT_ERROR_RESOURCE_UNAVAILABLE,
+        "EGL display handle is EGL_NO_DISPLAY");
+    gst_object_unref (display_egl);
+    return FALSE;
+  }
 
   if (EGL_TRUE != eglQueryContext (egl_display, egl_context, EGL_CONFIG_ID,
           &config_id)) {

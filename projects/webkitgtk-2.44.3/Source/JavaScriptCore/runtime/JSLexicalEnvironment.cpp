@@ -98,9 +98,16 @@ bool JSLexicalEnvironment::getOwnPropertySlot(JSObject* object, JSGlobalObject* 
         return true;
 
     VM& vm = globalObject->vm();
-    unsigned attributes;
-    if (JSValue value = thisObject->getDirect(vm, propertyName, attributes)) {
-        slot.setValue(thisObject, attributes, value);
+    // Fil-C: this used to call getDirect(vm, propertyName, attributes), whose
+    // by-reference `attributes` out-parameter made the local `unsigned` escape
+    // into the callee; the pizlonator heap-materialized it on every scope
+    // lookup (a top allocation site in the xprof5 diagnosis). Perform the same
+    // lookup without the out-parameter instead.
+    Structure* structure = thisObject->structure();
+    auto result = structure->getWithAttributes(vm, propertyName);
+    if (result.offset != invalidOffset) {
+        checkOffset(result.offset, structure->inlineCapacity());
+        slot.setValue(thisObject, result.attributes, thisObject->getDirect(result.offset));
         return true;
     }
 
