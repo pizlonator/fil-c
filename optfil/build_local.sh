@@ -26,7 +26,7 @@
 set -e
 set -x
 
-ulimit -c unlimited
+#ulimit -c unlimited
 
 test `id -u` -eq 0
 
@@ -36,7 +36,7 @@ test -d $FILCSRC/filc
 test -d $FILCSRC/projects
 test -d $FILCSRC/optfil
 
-FILCOWNER=`stat -c %U $FILCSRC`
+FILCOWNER=`stat -c %U $FILCSRC || stat -f %Su $FILCSRC`
 id -u $FILCOWNER
 su $FILCOWNER ./build_filc.sh
 

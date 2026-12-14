@@ -136,14 +136,14 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Detect file owner UID/GID
-FILE_OWNER_UID=$(stat -c %u "${SCRIPT_DIR}")
-FILE_OWNER_GID=$(stat -c %g "${SCRIPT_DIR}")
+FILE_OWNER_UID=$(stat -c %u "${SCRIPT_DIR}" || stat -f %u "${SCRIPT_DIR}")
+FILE_OWNER_GID=$(stat -c %g "${SCRIPT_DIR}" || stat -f %g "${SCRIPT_DIR}")
 
 # Check that rootless mode is run as the file owner
 if [ "$MODE" = rootless ]; then
     CURRENT_UID=$(id -u)
     if [ "$CURRENT_UID" -ne "$FILE_OWNER_UID" ]; then
-        FILE_OWNER_NAME=$(stat -c %U "${SCRIPT_DIR}")
+        FILE_OWNER_NAME=$(stat -c %U "${SCRIPT_DIR}" || stat -f %Su "${SCRIPT_DIR}")
         echo "Error: Rootless mode must be run as the checkout owner"
         echo "  Checkout owner: ${FILE_OWNER_NAME} (UID ${FILE_OWNER_UID})"
         echo "  Current user: $(whoami) (UID ${CURRENT_UID})"
@@ -323,6 +323,8 @@ RUN cd /usr/local/src && \
     cd /usr/local/src && \
     rm -rf binutils-2.47 binutils-2.47.tar.xz && \
     ldconfig -v
+
+RUN rm -rf /var/lib/{apt,dpkg,cache,log}/* 
 
 DOCKERFILE_END
 
@@ -512,7 +514,7 @@ else
         --privileged \
         --ulimit core=-1 \
         --volume "${SCRIPT_DIR}:/fil-c:rw" \
-        --workdir $WORKDIR \
+		--workdir $WORKDIR \
         "${IMAGE_NAME}:${IMAGE_TAG}" \
         "${CMD[@]}"
 fi

@@ -37,7 +37,7 @@ test -d $FILCSRC/filc
 test -d $FILCSRC/projects
 test -d $FILCSRC/optfil
 
-FILCOWNER=`stat -c %U $FILCSRC`
+FILCOWNER=`stat -c %U $FILCSRC || stat -f %Su $FILCSRC`
 id -u $FILCOWNER
 su $FILCOWNER ./build_filc_packages.sh
 
