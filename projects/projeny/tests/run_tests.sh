@@ -5792,21 +5792,27 @@ fi
 # setup, extract, and package (like libffi's configure/mdate-sh, whose
 # staleness decides whether the doc build runs).
 T116="$ROOT/t116"
+# The fixture mtime is 2020-01-01T00:00:00Z, spelled as an epoch constant so it
+# is TZ-independent: uutils touch parses the space-separated wall-clock form as
+# UTC regardless of the machine zone while GNU touch parses it in local time,
+# and stat renders %y in the local zone, so wall-clock spellings of the date
+# are not stable across machine zones or coreutils flavors. Epochs are.
+T116_2020=1577836800
 mkdir -p "$T116/w-1.0"
 printf 'content\n' > "$T116/w-1.0/a.c"
 printf '#!/bin/sh\necho hi\n' > "$T116/w-1.0/run.sh"
 chmod 755 "$T116/w-1.0/run.sh"
-touch -d "2020-01-01 00:00:00" "$T116/w-1.0/a.c" "$T116/w-1.0/run.sh"
+touch -d "@$T116_2020" "$T116/w-1.0/a.c" "$T116/w-1.0/run.sh"
 (cd "$T116" && tar -czf w-1.0.tar.gz w-1.0 && rm -rf w-1.0)
 printf 'Archive: w-1.0.tar.gz\nOrigname: w-1.0\nName: w\n\n    Times.\n' > "$T116/w.projeny"
 (cd "$T116" && "$PROJENY" setup w.projeny >/dev/null 2>&1)
-if [ "$(stat -c %Y "$T116/w/a.c")" = "$(stat -c %Y "$T116/w/run.sh")" ] && [ "$(stat -c %y "$T116/w/a.c" | cut -c1-10)" = "2020-01-01" ]; then
+if [ "$(stat -c %Y "$T116/w/a.c")" = "$(stat -c %Y "$T116/w/run.sh")" ] && [ "$(stat -c %Y "$T116/w/a.c")" = "$T116_2020" ]; then
     ok "setup preserves tarball mtimes"
 else
     fail "setup preserves tarball mtimes" "$(stat -c '%y %n' "$T116/w/a.c" "$T116/w/run.sh")"
 fi
 run_in "$T116" expect_ok "extract for mtimes" "$PROJENY" extract w.projeny ext
-if [ "$(stat -c %Y "$T116/ext/a.c")" = "$(stat -c %Y "$T116/w-1.0.tar.gz")" ] || [ "$(stat -c %y "$T116/ext/a.c" | cut -c1-10)" = "2020-01-01" ]; then
+if [ "$(stat -c %Y "$T116/ext/a.c")" = "$(stat -c %Y "$T116/w-1.0.tar.gz")" ] || [ "$(stat -c %Y "$T116/ext/a.c")" = "$T116_2020" ]; then
     ok "extract preserves tarball mtimes"
 else
     fail "extract preserves tarball mtimes" "$(stat -c '%y %n' "$T116/ext/a.c" "$T116/ext/run.sh")"
@@ -5818,7 +5824,7 @@ else
 fi
 run_in "$T116" expect_ok "package for mtimes" "$PROJENY" package w.projeny w/out.tar.gz
 (cd "$T116" && rm -rf pk && mkdir pk && tar -xzf w/out.tar.gz -C pk)
-if [ "$(stat -c %y "$T116/pk/out/a.c" | cut -c1-10)" = "2020-01-01" ]; then
+if [ "$(stat -c %Y "$T116/pk/out/a.c")" = "$T116_2020" ]; then
     ok "package preserves tarball mtimes"
 else
     fail "package preserves tarball mtimes" "$(stat -c '%y %n' "$T116/pk/out/a.c")"
@@ -5828,18 +5834,18 @@ printf 'content v2\n' > "$T116/w/a.c"
 (cd "$T116" && "$PROJENY" commit w.projeny >/dev/null 2>&1)
 rm -rf "$T116/w" "$T116/.w.projeny.status" "$T116/ext"
 (cd "$T116" && "$PROJENY" setup w.projeny >/dev/null 2>&1)
-if [ "$T116/w/a.c" -nt "$T116/w-1.0.tar.gz" ] || [ "$(stat -c %y "$T116/w/a.c" | cut -c1-10)" != "2020-01-01" ]; then
+if [ "$T116/w/a.c" -nt "$T116/w-1.0.tar.gz" ] || [ "$(stat -c %Y "$T116/w/a.c")" != "$T116_2020" ]; then
     ok "patched file gets a newer timestamp"
 else
     fail "patched file gets a newer timestamp" "$(stat -c '%y %n' "$T116/w/a.c")"
 fi
-if [ "$(stat -c %y "$T116/w/run.sh" | cut -c1-10)" = "2020-01-01" ]; then
+if [ "$(stat -c %Y "$T116/w/run.sh")" = "$T116_2020" ]; then
     ok "unpatched file keeps tarball mtime after patch commit"
 else
     fail "unpatched file keeps tarball mtime after patch commit" "$(stat -c '%y %n' "$T116/w/run.sh")"
 fi
 run_in "$T116" expect_ok "extract after patch" "$PROJENY" extract w.projeny ext
-if [ "$(stat -c %y "$T116/ext/run.sh" | cut -c1-10)" = "2020-01-01" ] && [ "$T116/ext/a.c" -nt "$T116/ext/run.sh" ]; then
+if [ "$(stat -c %Y "$T116/ext/run.sh")" = "$T116_2020" ] && [ "$T116/ext/a.c" -nt "$T116/ext/run.sh" ]; then
     ok "extract keeps patched-newer/unpatched-old order"
 else
     fail "extract keeps patched-newer/unpatched-old order" "$(stat -c '%y %n' "$T116/ext/a.c" "$T116/ext/run.sh")"
