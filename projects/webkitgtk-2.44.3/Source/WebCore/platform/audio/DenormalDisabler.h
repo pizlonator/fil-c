@@ -28,6 +28,10 @@
 #include <wtf/MathExtras.h>
 #include <cinttypes>
 
+#if COMPILER(GCC_COMPATIBLE) && defined(__SSE__)
+#include <xmmintrin.h>
+#endif
+
 namespace WebCore {
 
 // Deal with denormals. They can very seriously impact performance on x86.
@@ -110,17 +114,23 @@ private:
 #endif
     }
 
-    inline int getCSR()
+    // Use the SSE intrinsics rather than hand-written inline assembly.  The
+    // compiler emits the same stmxcsr/ldmxcsr instructions as the assembly,
+    // but to a memory location that it manages itself, and it can give those
+    // accesses the same memory safety treatment as any other store or load.
+    // Inline assembly with pointer operands cannot be given safe semantics:
+    // the "=m" constraint would smuggle the raw address of a local past every
+    // memory safety check the compiler performs, so Fil-C panics instead of
+    // running it (which is what made every WebAudio render panic under
+    // Fil-C).
+    inline unsigned getCSR()
     {
-        int result;
-        asm volatile("stmxcsr %0" : "=m" (result));
-        return result;
+        return _mm_getcsr();
     }
 
-    inline void setCSR(int a)
+    inline void setCSR(unsigned a)
     {
-        int temp = a;
-        asm volatile("ldmxcsr %0" : : "m" (temp));
+        _mm_setcsr(a);
     }
 
 #endif
