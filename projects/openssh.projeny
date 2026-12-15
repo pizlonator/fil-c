@@ -16,7 +16,7 @@ Name: openssh
     (5) Debian bug #1091820 fix (HostKey none + GSS kex): keep ext-info-s/kex-strict-s signalling and avoid freeing a string literal (hkalgs_prop in kex_proposal_populate_entries(), the xstrdup("null") host-key proposal).
     (6) Fil-C-specific fixes: zsetproctitle() runtime builtin in openbsd-compat/setproctitle.c, and seccomp sandbox zlock_runtime_threads()/sched_yield/MAP_NORESERVE/SECCOMP_RET_KILL_PROCESS.
     (7) configure and config.h.in regenerated with autoconf 2.71 (the version upstream used), adding SYSTEMD_SOCKET_ACTIVATION.
-    (8) Post-10.6p2 upstream post-quantum signature work folded from openssh-portable master (commits 5b63da24d393, 0b47a8f6137c, f32a9f60355f, 644bb42758ff, 310181f85313, fc6f265302ad, 8ff3e6f9ec65, 995a89e434f0, 3818a3ea0702, fc1155e2b146, ad8bbb13034a, 3faca290fadf, a80500e14801): the KEX_DEFAULT_PK_ALG reorder (myproposal.h v1.84/v1.85) that makes ssh-mldsa44-ed25519(-cert) the first default signature algorithm and demotes ssh-ed25519 below ecdsa-sha2-nistp384 (ssh-keygen's default generated key type also switches from ed25519 to ECDSA NISTP384), and the new composite ML-DSA 87 / ECDSA P-384 signature algorithm ssh-mldsa87-p384 (+ -cert) per draft-ietf-sshm-composite-sigs-01: new ssh-mldsa-ecdsa.c, KEY_MLDSA87_P384(+_CERT) key types, ssh-keygen -t mldsa87-p384, ssh-keygen -A and sshd default host key ssh_host_mldsa87_p384_key, ssh-keysign/ssh-add/ssh-keyscan/ssh-agent plumbing, the ssh_mldsa_composite_m_prime() refactor of ssh-mldsa-eddsa.c (the ssh-mldsa44-ed25519 wire format is unchanged), the ssh-keygen rfc4716 large-key import fix, and the mldsa87-p384 regress/unit tests and testdata. Deviation from upstream (kept on purpose): ssh-mldsa87-p384 is NOT added to the default KEX_DEFAULT_PK_ALG list (upstream waits for interop before defaulting to it) but IS added to SSH_ALLOWED_CA_SIGALGS after ssh-mldsa44-ed25519 so it can act as a CA signature algorithm.
+    (8) Post-10.6p2 upstream post-quantum signature work folded from openssh-portable master (commits 5b63da24d393, 0b47a8f6137c, f32a9f60355f, 644bb42758ff, 310181f85313, fc6f265302ad, 8ff3e6f9ec65, 995a89e434f0, 3818a3ea0702, fc1155e2b146, ad8bbb13034a, 3faca290fadf, a80500e14801): the KEX_DEFAULT_PK_ALG reorder (myproposal.h v1.84/v1.85) that makes ssh-mldsa44-ed25519(-cert) the first default signature algorithm and demotes ssh-ed25519 below ecdsa-sha2-nistp384 (ssh-keygen's default generated key type also switches from ed25519 to ECDSA NISTP384), and the new composite ML-DSA 87 / ECDSA P-384 signature algorithm ssh-mldsa87-p384 (+ -cert) per draft-ietf-sshm-composite-sigs-01: new ssh-mldsa-ecdsa.c, KEY_MLDSA87_P384(+_CERT) key types, ssh-keygen -t mldsa87-p384, ssh-keygen -A and sshd default host key ssh_host_mldsa87_p384_key, ssh-keysign/ssh-add/ssh-keyscan/ssh-agent plumbing, the ssh_mldsa_composite_m_prime() refactor of ssh-mldsa-eddsa.c (the ssh-mldsa44-ed25519 wire format is unchanged), the ssh-keygen rfc4716 large-key import fix, and the mldsa87-p384 regress/unit tests and testdata. ssh-mldsa87-p384 IS added to SSH_ALLOWED_CA_SIGALGS after ssh-mldsa44-ed25519 so it can act as a CA signature algorithm (upstream master did the same afterwards in commit b99a212a, 2026-12-10). Fil-C: originally ported while upstream still had ssh-mldsa87-p384 out of the default KEX_DEFAULT_PK_ALG list — upstream commit fc6f2653 (2026-12-05) added the algorithm as "Not yet enabled by default", and this port preserved that state pending interop — but upstream has since enabled it in the default proposal, preferenced after ssh-mldsa44-ed25519 (upstream master commit acb35033, djm, 2026-12-07, "Thanks to RuSSH and AsyncSSH for their interop success reports. ok markus@"; not yet in any release tag as of 10.6p2, will first ship in 10.7). Fil-C: we now fold that enablement too — the ssh-mldsa87-p384(-cert) entries in KEX_DEFAULT_PK_ALG are marked with Fil-C comments in myproposal.h, matching upstream master's myproposal.h v1.88. The still-excluded myproposal.h deltas (the sk-ecdsa-sha2-nistp384(-cert)/webauthn-sk-ecdsa-sha2-nistp384(-cert) entries from the ES384-FIDO webauthn work, commits 67e5abf8/76e2ec52, and the b99a212a preference-order consistency rework) remain deliberately unfolded per item (9).
     (9) Excluded on purpose: Fedora's FIPS/libcrux plumbing, adding the mlkem+nistp kexes to the default lists, a vestigial whitespace-only sntrup761.c hunk (sntrup761.c stays byte-identical to upstream), a dead #include <stdfil.h> in kexmlkem768x25519.c (the file uses no stdfil.h symbols), and post-10.6p2 master commits outside the folded window (the ES384-FIDO webauthn work, the FIDO-host-key ssh-keysign restriction, the pin freezero QoL change in ssh-add.c, and other unrelated fixes).
 diff --git a/openssh/Makefile.in b/openssh/Makefile.in
 --- a/openssh/Makefile.in
@@ -3784,11 +3784,12 @@ diff --git a/openssh/myproposal.h b/openssh/myproposal.h
 
  /*
   * Copyright (c) 2000 Markus Friedl.  All rights reserved.
-@@ -41,26 +41,26 @@
+@@ -41,26 +41,28 @@
  	"diffie-hellman-group14-sha256"
 
  #define	KEX_DEFAULT_PK_ALG	\
 +	"ssh-mldsa44-ed25519-cert," \
++	"ssh-mldsa87-p384-cert," /* Fil-C: folded from upstream master commit acb35033 (djm, 2026-12-07): enable ssh-mldsa87-p384 in the default proposal, preferenced after ssh-mldsa44-ed25519; when first added (fc6f2653, 2026-12-05) it was "Not yet enabled by default", but upstream enabled it after interop success reports from RuSSH and AsyncSSH. */ \
 +	"ecdsa-sha2-nistp384-cert-v01@openssh.com," \
  	"ssh-ed25519-cert-v01@openssh.com," \
  	"ecdsa-sha2-nistp256-cert-v01@openssh.com," \
@@ -3801,6 +3802,7 @@ diff --git a/openssh/myproposal.h b/openssh/myproposal.h
  	"rsa-sha2-256-cert-v01@openssh.com," \
 -	"ssh-mldsa44-ed25519-cert," \
 +	"ssh-mldsa44-ed25519," \
++	"ssh-mldsa87-p384," /* Fil-C: folded from upstream master commit acb35033 (djm, 2026-12-07): ssh-mldsa87-p384 joins the default host-key/pubkey algorithm proposal, right after ssh-mldsa44-ed25519. */ \
 +	"ecdsa-sha2-nistp384," \
  	"ssh-ed25519," \
  	"ecdsa-sha2-nistp256," \
@@ -3816,7 +3818,7 @@ diff --git a/openssh/myproposal.h b/openssh/myproposal.h
 
  #define	KEX_SERVER_ENCRYPT \
  	"chacha20-poly1305@openssh.com," \
-@@ -94,7 +94,8 @@
+@@ -94,7 +96,8 @@
  	"webauthn-sk-ecdsa-sha2-nistp256@openssh.com," \
  	"rsa-sha2-512," \
  	"rsa-sha2-256," \

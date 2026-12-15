@@ -1,5 +1,7 @@
 # Running Fil-C OpenSSH as Your System sshd
 
+Copyright (c) 2026 Filip Pizlo. All Rights Reserved.
+
 This document explains how to run the Fil-C build of OpenSSH at
 `/opt/fil/sbin/sshd` instead of what comes on your system. On most Linux
 systems, simply running `./setup.sh` will give you the option of making the
@@ -152,6 +154,207 @@ systemd setup at any time by running `./setup.sh --ssh-setup`, which is
 idempotent: it detects whether the systemd unit is already pointing at
 `/opt/fil/sbin/sshd` and, if so, just restarts the service if it is
 running rather than rewriting anything.
+
+## Post-quantum host keys
+
+The Fil-C OpenSSH build is based on OpenSSH 10.6p2, whose `ssh-keygen -A`
+generates two post-quantum (ML-DSA) host key types in addition to the
+classical ones:
+
+- `ssh_host_mldsa44_ed25519_key` and `.pub` (ML-DSA-44 + Ed25519,
+  algorithm name `ssh-mldsa44-ed25519`)
+- `ssh_host_mldsa87_p384_key` and `.pub` (ML-DSA-87 + P-384, algorithm
+  name `ssh-mldsa87-p384`)
+
+The installer runs `ssh-keygen -A` if any of the standard host keys are
+missing, so on a machine set up by `./setup.sh` all five key pairs
+(RSA, ECDSA, Ed25519, and the two ML-DSA pairs) exist under `/etc/ssh`.
+
+What sshd does with those keys depends on `sshd_config`, and by default
+no configuration is needed. With no explicit `HostKey` directive, sshd
+loads every standard key file, including both ML-DSA pairs; explicit
+`HostKey` lines replace that default list, so the ML-DSA keys are then
+only loaded when the directive names them. sshd only offers algorithms
+for keys it actually loaded, filtered through the effective
+`HostKeyAlgorithms` option, whose default mirrors the client's default
+proposal. `ssh-mldsa44-ed25519` is the first entry in that default list,
+so a post-quantum-capable client negotiates it automatically, with zero
+`sshd_config` changes, as soon as the key exists. `ssh-mldsa87-p384` is
+also in the default list (both the server's offer and the client's
+proposal), right after the `ssh-mldsa44-ed25519` entries, so clients
+that explicitly request it can negotiate it with no server-side opt-in;
+default clients still negotiate `ssh-mldsa44-ed25519` because the client
+proposal order decides. (For provenance: upstream OpenSSH first shipped
+`ssh-mldsa87-p384` in master with it explicitly "Not yet enabled by
+default" (commit fc6f2653, 2026-12-05) and enabled it in the default
+proposal two days later (commit acb35033, 2026-12-07, "Thanks to RuSSH
+and AsyncSSH for their interop success reports"); that enablement has
+not shipped in a release yet - as of 10.6p2 the release notes only cover
+the ML-DSA-44 algorithm (OpenSSH 10.6) - so this build, which folds the
+post-10.6p2 master post-quantum work, matches upstream master here.)
+
+Because the negotiation is governed by the configuration, `./setup.sh`
+parses `sshd_config` (including the files pulled in by its `Include`
+directives, one level deep, modeling how sshd reads them at its startup
+parse - verified against the vendored OpenSSH sources and the Fil-C
+binary's `sshd -t`/`sshd -T` behavior) and reports the
+post-quantum state: which
+ML-DSA host keys exist, whether sshd will load them, what a
+post-quantum-capable client will negotiate by default, and whether
+`ssh-mldsa87-p384` is offered server-side. This report is always printed,
+even if you decline the rest of the SSH setup, and the same summary is
+repeated at the end of the run. The Match/Include semantics it models:
+
+- Criteria-`Match` blocks containing `HostKey` or `HostKeyAlgorithms`
+  lines are a fatal configuration error, not conditional settings: both
+  keywords are `SSHCFG_GLOBAL`, so sshd refuses to load the
+  configuration at startup, exiting 255 with `Directive 'HostKey' is not
+  allowed within a Match block` (attributed to the offending file's
+  line, including when the line lives in an included file reached from
+  Match scope). The installer flags such a configuration invalid,
+  prints a prominent fatal warning, and suppresses all of its
+  load/offer advice - nothing about post-quantum loading or offering is
+  meaningful until the offending directive is removed or moved into the
+  global (pre-`Match`) part of the file.
+- `Match all` (the criterion `all`, case-insensitive, alone) closes
+  conditional scope - it is the canonical idiom for ending a
+  conditional section, so `HostKey` lines after it are global and the
+  ML-DSA keys load. Any other criteria opens conditional scope.
+- `Include`d files are parsed with their own `Match` state, following
+  servconf.c's "Don't let included files clobber the containing file's
+  Match state" (`oactive`) save/restore: the included contents inherit
+  the enclosing scope at the `Include` point, `Match`-scope changes
+  inside the include stay local to it, and after the include the outer
+  file continues with exactly the scope it had before it - Match state
+  never leaks into or out of an included file. A drop-in containing
+  only `Match User bob` therefore leaves the rest of the main file
+  global, so `HostKey` lines after the `Include` are global and the
+  ML-DSA keys load. (An include reached from inside a `Match` block
+  never leaves that scope: sshd parses it with `SSHCFG_NEVERMATCH`, so
+  even `Match all` inside it cannot restore global scope.)
+
+One situation causes the installer to
+offer an edit to `sshd_config`; it is optional, written as a
+clearly-marked block appended to the end of the file, and
+skipped (with instructions for doing the edit by hand instead) when the
+file contains a `Match` block, is not writable, or already has the
+relevant setting:
+
+- If your `sshd_config` sets explicit `HostKey` lines that do not name
+  the ML-DSA key files, sshd will never load the unnamed post-quantum
+  key(s) at all, even though they exist. The report says which of
+  ML-DSA-44 + Ed25519 / ML-DSA-87 + P-384 is named and which is
+  missing, and the installer offers to append a `HostKey` line for each
+  missing key only (`/etc/ssh/ssh_host_mldsa44_ed25519_key` and/or
+  `/etc/ssh/ssh_host_mldsa87_p384_key`). Like every other
+  system-modifying prompt in the installer, this one conservatively
+  requires typing `YES` (in all caps); anything else - including just
+  pressing enter - skips the edit and prints the lines to add by hand
+  instead. `-u --full-setup` accepts automatically and `-u` alone
+  declines. sshd reads `sshd_config` only at startup: if you accept the
+  edit while no `sshd`/`ssh` systemd unit is active, the installer says
+  so and hints at restarting an already-running sshd (in the common
+  path the installer restarts the unit later in the run).
+
+Since `ssh-mldsa87-p384` is in the compiled-in default algorithm lists on
+both ends, no `HostKeyAlgorithms` line is needed for it. When it is
+unoffered anyway, the report distinguishes the causes in order:
+the key file does not exist (`ssh-keygen -A` generates it); the key file
+exists but sshd is not loading it, because the effective global
+`HostKey` lines do not name it - there a `HostKeyAlgorithms` change
+would be a no-op, since `HostKeyAlgorithms` cannot make sshd load a key
+file, so the report points at the `HostKey` remedy instead (re-running
+`./setup.sh --ssh-setup` and typing `YES` at the `HostKey`-append prompt
+writes it safely in a managed block; a hand edit must also keep the
+classical keys, because a global `HostKey` line replaces the default
+host key list); the configuration is invalid outright (the fatal
+`HostKey`/`HostKeyAlgorithms` inside a criteria-`Match` block above -
+the report prints the fatal explanation instead of any "something is
+excluding the algorithm" claim); a `Match` block with no explicit
+`HostKeyAlgorithms` line (the installer refuses to append and points at
+a hand edit placed before the first `Match` block); or an explicit
+`HostKeyAlgorithms` line excludes it. For
+the last case the installer does not touch the file (appending would be
+dead text: the first `HostKeyAlgorithms` line wins) and instead prints
+the file and line number it found, along with the exact edit to make -
+the same guidance it prints when a line excludes `ssh-mldsa44-ed25519`,
+which would drop the default post-quantum negotiation entirely. A
+`HostKeyAlgorithms` value follows OpenSSH's real list grammar
+(verified against the deployed sshd): only a leading `-` (remove the
+listed algorithms from the default list), `+` (append them to the
+default list), or `^` (place the listed patterns at the head of the
+default list, default otherwise preserved) is special, and only as the
+first character of the whole value. Any other value is a plain list
+that sshd validates with `sshkey_names_valid2`, so its
+comma-separated tokens must each be a key-type name (or a `*`/`?`
+pattern that matches one): a `-` or `+` token in the middle of a plain
+list is not a list form and makes the whole value invalid. In
+particular, `HostKeyAlgorithms *,-ssh-mldsa87-p384` does NOT enable
+everything - it makes sshd refuse to start entirely (fatal `Bad key
+types '*,-ssh-mldsa87-p384'`, exit 255), and a hand-written value with
+a stray `!` or mid-list `+`/`-` token does the same. A `!`-prefixed
+token vetoes only inside a `-` removal list; anywhere else (plain,
+`+`, or `^` values) sshd rejects the value too (fatal
+`assemble_algorithms: hostkeyalgorithms: invalid argument`, exit
+255). So `HostKeyAlgorithms -*,!ssh-mldsa87-p384` (a removal list)
+keeps `ssh-mldsa87-p384` while removing the other default entries, and
+`HostKeyAlgorithms ^ssh-mldsa87-p384` keeps both ML-DSA algorithms
+offered. The installer's matcher is deliberately lenient with values
+real sshd rejects (it still reports what the value would do if it
+loaded) and always validates any configuration change with
+`/opt/fil/sbin/sshd -t`, which reports the exact fatal error before
+the change is kept - so a bad value can never silently break the
+configuration, but do not hand-write one: sshd will not start while
+the value stands. Note also that a `^` (or plain) list whose patterns
+match no key type at all, e.g. `^ssh-foo`, is rejected outright by the
+same parse-time validation (fatal `Bad key types '^ssh-foo'`, exit
+255).
+
+Every block the installer appends is wrapped in marker lines:
+
+```
+# BEGIN FIL-C OPTFIL MANAGED BLOCK - added by optfil setup.sh <timestamp>
+HostKey /etc/ssh/ssh_host_mldsa44_ed25519_key
+HostKey /etc/ssh/ssh_host_mldsa87_p384_key
+# END FIL-C OPTFIL MANAGED BLOCK
+```
+
+Before the first write of a run, the installer saves a timestamped copy
+of `sshd_config` as `/etc/ssh/sshd_config.fil-c-backup-<timestamp>`, and
+after writing it immediately runs `/opt/fil/sbin/sshd -t`. If the
+modified configuration is rejected, the backup is restored automatically
+and the failure is reported, so a rejected edit never survives the run.
+The installer will not create a second copy of a block it already wrote:
+re-running `./setup.sh --ssh-setup` detects the managed block (or
+equivalent lines) and reports that the setting is already in place. To
+undo an accepted change by hand, delete the whole `BEGIN`/`END` block
+from `sshd_config` (or restore the backup file) and validate with
+`/opt/fil/sbin/sshd -t` before restarting sshd.
+
+After installation you can verify what was actually negotiated by
+connecting with the Fil-C client and looking at the server host key line:
+
+```bash
+/opt/fil/bin/ssh -v localhost 2>&1 | grep 'Server host key'
+```
+
+With the default configuration this reports
+`ssh-mldsa44-ed25519`. To have a client request the larger parameter set
+explicitly, either ask for it once:
+
+```bash
+/opt/fil/bin/ssh -o HostKeyAlgorithms=ssh-mldsa87-p384 localhost
+```
+
+or list it in `ssh_config`, for example
+`HostKeyAlgorithms ssh-mldsa87-p384,ssh-mldsa44-ed25519` (the client's
+order decides what gets negotiated; the server offers both by default).
+
+The same holds for post-quantum *user* keys. A `mldsa44-ed25519` user
+key in `authorized_keys` works out of the box on both ends, and so does
+a `mldsa87-p384` user key: that algorithm is in the default
+`PubkeyAcceptedAlgorithms` list on both the client and the server, so no
+`PubkeyAcceptedAlgorithms` opt-in is needed for it.
 
 ## Switching systemd over to `/opt/fil/sbin/sshd` by hand
 

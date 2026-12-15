@@ -676,6 +676,801 @@ echo
 echo "Checking SSH configuration..."
 echo
 
+# --- Post-quantum host key helpers -------------------------------------------
+#
+# The Fil-C OpenSSH build generates two post-quantum (ML-DSA) host key
+# types when `/opt/fil/bin/ssh-keygen -A` runs:
+#
+#   mldsa44-ed25519  ->  /etc/ssh/ssh_host_mldsa44_ed25519_key{,.pub}
+#   mldsa87-p384     ->  /etc/ssh/ssh_host_mldsa87_p384_key{,.pub}
+#
+# What sshd does with those keys depends on sshd_config:
+#
+#   - With no explicit HostKey directive, sshd loads every standard host
+#     key file, including both ML-DSA pairs. Explicit HostKey lines
+#     REPLACE that default list, so the ML-DSA keys are only loaded when
+#     the directive names them.
+#   - sshd only offers algorithms for keys it actually loaded, filtered
+#     through the (effective) HostKeyAlgorithms option. That option is
+#     first-match-wins, and its default is the same list the client
+#     proposes: ssh-mldsa44-ed25519 is in it (first, in fact), and so is
+#     ssh-mldsa87-p384 (second, right after the ML-DSA-44 entries).
+#     Upstream OpenSSH first shipped ssh-mldsa87-p384 disabled by default
+#     (master commit fc6f2653, "Not yet enabled by default") and enabled
+#     it in the default proposal shortly afterwards (master commit
+#     acb35033, 2026-12-07, after interop success reports from RuSSH and
+#     AsyncSSH); this build matches that current upstream state.
+#
+# Net effect: with the ML-DSA keys present and no sshd_config changes,
+# post-quantum-capable clients negotiate ssh-mldsa44-ed25519 by default
+# and can negotiate ssh-mldsa87-p384 on request without any server-side
+# opt-in.
+#
+# The key path variables use parameter defaults so that the detection
+# logic can also be exercised against a sandbox directory by tests.
+
+PQ_MLDSA44_KEY=${PQ_MLDSA44_KEY:-/etc/ssh/ssh_host_mldsa44_ed25519_key}
+PQ_MLDSA44_PUB=${PQ_MLDSA44_PUB:-/etc/ssh/ssh_host_mldsa44_ed25519_key.pub}
+PQ_MLDSA87_KEY=${PQ_MLDSA87_KEY:-/etc/ssh/ssh_host_mldsa87_p384_key}
+PQ_MLDSA87_PUB=${PQ_MLDSA87_PUB:-/etc/ssh/ssh_host_mldsa87_p384_key.pub}
+
+# Marker lines written around every block this installer appends to
+# sshd_config (see append_filc_managed_block below).
+PQ_BLOCK_BEGIN='# BEGIN FIL-C OPTFIL MANAGED BLOCK'
+PQ_BLOCK_END='# END FIL-C OPTFIL MANAGED BLOCK'
+
+# Post-quantum state. The unknown defaults below are pre-refinement
+# sentinels: every consumer of these variables first checks PQ_CFG_FOUND
+# and reports "not checked" or an explicit unknown caveat (the one
+# genuinely unknowable case: the config file was missing or unreadable,
+# so the scan could not run) instead of printing the raw values. The
+# detection and status functions refine the rest to true/false and
+# yes/no. PQ_CFG_FOUND doubles as "did the post-quantum check run":
+# unknown means it did not, true/false reflect the config file that was
+# seen at the time of the check. compute_pq_status never leaves
+# PQ44_LOADED/PQ87_LOADED/PQ44_OFFERED/PQ87_OFFERED unknown, and it
+# computes OFFERED as "loaded AND enabled by the effective
+# HostKeyAlgorithms value", because an unloaded key cannot be offered.
+PQ_CFG_FOUND=unknown
+PQ_HAS_MATCH=false          # any uncommented Match line (main or included)
+PQ_HAS_HKA=false            # any uncommented (non-managed) HostKeyAlgorithms line
+PQ_HKA_FIRST_FILE=""        # file of the first (unmanaged) HostKeyAlgorithms line
+PQ_HKA_FIRST_LINE=0         # line number of that line
+PQ_HKA_FIRST_VALUE=""       # value of that line
+PQ_MANAGED_HKA_VALUE=""     # first HostKeyAlgorithms value inside a managed block
+PQ_USER_HK_PATHS=""         # HostKey paths outside managed blocks and outside
+                            # Match scope (the lines sshd treats as global)
+PQ_ALL_HK_PATHS=""          # all global HostKey paths (managed + unmanaged,
+                            # Match scope excluded)
+PQ_MATCH_GLOBAL_KEYWORDS=false # a HostKey or HostKeyAlgorithms line was found
+                               # inside Match scope. Real sshd refuses to load
+                               # such a configuration at startup (both keywords
+                               # are SSHCFG_GLOBAL: "Directive 'HostKey' is not
+                               # allowed within a Match block", exit 255), so
+                               # the configuration is invalid and every
+                               # load/offer claim below is only meaningful once
+                               # the offending directive is removed. The first
+                               # offender (in parse order, the one sshd would
+                               # fatal on) is recorded in PQ_MGK_FILE,
+                               # PQ_MGK_LINE, and PQ_MGK_KEYWORD.
+PQ_MGK_FILE=""
+PQ_MGK_LINE=0
+PQ_MGK_KEYWORD=""
+PQ_MANAGED_BLOCK_PRESENT=false # any managed block marker seen in the config
+PQ44_PRESENT=false
+PQ87_PRESENT=false
+PQ44_LOADED=unknown
+PQ87_LOADED=unknown
+PQ44_OFFERED=unknown
+PQ87_OFFERED=unknown
+PQ_WROTE_CONFIG=false       # appended a managed block during this run
+PQ_REVERTED=false           # restored the backup after a failed sshd -t
+PQ_CONFIG_BACKUP=""         # backup taken this run (empty = none)
+
+# Decide whether a HostKeyAlgorithms list value enables a given algorithm.
+# sshd_config(5) accepts four list forms:
+#
+#   "a,b"    the list replaces the compiled-in default
+#   "+a,b"   the listed algorithms are added to the default list
+#   "-a,b"   the listed algorithms are removed from the default list
+#   "^a,b"   the listed patterns are placed at the HEAD of the default
+#            list (the default is otherwise preserved)
+#
+# The +/-/^ forms are only special as the first character of the whole
+# value. The rest of the grammar is stricter than a free pattern list
+# (verified against the deployed /opt/fil/sbin/sshd and servconf.c): a
+# value NOT starting with '-'/'+'/'^' is a plain list that servconf.c's
+# parse_pubkey_algos validates with sshkey_names_valid2, so its
+# comma-separated tokens must each be a key-type name (or a '*'/'?'
+# pattern that matches a key type). A '+' or '-' token in the middle of
+# such a list is not a key name and makes the WHOLE value invalid: sshd
+# fatals with "Bad key types '<value>'" and exit 255 (both
+# "HostKeyAlgorithms *,-ssh-mldsa87-p384" and
+# "ssh-ed25519,+ssh-mldsa87-p384" refuse to load; there is no per-token
+# +/- handling inside a plain list). A value starting with '+' or '^'
+# validates the remainder the same way. The '-' (remove-from-default)
+# form is the exception: it skips the parse-time validation and is
+# assembled by kex_assemble_names' match_filter_denylist, which
+# genuinely accepts '*'/'?' pattern tokens and '!' vetoes.
+#
+# The '^' form is kex_assemble_names' head-of-default case: it builds
+# "listed-patterns,default" (kex_names_cat(list + 1, def)), so the
+# default list survives untouched behind the listed patterns and every
+# default algorithm stays enabled (empirically: with all five host keys
+# loaded, "HostKeyAlgorithms ^ssh-mldsa87-p384" leaves sshd offering
+# ssh-mldsa87-p384 at the head AND ssh-mldsa44-ed25519 from the default
+# part). Enablement-wise it behaves exactly like '+', so it is handled
+# as an add here.
+#
+# A '!' token inside a plain/'+'/'^' value passes servconf.c's
+# parse-time wildcard check (sshkey_names_valid2 accepts a token that
+# negatively matches a key type) but is rejected by kex_assemble_names
+# when assemble_algorithms() assembles the list ("negated matches are
+# not supported there"), so sshd fatals with "assemble_algorithms:
+# hostkeyalgorithms: invalid argument" and exit 255 for those values
+# too. Only the remove form honors '!' vetoes.
+#
+# This approximates sshd's pattern semantics for values sshd accepts:
+# each token is pattern-matched against the algorithm name via case
+# patterns (case patterns are not subject to pathname expansion, so '*'
+# and '?' keep their pattern-list meaning here), and a '!'-prefixed
+# token whose pattern matches vetoes the algorithm (a reading real sshd
+# only implements for the remove form; see above). For the values real
+# sshd rejects (mid-list '+'/'-' tokens, '!' in a plain/'+'/'^' list),
+# the verdicts below are DELIBERATE LENIENCY: hka_value_enables never
+# rejects configuration text, so it still answers for such values (the
+# mid-list '-' read as a dead pattern, the '!' honored as a veto), and
+# any such configuration fails the installer's final "sshd -t" gate
+# with the real fatal quoted above (the managed-block write path then
+# restores the backup). The old exact-token behavior falls out of this:
+# a token like ssh-mldsa44-ed25519-cert does not match the algorithm
+# ssh-mldsa44-ed25519. The verdicts are:
+#
+#   replace: enabled iff a positive pattern matches and no '!' pattern
+#            matches (an all-negation list enables nothing)
+#   add:     enabled iff the algorithm is in the compiled-in default
+#            list (both ML-DSA types are, post acb35033) or a positive
+#            pattern matches without a matching veto; the default part
+#            of the list is untouched, so an appended veto cannot remove
+#            a default entry (the '^' form shares this verdict)
+#   remove:  enabled iff the algorithm is in the compiled-in default
+#            list and the removal list does not pattern-match it
+#            (a removal list can only remove; a vetoed pattern in it
+#            removes nothing, i.e. "-*,!ssh-mldsa87-p384" keeps
+#            ssh-mldsa87-p384 but removes the other default entries)
+#
+# Prints nothing; returns 0 if the algorithm is enabled and non-zero if
+# not. Always call this in a conditional context (under set -e a bare
+# non-zero return would abort the script).
+hka_value_enables() {
+    hka_value=$1
+    hka_alg=$2
+    case "$hka_alg" in
+        ssh-mldsa44-ed25519|ssh-mldsa87-p384) hka_in_default=true ;;
+        *) hka_in_default=false ;;
+    esac
+    case "$hka_value" in
+        -*) hka_mode=remove
+            hka_list=${hka_value#-} ;;
+        +*|^*) hka_mode=add
+            hka_list=${hka_value#[+^]} ;;
+        *) hka_mode=replace
+            hka_list=$hka_value ;;
+    esac
+    # Split the pattern list into tokens with globbing disabled: a token
+    # like '*' must stay a pattern, not expand against the working
+    # directory. Restore the caller's glob state afterwards (the POSIX
+    # save/restore idiom - only leave globbing off if the caller already
+    # had it off).
+    case $- in
+        *f*) hka_glob_was_off=true ;;
+        *) hka_glob_was_off=false ;;
+    esac
+    set -f
+    hka_saved_ifs=$IFS
+    IFS=,
+    set -- $hka_list
+    IFS=$hka_saved_ifs
+    if [ "$hka_glob_was_off" = false ]; then
+        set +f
+    fi
+    # Match each token as an sshd pattern-list item: an unquoted token
+    # in a case pattern keeps its '*'/'?' meaning, and '!' makes the
+    # token a veto instead of a positive pattern.
+    hka_member=false
+    hka_vetoed=false
+    for hka_token in "$@"; do
+        case "$hka_token" in
+            '!'*)
+                # The unquoted expansion is the point: the token is an
+                # sshd pattern ('*'/'?' must glob), not a literal.
+                # shellcheck disable=SC2254
+                case "$hka_alg" in
+                    ${hka_token#'!'}) hka_vetoed=true ;;
+                esac
+                ;;
+            *)
+                # shellcheck disable=SC2254
+                case "$hka_alg" in
+                    $hka_token) hka_member=true ;;
+                esac
+                ;;
+        esac
+    done
+    case "$hka_mode" in
+        replace) [ "$hka_member" = true ] && [ "$hka_vetoed" = false ] ;;
+        add)     { [ "$hka_member" = true ] && [ "$hka_vetoed" = false ]; } \
+                     || [ "$hka_in_default" = true ] ;;
+        remove)  [ "$hka_in_default" = true ] \
+                     && { [ "$hka_member" = false ] || [ "$hka_vetoed" = true ]; } ;;
+    esac
+}
+
+# Report whether a HostKeyAlgorithms value is written in a grammar that
+# real sshd rejects, i.e. whether the verdicts hka_value_enables gives
+# for it are the deliberate-leniency reading rather than behavior a
+# loaded sshd would exhibit. True when the value is NOT in the remove
+# ('-') form and its token list contains a '!' token anywhere, or a
+# token other than the first one starting with '+' or '-'. Real sshd
+# fatals on such values (exit 255): "Bad key types '<value>'" for the
+# mid-list '+'/'-' tokens and "assemble_algorithms: hostkeyalgorithms:
+# invalid argument" for a '!' token - see the hka_value_enables header
+# comment. The remove form is never suspicious: that form genuinely
+# accepts pattern tokens and '!' vetoes (match_filter_denylist). Prints
+# nothing; returns 0 if the value is suspicious and non-zero if not.
+# Always call this in a conditional context (see hka_value_enables).
+hka_value_suspicious() {
+    hka_susp_value=$1
+    case "$hka_susp_value" in
+        -*) return 1 ;;
+        +*|^*) hka_susp_list=${hka_susp_value#[+^]} ;;
+        *) hka_susp_list=$hka_susp_value ;;
+    esac
+    # Split the token list the same way hka_value_enables does, with
+    # globbing disabled so a token like '*' stays a pattern.
+    case $- in
+        *f*) hka_susp_glob_was_off=true ;;
+        *) hka_susp_glob_was_off=false ;;
+    esac
+    set -f
+    hka_susp_saved_ifs=$IFS
+    IFS=,
+    # Intentional unquoted IFS=, split, exactly as in hka_value_enables
+    # above.
+    # shellcheck disable=SC2086
+    set -- $hka_susp_list
+    IFS=$hka_susp_saved_ifs
+    if [ "$hka_susp_glob_was_off" = false ]; then
+        set +f
+    fi
+    hka_susp_index=0
+    for hka_susp_token in "$@"; do
+        hka_susp_index=$((hka_susp_index + 1))
+        case "$hka_susp_token" in
+            '!'*)
+                # A '!' veto is only real grammar inside a removal list.
+                return 0 ;;
+            +*|'-'*)
+                # A '+'/'-' token is a list form only as the first
+                # character of the whole value (stripped above);
+                # anywhere else it makes the whole value invalid.
+                if [ "$hka_susp_index" -gt 1 ]; then
+                    return 0
+                fi ;;
+        esac
+    done
+    return 1
+}
+
+# Print an example edit that adds algorithm $2 to an existing
+# HostKeyAlgorithms value $1 (the first-match line sshd honors). Removal
+# lists cannot be extended, so they get a different suggestion.
+pq_print_hka_suggestion() {
+    pq_existing_value=$1
+    pq_new_alg=$2
+    case "$pq_existing_value" in
+        -*)
+            echo "    HostKeyAlgorithms <explicit list that includes $pq_new_alg>"
+            echo "    (the current value is a removal list, which cannot be extended;"
+            echo "    rewrite it as an explicit list that includes $pq_new_alg - see"
+            echo "    sshd_config(5) for the +/- list syntax)"
+            ;;
+        *)
+            echo "    HostKeyAlgorithms ${pq_existing_value},${pq_new_alg}"
+            ;;
+    esac
+}
+
+# Scan one sshd_config file line by line for the directives that matter
+# to the post-quantum host keys. $1 is the file to scan; $2 ("true"/
+# "false") controls whether Include directives are followed (one level
+# only - files found through an Include are not scanned for their own
+# Includes). $3 ("true"/"false", default "false") is the Match-scope
+# state the scan starts in: a nested scan reached through an Include
+# inherits the Match scope of the Include directive. Results accumulate
+# in the PQ_* detection variables. Lines between the Fil-C managed block
+# markers count as managed.
+#
+# Match scope follows the load-time semantics of real sshd (servconf.c),
+# which is what decides whether the ML-DSA host keys load:
+#
+#   - A Match line whose single criterion is "all" (case-insensitive,
+#     alone - match_cfg_line returns 1 for it and rejects "all" combined
+#     with other criteria) closes conditional scope: at the startup parse
+#     that decides host-key loading, active starts at 1 and "Match all"
+#     keeps it there, so the lines after it are global. It is the
+#     canonical idiom for ending a conditional section. Any other
+#     criteria opens conditional scope; a bare "Match" (which real sshd
+#     rejects outright) is treated as conditional too, conservatively.
+#
+#   - HostKey and HostKeyAlgorithms are SSHCFG_GLOBAL keywords: real sshd
+#     REFUSES to load a configuration that sets either inside a Match
+#     block, exiting 255 with "Directive 'HostKey' is not allowed within
+#     a Match block" (process_server_config_line_depth fatals when
+#     *activep == 0 at the startup parse; verified with the vendored
+#     Fil-C OpenSSH binary). Such lines are therefore neither global
+#     settings nor effective conditional ones: they are excluded from
+#     every global detection here and the whole configuration is flagged
+#     invalid via PQ_MATCH_GLOBAL_KEYWORDS, with the first offending
+#     directive (the one sshd would fatal on, in parse order) recorded
+#     in PQ_MGK_FILE/PQ_MGK_LINE/PQ_MGK_KEYWORD - quoting the keyword as
+#     written, exactly like the real fatal message does.
+#
+#   - Includes: real servconf.c saves the containing file's Match state
+#     around each included file ("Don't let included files clobber the
+#     containing file's Match state": oactive = *activep before the
+#     parse, *activep = oactive after it) and parses the included file
+#     through that same active pointer, so the included contents INHERIT
+#     the scope at the Include point and the enclosing file continues
+#     with exactly the scope it had before the Include. This scan does
+#     the same: the nested scan is passed the current pq_in_match, and
+#     the saved value is restored after the recursion - a Match line
+#     inside an included file never leaks out into the containing file's
+#     scan, and the enclosing scope does not leak in after the include's
+#     own Match handling. This kills the classic sshd_config.d drop-in
+#     false alarm: a drop-in whose only Match line is "Match User bob"
+#     leaves the rest of the main file global, so HostKey lines after
+#     the Include are global and the ML-DSA keys load.
+#
+#   - A scan that starts inside Match scope (an Include reached from a
+#     Match block) never leaves it: servconf.c parses such an include
+#     with SSHCFG_NEVERMATCH, under which *every* Match line - including
+#     "Match all" - leaves active at 0 for the rest of that file
+#     (empirically: "Match all" followed by HostKey inside a
+#     Match-scoped include is fatal, not global). pq_nevermatch below is
+#     derived from the scope the scan starts in, which also makes every
+#     include reached from within such a scan nevermatch, matching the
+#     oactive recomputation in servconf.c.
+#
+# The managed-block state is deliberately different: it is saved and
+# restored around the Include recursion and a nested scan starts
+# managed-fresh, because managed markers are a Fil-C installer convention
+# that only ever appear appended at the end of the main file in
+# Match-free configurations, so an included file never legitimately
+# opens or continues one. PQ_HAS_MATCH is still set for any Match line
+# (main or included), so the edit-refusal behavior is unaffected.
+#
+# Globbing discipline: the main per-line tokenization (`set --
+# $pq_trimmed`) must not pathname-expand directive arguments - a HostKey
+# value containing '*' stays a literal path, like sshd's non-globbing
+# HostKey handling - so globbing is disabled for the whole scan, saved
+# and restored at the boundaries like hka_value_enables does, and
+# re-enabled ONLY around the include-pattern iteration, where pathname
+# expansion is load-bearing (sshd globs Include patterns).
+pq_scan_file() {
+    pq_file=$1
+    pq_allow_includes=$2
+    pq_in_managed=false
+    # Include save/restore model: inherit the caller's Match scope (the
+    # top-level scan from detect_sshd_config_pq passes no third argument
+    # and starts outside Match scope). See the header comment.
+    pq_in_match=${3:-false}
+    # A scan entered inside Match scope is a servconf.c SSHCFG_NEVERMATCH
+    # parse: no Match line inside it, not even "Match all", can restore
+    # global scope for the rest of this file.
+    if [ "$pq_in_match" = true ]; then
+        pq_nevermatch=true
+    else
+        pq_nevermatch=false
+    fi
+    # Globbing off for the main tokenization, restored at exit (the POSIX
+    # save/restore idiom - only left off if the caller already had it
+    # off). pq_glob_was_off is saved and restored around the Include
+    # recursion like the other per-file state, because the nested scan
+    # sets it for its own restore.
+    case $- in
+        *f*) pq_glob_was_off=true ;;
+        *) pq_glob_was_off=false ;;
+    esac
+    set -f
+    pq_line_no=0
+    while IFS= read -r pq_line || [ -n "$pq_line" ]; do
+        pq_line_no=$((pq_line_no + 1))
+        # Strip leading whitespace; sshd_config keywords may be indented.
+        pq_trimmed=${pq_line#"${pq_line%%[![:space:]]*}"}
+        case "$pq_trimmed" in
+            ''|'#'*)
+                # Blank or comment line - but watch for the managed block
+                # markers, which are themselves comments.
+                case "$pq_trimmed" in
+                    "$PQ_BLOCK_BEGIN"*)
+                        pq_in_managed=true
+                        PQ_MANAGED_BLOCK_PRESENT=true
+                        ;;
+                    "$PQ_BLOCK_END"*)
+                        pq_in_managed=false
+                        ;;
+                esac
+                continue
+                ;;
+        esac
+        # Split the line into words. sshd_config also accepts a
+        # Keyword=value spelling, so peel that off first when present.
+        # Globbing is off here: a token like '*' must stay a literal
+        # directive argument, not expand against the working directory.
+        set -- $pq_trimmed
+        if [ $# -eq 0 ]; then
+            continue
+        fi
+        pq_eq_value_set=false
+        case "$1" in
+            *=*)
+                pq_keyword=${1%%=*}
+                pq_value=${1#*=}
+                if [ -n "$pq_value" ]; then
+                    pq_eq_value_set=true
+                elif [ $# -ge 2 ]; then
+                    pq_value=$2
+                fi
+                ;;
+            *)
+                pq_keyword=$1
+                if [ $# -ge 2 ]; then
+                    pq_value=$2
+                else
+                    pq_value=""
+                fi
+                ;;
+        esac
+        # Remember the keyword as written: sshd's Match-block fatal
+        # quotes the spelling from the configuration file.
+        case "$1" in
+            *=*) pq_keyword_raw=${1%%=*} ;;
+            *) pq_keyword_raw=$1 ;;
+        esac
+        pq_keyword=$(printf '%s\n' "$pq_keyword" | tr '[:upper:]' '[:lower:]')
+        case "$pq_keyword" in
+            hostkey)
+                # HostKey is an SSHCFG_GLOBAL keyword: inside Match scope
+                # real sshd refuses to load the configuration at all
+                # ("Directive 'HostKey' is not allowed within a Match
+                # block"). Flag the configuration invalid and keep the
+                # line out of every global detection: it is neither a
+                # global setting nor an effective conditional one.
+                if [ "$pq_in_match" = true ]; then
+                    PQ_MATCH_GLOBAL_KEYWORDS=true
+                    if [ -z "$PQ_MGK_FILE" ]; then
+                        PQ_MGK_FILE=$pq_file
+                        PQ_MGK_LINE=$pq_line_no
+                        PQ_MGK_KEYWORD=$pq_keyword_raw
+                    fi
+                elif [ -n "$pq_value" ]; then
+                    PQ_ALL_HK_PATHS="$PQ_ALL_HK_PATHS $pq_value"
+                    if [ "$pq_in_managed" = false ]; then
+                        PQ_USER_HK_PATHS="$PQ_USER_HK_PATHS $pq_value"
+                    fi
+                fi
+                ;;
+            hostkeyalgorithms)
+                # Same Match-block rule as for HostKey above: real sshd
+                # exits 255 with "Directive 'HostKeyAlgorithms' is not
+                # allowed within a Match block".
+                if [ "$pq_in_match" = true ]; then
+                    PQ_MATCH_GLOBAL_KEYWORDS=true
+                    if [ -z "$PQ_MGK_FILE" ]; then
+                        PQ_MGK_FILE=$pq_file
+                        PQ_MGK_LINE=$pq_line_no
+                        PQ_MGK_KEYWORD=$pq_keyword_raw
+                    fi
+                elif [ -n "$pq_value" ]; then
+                    if [ "$pq_in_managed" = true ]; then
+                        if [ -z "$PQ_MANAGED_HKA_VALUE" ]; then
+                            PQ_MANAGED_HKA_VALUE=$pq_value
+                        fi
+                    elif [ "$PQ_HAS_HKA" = false ]; then
+                        PQ_HAS_HKA=true
+                        PQ_HKA_FIRST_FILE=$pq_file
+                        PQ_HKA_FIRST_LINE=$pq_line_no
+                        PQ_HKA_FIRST_VALUE=$pq_value
+                    fi
+                fi
+                ;;
+            match)
+                PQ_HAS_MATCH=true
+                # Collect the criteria tokens: everything after the
+                # keyword, with comment tokens ending the list (sshd
+                # splits Match criteria with terminate-on-comment). The
+                # Keyword=value spelling supplies the first criterion
+                # inline; any value copied from $2 stays a plain token.
+                if [ "$pq_eq_value_set" = true ]; then
+                    shift
+                    set -- "$pq_value" "$@"
+                else
+                    shift
+                fi
+                pq_match_all=true
+                pq_saw_crit=false
+                for pq_crit_tok in "$@"; do
+                    case "$pq_crit_tok" in
+                        '#'*) continue ;;
+                    esac
+                    pq_saw_crit=true
+                    pq_crit_lc=$(printf '%s\n' "$pq_crit_tok" \
+                        | tr '[:upper:]' '[:lower:]')
+                    if [ "$pq_crit_lc" != "all" ]; then
+                        pq_match_all=false
+                    fi
+                done
+                if [ "$pq_saw_crit" = false ]; then
+                    # A bare "Match" line - real sshd rejects it
+                    # outright; treat it as conditional scope
+                    # (conservative).
+                    pq_match_all=false
+                fi
+                if [ "$pq_nevermatch" = true ]; then
+                    # SSHCFG_NEVERMATCH parse: no Match line, not even
+                    # "Match all", restores global scope in this file.
+                    pq_in_match=true
+                elif [ "$pq_match_all" = true ]; then
+                    # "Match all" closes conditional scope - the
+                    # canonical idiom for ending a Match section.
+                    pq_in_match=false
+                else
+                    # Any other criteria opens conditional scope.
+                    pq_in_match=true
+                fi
+                ;;
+            include)
+                if [ "$pq_allow_includes" = true ]; then
+                    # Follow the Include at this point, one level deep.
+                    # Relative patterns are relative to /etc/ssh, the
+                    # directory of the main configuration file. The
+                    # Keyword=value spelling supplies the first pattern
+                    # inline; the remaining tokens (if any) follow.
+                    pq_inc_patterns=""
+                    if [ "$pq_eq_value_set" = true ]; then
+                        pq_inc_patterns=$pq_value
+                    fi
+                    if [ $# -ge 2 ]; then
+                        shift
+                        for pq_inc_tok in "$@"; do
+                            case "$pq_inc_tok" in
+                                '#'*) continue ;;
+                            esac
+                            if [ -n "$pq_inc_patterns" ]; then
+                                pq_inc_patterns="$pq_inc_patterns $pq_inc_tok"
+                            else
+                                pq_inc_patterns=$pq_inc_tok
+                            fi
+                        done
+                    fi
+                    if [ -n "$pq_inc_patterns" ]; then
+                        # Pathname expansion is load-bearing exactly
+                        # here (sshd globs Include patterns), so it is
+                        # re-enabled for this iteration and switched
+                        # back off afterwards.
+                        set +f
+                        for pq_inc_pattern in $pq_inc_patterns; do
+                            case "$pq_inc_pattern" in
+                                /*) ;;
+                                *) pq_inc_pattern="/etc/ssh/$pq_inc_pattern" ;;
+                            esac
+                            for pq_inc_file in $pq_inc_pattern; do
+                                if [ -f "$pq_inc_file" ] \
+                                       && [ -r "$pq_inc_file" ]; then
+                                    # The nested scan overwrites this
+                                    # function's scan state, so save and
+                                    # restore the per-file state around
+                                    # the call. Managed-block state is
+                                    # saved and restored, and the nested
+                                    # scan starts managed-fresh (see the
+                                    # header comment). Match scope is
+                                    # saved and restored too, following
+                                    # servconf.c: the nested scan is
+                                    # passed the CURRENT pq_in_match (its
+                                    # contents inherit the scope at the
+                                    # Include point), and the saved value
+                                    # is restored afterwards so a Match
+                                    # line inside the included file never
+                                    # leaks out into the containing
+                                    # file's scan and the enclosing scope
+                                    # does not leak in after the
+                                    # include's own Match handling.
+                                    pq_saved_file=$pq_file
+                                    pq_saved_allow=$pq_allow_includes
+                                    pq_saved_line=$pq_line_no
+                                    pq_saved_managed=$pq_in_managed
+                                    pq_saved_match=$pq_in_match
+                                    pq_saved_glob=$pq_glob_was_off
+                                    pq_scan_file "$pq_inc_file" false \
+                                        "$pq_in_match"
+                                    pq_file=$pq_saved_file
+                                    pq_allow_includes=$pq_saved_allow
+                                    pq_line_no=$pq_saved_line
+                                    pq_in_managed=$pq_saved_managed
+                                    pq_in_match=$pq_saved_match
+                                    pq_glob_was_off=$pq_saved_glob
+                                fi
+                            done
+                        done
+                        set -f
+                    fi
+                fi
+                ;;
+        esac
+    done < "$pq_file"
+    # Restore the caller's glob state (only left off if the caller
+    # already had it off).
+    if [ "$pq_glob_was_off" = false ]; then
+        set +f
+    fi
+    return 0
+}
+
+# Re-derive all post-quantum detection state from /etc/ssh/sshd_config
+# (or the file named by $1) plus one level of Include'd files. Safe to
+# call repeatedly; each call re-reads the files, so call it again after
+# anything that may have changed them.
+detect_sshd_config_pq() {
+    PQ_CFG_FOUND=false
+    PQ_HAS_MATCH=false
+    PQ_HAS_HKA=false
+    PQ_HKA_FIRST_FILE=""
+    PQ_HKA_FIRST_LINE=0
+    PQ_HKA_FIRST_VALUE=""
+    PQ_MANAGED_HKA_VALUE=""
+    PQ_USER_HK_PATHS=""
+    PQ_ALL_HK_PATHS=""
+    PQ_MANAGED_BLOCK_PRESENT=false
+    PQ_MATCH_GLOBAL_KEYWORDS=false
+    PQ_MGK_FILE=""
+    PQ_MGK_LINE=0
+    PQ_MGK_KEYWORD=""
+    if [ ! -f "${1:-/etc/ssh/sshd_config}" ] \
+           || [ ! -r "${1:-/etc/ssh/sshd_config}" ]; then
+        return 0
+    fi
+    PQ_CFG_FOUND=true
+    pq_scan_file "${1:-/etc/ssh/sshd_config}" true
+    return 0
+}
+
+# Compute the effective post-quantum status from the detection state (see
+# detect_sshd_config_pq) and the host key files on disk. Sets the
+# PQ44_*/PQ87_* reporting variables.
+#
+# When PQ_MATCH_GLOBAL_KEYWORDS is true the configuration is invalid -
+# real sshd refuses to load it at startup - and the PQ44_*/PQ87_* values
+# computed here describe what the remaining (global) directives would do
+# once the offending Match-scoped HostKey/HostKeyAlgorithms directives
+# are removed or relocated. The reporting layers print the fatal warning
+# and suppress the PQ-specific advice while the flag is set, so nothing
+# here needs re-deriving.
+compute_pq_status() {
+    if [ -f "$PQ_MLDSA44_KEY" ] && [ -f "$PQ_MLDSA44_PUB" ]; then
+        PQ44_PRESENT=true
+    else
+        PQ44_PRESENT=false
+    fi
+    if [ -f "$PQ_MLDSA87_KEY" ] && [ -f "$PQ_MLDSA87_PUB" ]; then
+        PQ87_PRESENT=true
+    else
+        PQ87_PRESENT=false
+    fi
+
+    pq44_named=false
+    case "$PQ_ALL_HK_PATHS" in
+        *" $PQ_MLDSA44_KEY"*) pq44_named=true ;;
+    esac
+    pq87_named=false
+    case "$PQ_ALL_HK_PATHS" in
+        *" $PQ_MLDSA87_KEY"*) pq87_named=true ;;
+    esac
+
+    # With no HostKey directive at all, sshd loads every standard host
+    # key file, including both ML-DSA pairs.
+    if [ "$PQ44_PRESENT" = true ]; then
+        if [ -z "$PQ_ALL_HK_PATHS" ] || [ "$pq44_named" = true ]; then
+            PQ44_LOADED=yes
+        else
+            PQ44_LOADED=no
+        fi
+    else
+        PQ44_LOADED=no
+    fi
+    if [ "$PQ87_PRESENT" = true ]; then
+        if [ -z "$PQ_ALL_HK_PATHS" ] || [ "$pq87_named" = true ]; then
+            PQ87_LOADED=yes
+        else
+            PQ87_LOADED=no
+        fi
+    else
+        PQ87_LOADED=no
+    fi
+
+    # The effective HostKeyAlgorithms value: sshd_config is
+    # first-match-wins and Include processing happens where the Include
+    # directive appears, so the first (unmanaged) HostKeyAlgorithms line
+    # wins; a managed block line only matters when no other line set the
+    # option.
+    if [ "$PQ_HAS_HKA" = true ]; then
+        pq_effective_hka=$PQ_HKA_FIRST_VALUE
+    elif [ -n "$PQ_MANAGED_HKA_VALUE" ]; then
+        pq_effective_hka=$PQ_MANAGED_HKA_VALUE
+    else
+        pq_effective_hka=""
+    fi
+
+    if [ "$PQ44_LOADED" = yes ]; then
+        if [ -z "$pq_effective_hka" ] \
+               || hka_value_enables "$pq_effective_hka" ssh-mldsa44-ed25519; then
+            PQ44_OFFERED=yes
+        else
+            PQ44_OFFERED=no
+        fi
+    else
+        PQ44_OFFERED=no
+    fi
+    if [ "$PQ87_LOADED" = yes ]; then
+        if [ -z "$pq_effective_hka" ] \
+               || hka_value_enables "$pq_effective_hka" ssh-mldsa87-p384; then
+            PQ87_OFFERED=yes
+        else
+            PQ87_OFFERED=no
+        fi
+    else
+        PQ87_OFFERED=no
+    fi
+    return 0
+}
+
+# Append a Fil-C managed block to /etc/ssh/sshd_config. $1 is a short
+# description for the messages; the remaining arguments are the directive
+# lines to write. A timestamped backup of sshd_config is taken before the
+# first write of this run (at most one backup per run). Returns 0 if the
+# block was written. The caller is responsible for validating the result
+# with `sshd -t` and restoring PQ_CONFIG_BACKUP if validation fails.
+append_filc_managed_block() {
+    pq_block_desc=$1
+    shift
+    if [ -z "$PQ_CONFIG_BACKUP" ]; then
+        PQ_CONFIG_BACKUP="/etc/ssh/sshd_config.fil-c-backup-$(date +%Y%m%d-%H%M%S)"
+        if ! cp -p /etc/ssh/sshd_config "$PQ_CONFIG_BACKUP"; then
+            echo "WARNING: Could not create the backup copy $PQ_CONFIG_BACKUP -"
+            echo "leaving /etc/ssh/sshd_config unmodified."
+            PQ_CONFIG_BACKUP=""
+            return 1
+        fi
+        echo "Backed up /etc/ssh/sshd_config to $PQ_CONFIG_BACKUP"
+    fi
+    {
+        printf '%s\n' \
+            "$PQ_BLOCK_BEGIN - added by optfil setup.sh $(date '+%Y-%m-%d %H:%M:%S')"
+        for pq_block_line in "$@"; do
+            printf '%s\n' "$pq_block_line"
+        done
+        printf '%s\n' "$PQ_BLOCK_END"
+    } >> /etc/ssh/sshd_config || {
+        echo "WARNING: Failed to append the managed block to /etc/ssh/sshd_config."
+        return 1
+    }
+    PQ_WROTE_CONFIG=true
+    echo "Appended the managed block ($pq_block_desc) to /etc/ssh/sshd_config:"
+    tail -n $((2 + $#)) /etc/ssh/sshd_config | sed 's/^/    /'
+    return 0
+}
+# --- End post-quantum host key helpers ---------------------------------------
+
 # Phase 1: Detection
 # ==================
 
@@ -770,6 +1565,17 @@ else
             fi
         fi
     done
+
+    # Phase 1b: Post-quantum host key detection
+    # ==========================================
+    #
+    # Parse sshd_config (plus one level of Include'd files) for the
+    # directives that determine how sshd handles the post-quantum (ML-DSA)
+    # host keys. Phase 4 below re-runs the detection after the action
+    # section, since that section may copy a fresh sshd_config into place
+    # or generate missing keys; detecting here as well keeps the state
+    # available even if the setup below is declined.
+    detect_sshd_config_pq
 
     # Phase 2: Reporting and Prompting
     # =================================
@@ -969,6 +1775,424 @@ else
             echo "Skipping SSH setup."
             echo "You can re-run SSH setup later with: ./setup.sh --ssh-setup"
             SSHD_SSH_OK=false
+        fi
+    fi
+
+    # Phase 4: Post-quantum (ML-DSA) host key configuration
+    # =======================================================
+    #
+    # The ML-DSA host key files were ensured above (they are part of the
+    # standard `ssh-keygen -A` set). What sshd does with them depends on
+    # sshd_config, so re-run the detection - the action section above may
+    # have copied a fresh sshd_config into place - and report the
+    # effective post-quantum status. This runs regardless of whether the
+    # setup above was accepted, because the two situations it handles are
+    # pure sshd_config concerns:
+    #
+    #   1. Explicit HostKey lines that do not name the ML-DSA key files:
+    #      sshd never loads the post-quantum keys at all. Offer to append
+    #      the two HostKey lines in a managed block - conservatively,
+    #      like every other system-modifying prompt in this installer:
+    #      the interactive prompt requires typing YES in all caps, so
+    #      doing nothing is the default (without the lines, post-quantum
+    #      host keys cannot work, but editing someone's sshd_config on a
+    #      hunch is worse than making them ask for it).
+    #   2. An explicit HostKeyAlgorithms line that does not enable
+    #      ssh-mldsa87-p384: the algorithm is in the default proposal
+    #      lists on both ends now, so only such a line can disable it;
+    #      report the exact hand edit instead of touching the file.
+    #
+    # Every edit is written as a managed block appended to sshd_config,
+    # preceded by a timestamped backup of the file, and validated with
+    # `sshd -t`; a failed validation restores the backup.
+
+    detect_sshd_config_pq
+    compute_pq_status
+
+    echo
+    echo "Checking post-quantum (ML-DSA) host key support..."
+    echo
+    echo "Post-quantum host key status:"
+    if [ "$PQ_CFG_FOUND" = true ]; then
+        if [ "$PQ44_PRESENT" = true ]; then
+            echo "  - ML-DSA-44 + Ed25519 host key present: $PQ_MLDSA44_KEY"
+        else
+            echo "  - ML-DSA-44 + Ed25519 host key: MISSING ($PQ_MLDSA44_KEY)"
+        fi
+        if [ "$PQ87_PRESENT" = true ]; then
+            echo "  - ML-DSA-87 + P-384 host key present: $PQ_MLDSA87_KEY"
+        else
+            echo "  - ML-DSA-87 + P-384 host key: MISSING ($PQ_MLDSA87_KEY)"
+        fi
+        echo "  - sshd loads the ML-DSA-44 + Ed25519 key: $PQ44_LOADED"
+        echo "  - sshd loads the ML-DSA-87 + P-384 key: $PQ87_LOADED"
+        echo "  - PQ-capable clients negotiate ssh-mldsa44-ed25519 by default: $PQ44_OFFERED"
+        echo "  - ssh-mldsa87-p384 offered by default: $PQ87_OFFERED"
+        if [ "$PQ44_PRESENT" = false ] || [ "$PQ87_PRESENT" = false ]; then
+            echo "  - Missing post-quantum host keys can be generated with:"
+            echo "      /opt/fil/bin/ssh-keygen -A"
+        fi
+        if [ "$PQ_MANAGED_BLOCK_PRESENT" = true ]; then
+            echo "  - sshd_config contains Fil-C managed block(s) appended by a previous"
+            echo "    run of this installer (delimited by '$PQ_BLOCK_BEGIN' /"
+            echo "    '$PQ_BLOCK_END' comment markers)"
+        fi
+        if [ "$PQ_MATCH_GLOBAL_KEYWORDS" = true ]; then
+            echo "  - FATAL: sshd will refuse to load this configuration at startup: a"
+            echo "    HostKey or HostKeyAlgorithms directive inside a Match block is not"
+            echo "    allowed, and sshd exits with \"Directive '$PQ_MGK_KEYWORD' is not"
+            echo "    allowed within a Match block\" (first at $PQ_MGK_FILE line"
+            echo "    $PQ_MGK_LINE). sshd will not start at all until that directive is"
+            echo "    removed or moved into the global (pre-Match) part of the file;"
+            echo "    until then, the load and offer status above only describes what"
+            echo "    the remaining global directives would do."
+        fi
+    else
+        echo "  - /etc/ssh/sshd_config does not exist, so the post-quantum host key"
+        echo "    algorithm configuration could not be checked. sshd will not start"
+        echo "    until a configuration file exists; once one does, re-run:"
+        echo "      ./setup.sh --ssh-setup"
+    fi
+    echo "  After installation, verify the negotiated host key with:"
+    echo "    /opt/fil/bin/ssh -v localhost 2>&1 | grep 'Server host key'"
+
+    # Case 1: explicit HostKey lines that would hide the ML-DSA keys.
+    if [ "$PQ_CFG_FOUND" = true ] && [ "$PQ44_PRESENT" = true ] \
+           && [ "$PQ87_PRESENT" = true ] && [ -n "$PQ_USER_HK_PATHS" ] \
+           && [ "$PQ_MATCH_GLOBAL_KEYWORDS" = false ]; then
+        pq44_named=false
+        case "$PQ_ALL_HK_PATHS" in
+            *" $PQ_MLDSA44_KEY"*) pq44_named=true ;;
+        esac
+        pq87_named=false
+        case "$PQ_ALL_HK_PATHS" in
+            *" $PQ_MLDSA87_KEY"*) pq87_named=true ;;
+        esac
+        if [ "$pq44_named" = false ] || [ "$pq87_named" = false ]; then
+            # Which of the two post-quantum keys is missing? Report and
+            # act on the missing one(s) only: Case 1 fires on the unnamed
+            # key(s), so claiming that "none of them name" the ML-DSA
+            # keys would be false when exactly one of the two is named.
+            if [ "$pq44_named" = false ] && [ "$pq87_named" = false ]; then
+                echo
+                echo "Your sshd_config sets explicit HostKey lines, but none of them name the"
+                echo "post-quantum (ML-DSA) host keys (neither ML-DSA-44 + Ed25519 nor"
+                echo "ML-DSA-87 + P-384). HostKey lines replace the default key"
+                echo "list, so with the current configuration sshd will never load or offer"
+                echo "the post-quantum host keys even though they exist in /etc/ssh."
+            elif [ "$pq44_named" = false ]; then
+                echo
+                echo "Your sshd_config sets explicit HostKey lines that name the ML-DSA-87 +"
+                echo "P-384 post-quantum host key, but not the ML-DSA-44 + Ed25519 one"
+                echo "($PQ_MLDSA44_KEY). HostKey lines replace the default key list, so"
+                echo "with the current configuration sshd will never load or offer the"
+                echo "ML-DSA-44 + Ed25519 key even though it exists in /etc/ssh."
+            else
+                echo
+                echo "Your sshd_config sets explicit HostKey lines that name the ML-DSA-44 +"
+                echo "Ed25519 post-quantum host key, but not the ML-DSA-87 + P-384 one"
+                echo "($PQ_MLDSA87_KEY). HostKey lines replace the default key list, so"
+                echo "with the current configuration sshd will never load or offer the"
+                echo "ML-DSA-87 + P-384 key even though it exists in /etc/ssh."
+            fi
+            echo
+            if [ "$PQ_HAS_MATCH" = true ]; then
+                echo "WARNING: sshd_config (or a file it includes) contains a Match block,"
+                echo "so the installer will NOT edit it - lines appended at the end of the"
+                echo "file would become conditional on that Match block. To fix this by"
+                echo "hand, add the following lines BEFORE the first Match block:"
+                if [ "$pq44_named" = false ]; then
+                    echo "    HostKey $PQ_MLDSA44_KEY"
+                fi
+                if [ "$pq87_named" = false ]; then
+                    echo "    HostKey $PQ_MLDSA87_KEY"
+                fi
+            elif [ ! -w /etc/ssh/sshd_config ]; then
+                echo "WARNING: /etc/ssh/sshd_config is not writable, so the installer will"
+                echo "NOT edit it. To fix this by hand, add the following lines to it:"
+                if [ "$pq44_named" = false ]; then
+                    echo "    HostKey $PQ_MLDSA44_KEY"
+                fi
+                if [ "$pq87_named" = false ]; then
+                    echo "    HostKey $PQ_MLDSA87_KEY"
+                fi
+            else
+                echo "The installer can append the following lines (in a managed block) to"
+                echo "/etc/ssh/sshd_config, after taking a timestamped backup of the file:"
+                if [ "$pq44_named" = false ]; then
+                    echo "    HostKey $PQ_MLDSA44_KEY"
+                fi
+                if [ "$pq87_named" = false ]; then
+                    echo "    HostKey $PQ_MLDSA87_KEY"
+                fi
+                echo
+                echo "The managed block is appended at the end of the file and is delimited"
+                echo "by '$PQ_BLOCK_BEGIN' / '$PQ_BLOCK_END' comment markers. The modified"
+                echo "configuration is validated with 'sshd -t'; if validation fails, the"
+                echo "pre-change file is restored from the backup."
+                echo
+                echo "To undo this later by hand, delete the managed block from the end of"
+                echo "/etc/ssh/sshd_config (or copy the timestamped backup file,"
+                echo "/etc/ssh/sshd_config.fil-c-backup-<timestamp>, back over sshd_config)."
+                echo
+                if [ "$UNATTENDED" = false ]; then
+                    echo "Type YES (in all caps) to append the post-quantum HostKey lines to"
+                    echo "sshd_config, or anything else to skip."
+                    read -r pq_response
+                    if [ "$pq_response" = "YES" ]; then
+                        pq_append_hostkey=true
+                    else
+                        pq_append_hostkey=false
+                    fi
+                elif [ "$FULL_SETUP" = true ]; then
+                    pq_append_hostkey=true
+                    echo "Auto-accepting (--unattended --full-setup)."
+                else
+                    pq_append_hostkey=false
+                    echo "Not appending the HostKey lines (--unattended without --full-setup)."
+                fi
+                if [ "$pq_append_hostkey" = true ]; then
+                    # Append only the missing key line(s): the named
+                    # post-quantum key is already loaded and appending it
+                    # again would only add noise to the managed block.
+                    if [ "$pq44_named" = false ] && [ "$pq87_named" = false ]; then
+                        pq_append_ok=false
+                        if append_filc_managed_block "post-quantum ML-DSA HostKey lines" \
+                            "HostKey $PQ_MLDSA44_KEY" \
+                            "HostKey $PQ_MLDSA87_KEY"; then
+                            pq_append_ok=true
+                        fi
+                    elif [ "$pq44_named" = false ]; then
+                        pq_append_ok=false
+                        if append_filc_managed_block "post-quantum ML-DSA-44 HostKey line" \
+                            "HostKey $PQ_MLDSA44_KEY"; then
+                            pq_append_ok=true
+                        fi
+                    else
+                        pq_append_ok=false
+                        if append_filc_managed_block "post-quantum ML-DSA-87 HostKey line" \
+                            "HostKey $PQ_MLDSA87_KEY"; then
+                            pq_append_ok=true
+                        fi
+                    fi
+                    if [ "$pq_append_ok" = true ]; then
+                        # Re-derive the detection state so the reports
+                        # below describe the configuration as it is now:
+                        # with the appended HostKey lines, the missing
+                        # post-quantum key(s) load even though the user's
+                        # own HostKey lines still do not name them.
+                        detect_sshd_config_pq
+                        compute_pq_status
+                        # sshd reads sshd_config only at startup, so a
+                        # running sshd does not pick this change up on
+                        # its own. The common installer path restarts the
+                        # sshd systemd unit later in the run (or starts
+                        # one), so only hint at a manual restart when no
+                        # sshd unit is currently active.
+                        pq_unit_active=false
+                        if command -v systemctl >/dev/null 2>&1; then
+                            for pq_unit in sshd.service ssh.service; do
+                                if systemctl is-active "$pq_unit" >/dev/null 2>&1; then
+                                    pq_unit_active=true
+                                    break
+                                fi
+                            done
+                        fi
+                        if [ "$pq_unit_active" = false ]; then
+                            echo
+                            echo "NOTE: no sshd systemd unit is currently active, so the new"
+                            echo "host key configuration takes effect the next time sshd starts."
+                            echo "If an sshd is already running outside systemd, restart it for"
+                            echo "this change to take effect."
+                        fi
+                    else
+                        SSHD_SSH_OK=false
+                    fi
+                else
+                    echo "Not appending. sshd will not load the missing post-quantum host"
+                    echo "key(s) until the HostKey lines above are added to sshd_config by"
+                    echo "hand."
+                fi
+            fi
+        fi
+    fi
+
+    # Case 2: report the server-side state of ssh-mldsa87-p384. It is in
+    # the default proposal lists on both ends (upstream enabled it after
+    # interop testing), so no configuration is needed. Only a missing
+    # host key, an unloaded host key (explicit global HostKey lines that
+    # do not name it), or an explicit HostKeyAlgorithms line can leave it
+    # unoffered, and then this prints guidance instead of touching the
+    # file. The cases are checked in that order: if the ML-DSA-87 key
+    # file does not exist, that is the whole story, and reporting the
+    # Match or HostKeyAlgorithms notes on top of it would wrongly suggest
+    # that some line is excluding the algorithm; likewise, if the file
+    # exists but is not loaded, a HostKeyAlgorithms edit would be a no-op
+    # (it cannot make sshd load a key file), so the HostKey remedy is
+    # reported first. The invalid-configuration case (a HostKey or
+    # HostKeyAlgorithms directive inside a Match block, which real sshd
+    # rejects with a fatal error at startup) is checked after the
+    # present/loaded cases and BEFORE the Match and HostKeyAlgorithms
+    # cases: the Match case's "something must be excluding it" and the
+    # HostKeyAlgorithms case's "that line is excluding it" are both wrong
+    # for a configuration sshd refuses to load at all.
+    if [ "$PQ_CFG_FOUND" = true ]; then
+        if [ "$PQ87_OFFERED" = yes ] && [ "$PQ_MATCH_GLOBAL_KEYWORDS" = false ]; then
+            echo
+            echo "ssh-mldsa87-p384 is enabled in the server's host key algorithms"
+            echo "- no change needed."
+        elif [ "$PQ87_PRESENT" = false ]; then
+            echo
+            echo "ssh-mldsa87-p384 would be offered by default, but the ML-DSA-87 host"
+            echo "key does not exist yet. Generate it with /opt/fil/bin/ssh-keygen -A"
+            echo "(or re-run ./setup.sh --ssh-setup)."
+        elif [ "$PQ87_LOADED" = no ]; then
+            # The key file exists but sshd is not loading it, so no
+            # HostKeyAlgorithms change can help: HostKeyAlgorithms filters
+            # the algorithms of keys sshd has actually loaded and cannot
+            # make sshd load a key file. Point at the real cause (global
+            # HostKey lines that do not name the ML-DSA keys) and the real
+            # remedy (HostKey lines outside any Match block), which the
+            # installer offers to write safely on a re-run.
+            echo
+            echo "NOTE: the ML-DSA-87 host key file exists, but sshd is not loading it:"
+            echo "sshd_config sets effective global HostKey lines, and none of them"
+            echo "name $PQ_MLDSA87_KEY. Explicit HostKey lines replace the"
+            echo "compiled-in default host key list, so keys they do not name are not"
+            echo "loaded at all. HostKeyAlgorithms cannot make sshd load a key file,"
+            echo "so a HostKeyAlgorithms change cannot enable ssh-mldsa87-p384 here."
+            echo "The fix is to load the key, by adding the following lines OUTSIDE of"
+            echo "any Match block:"
+            echo "    HostKey $PQ_MLDSA44_KEY"
+            echo "    HostKey $PQ_MLDSA87_KEY"
+            echo
+            echo "Re-running ./setup.sh --ssh-setup offers exactly this edit and does"
+            echo "it safely: type YES at the HostKey-append prompt and the lines are"
+            echo "appended in a managed block, after a timestamped backup of"
+            echo "sshd_config is taken and with the result validated by 'sshd -t'."
+            echo "Adding HostKey lines by hand REPLACES the compiled-in default host"
+            echo "key list, so a hand edit must name the classical keys as well:"
+            echo "    HostKey /etc/ssh/ssh_host_rsa_key"
+            echo "    HostKey /etc/ssh/ssh_host_ecdsa_key"
+            echo "    HostKey /etc/ssh/ssh_host_ed25519_key"
+            if [ "$PQ_MATCH_GLOBAL_KEYWORDS" = true ]; then
+                # The configuration is invalid on top of that, so the
+                # re-run edit offer above will not happen until the fatal
+                # problem is fixed (Case 1 suppresses its edit offer for
+                # invalid configurations).
+                echo
+                echo "NOTE: fixing the HostKey lines is not enough by itself: this"
+                echo "configuration also sets a HostKey or HostKeyAlgorithms directive"
+                echo "inside a Match block, which sshd rejects at startup (see the"
+                echo "fatal warning above). Remove or move that directive first, or"
+                echo "sshd will not start at all."
+            fi
+        elif [ "$PQ_MATCH_GLOBAL_KEYWORDS" = true ]; then
+            echo
+            echo "NOTE: sshd will refuse to load this configuration at startup: a"
+            echo "HostKey or HostKeyAlgorithms directive inside a Match block is not"
+            echo "allowed and makes sshd exit with \"Directive '$PQ_MGK_KEYWORD' is not"
+            echo "allowed within a Match block\" (first at $PQ_MGK_FILE line"
+            echo "$PQ_MGK_LINE). Nothing about ssh-mldsa87-p384 is meaningful until"
+            echo "that directive is removed or moved into the global (pre-Match) part"
+            echo "of the configuration."
+        elif [ "$PQ_HAS_MATCH" = true ] && [ "$PQ_HAS_HKA" = false ]; then
+            # Defer to the HostKeyAlgorithms case below when a global
+            # HostKeyAlgorithms line already exists: first-match-wins
+            # excludes ssh-mldsa87-p384 regardless of where a Match block
+            # sits, so suggesting a line "BEFORE the first Match block"
+            # would be a no-op - only placing it before that line or
+            # editing it works, which is what the HostKeyAlgorithms case
+            # says.
+            echo
+            echo "NOTE: sshd_config (or a file it includes) contains a Match block, so the"
+            echo "installer will NOT append a HostKeyAlgorithms line - it would become"
+            echo "conditional on that Match block. ssh-mldsa87-p384 is in the compiled-in"
+            echo "default list, so something must be excluding it; to re-enable it by"
+            echo "hand, add the following line BEFORE the first Match block:"
+            echo "    HostKeyAlgorithms +ssh-mldsa87-p384"
+        elif [ "$PQ_HAS_HKA" = true ]; then
+            echo
+            echo "NOTE: sshd_config sets HostKeyAlgorithms at $PQ_HKA_FIRST_FILE:$PQ_HKA_FIRST_LINE."
+            echo "The first HostKeyAlgorithms line wins, so a line appended at the end of"
+            echo "the file would be dead; the installer will NOT edit the file. That line"
+            echo "is excluding ssh-mldsa87-p384, which is otherwise in the default list."
+            echo "To enable it, add it to that line's algorithm list, for example:"
+            pq_print_hka_suggestion "$PQ_HKA_FIRST_VALUE" ssh-mldsa87-p384
+            if hka_value_suspicious "$PQ_HKA_FIRST_VALUE"; then
+                echo
+                echo "CAVEAT: that value is written in a grammar real sshd rejects"
+                echo "outright (a mid-list '+'/'-' token or a '!' outside a removal"
+                echo "list), so sshd would refuse to load it. The exclusion verdict"
+                echo "above is this scanner's lenient reading, and sshd -t will report"
+                echo "the exact fatal error for the value as written."
+            fi
+        else
+            echo
+            echo "WARNING: ssh-mldsa87-p384 is in the compiled-in default host key"
+            echo "algorithm list, but the current sshd_config leaves it unoffered in a"
+            echo "way this installer does not recognize. Inspect /etc/ssh/sshd_config"
+            echo "by hand; a line like the following re-enables it (add it before any"
+            echo "Match block):"
+            echo "    HostKeyAlgorithms +ssh-mldsa87-p384"
+        fi
+    fi
+
+    # Case 3: an explicit HostKeyAlgorithms line that disables the default
+    # post-quantum negotiation.
+    if [ "$PQ_CFG_FOUND" = true ] && [ "$PQ_HAS_HKA" = true ] \
+           && [ "$PQ44_PRESENT" = true ] \
+           && ! hka_value_enables "$PQ_HKA_FIRST_VALUE" ssh-mldsa44-ed25519; then
+        echo
+        echo "WARNING: the HostKeyAlgorithms line at $PQ_HKA_FIRST_FILE:$PQ_HKA_FIRST_LINE"
+        echo "does not enable ssh-mldsa44-ed25519. PQ-capable clients propose"
+        echo "ssh-mldsa44-ed25519 first, but this server will not offer it, so the"
+        echo "connection falls back to a classical (non-post-quantum) host key. To keep"
+        echo "the default post-quantum negotiation, add ssh-mldsa44-ed25519 to that"
+        echo "line's algorithm list, for example:"
+        pq_print_hka_suggestion "$PQ_HKA_FIRST_VALUE" ssh-mldsa44-ed25519
+    fi
+
+    # Validate any changes made above. The managed-block writes are only
+    # kept if /opt/fil/sbin/sshd accepts the resulting configuration;
+    # otherwise the pre-change backup is restored.
+    if [ "$PQ_WROTE_CONFIG" = true ]; then
+        echo
+        echo "Validating the modified sshd configuration (/opt/fil/sbin/sshd -t)..."
+        if /opt/fil/sbin/sshd -t; then
+            echo "sshd configuration with the post-quantum changes is valid."
+            detect_sshd_config_pq
+            compute_pq_status
+        else
+            echo
+            echo "WARNING: sshd rejected the modified configuration."
+            if [ -n "$PQ_CONFIG_BACKUP" ] && [ -f "$PQ_CONFIG_BACKUP" ]; then
+                echo "Restoring the pre-change configuration from $PQ_CONFIG_BACKUP..."
+                if cp -p "$PQ_CONFIG_BACKUP" /etc/ssh/sshd_config; then
+                    PQ_REVERTED=true
+                    echo "Restored /etc/ssh/sshd_config."
+                    detect_sshd_config_pq
+                    compute_pq_status
+                    if /opt/fil/sbin/sshd -t; then
+                        echo "The restored configuration validates (the problem was introduced"
+                        echo "by the managed block added above)."
+                    else
+                        echo "WARNING: The restored configuration STILL fails sshd -t - the"
+                        echo "problem predates this run. Inspect /etc/ssh/sshd_config by hand."
+                        SSHD_SSH_OK=false
+                    fi
+                else
+                    echo "CRITICAL WARNING: Could not restore /etc/ssh/sshd_config from"
+                    echo "$PQ_CONFIG_BACKUP. Fix /etc/ssh/sshd_config by hand before"
+                    echo "starting sshd (the backup file still exists)."
+                    SSHD_SSH_OK=false
+                fi
+            else
+                echo "No backup of /etc/ssh/sshd_config was taken during this run, so the"
+                echo "modified configuration is left in place. Fix it by hand before"
+                echo "starting sshd."
+                SSHD_SSH_OK=false
+            fi
         fi
     fi
 
@@ -1431,6 +2655,64 @@ case "$SSHD_SYSTEMD_STATUS" in
         fi
         ;;
 esac
+echo
+
+echo "Post-quantum (ML-DSA) host keys:"
+if [ "$PQ_CFG_FOUND" = unknown ]; then
+    echo "  Post-quantum host key status was not checked because the SSH"
+    echo "  configuration phase did not run."
+else
+    if [ "$PQ44_PRESENT" = true ] && [ "$PQ87_PRESENT" = true ]; then
+        echo "  - Post-quantum host keys are present in /etc/ssh:"
+        echo "      $PQ_MLDSA44_KEY"
+        echo "      $PQ_MLDSA87_KEY"
+    elif [ "$PQ44_PRESENT" = true ]; then
+        echo "  - ML-DSA-44 + Ed25519 host key present: $PQ_MLDSA44_KEY"
+        echo "  - ML-DSA-87 + P-384 host key missing (generate with /opt/fil/bin/ssh-keygen -A)"
+    elif [ "$PQ87_PRESENT" = true ]; then
+        echo "  - ML-DSA-44 + Ed25519 host key missing (generate with /opt/fil/bin/ssh-keygen -A)"
+        echo "  - ML-DSA-87 + P-384 host key present: $PQ_MLDSA87_KEY"
+    else
+        echo "  - No post-quantum host keys in /etc/ssh. Generate them with:"
+        echo "      /opt/fil/bin/ssh-keygen -A"
+    fi
+    if [ "$PQ_CFG_FOUND" = true ]; then
+        if [ "$PQ_MATCH_GLOBAL_KEYWORDS" = true ]; then
+            echo "  - FATAL: sshd will refuse to load sshd_config at startup: a HostKey"
+            echo "    or HostKeyAlgorithms directive inside a Match block is rejected"
+            echo "    (\"Directive '$PQ_MGK_KEYWORD' is not allowed within a Match block\","
+            echo "    first at $PQ_MGK_FILE line $PQ_MGK_LINE). sshd will not start until"
+            echo "    that directive is removed or moved out of Match scope, so nothing"
+            echo "    about post-quantum loading or offering can be claimed until then."
+        else
+            if [ "$PQ44_OFFERED" = yes ]; then
+                echo "  - PQ-capable clients negotiate ssh-mldsa44-ed25519 by default, with no"
+                echo "    sshd_config changes."
+            else
+                echo "  - PQ-capable clients will NOT negotiate a post-quantum host key by default"
+                echo "    (see the post-quantum section of the setup output above for why)."
+            fi
+            if [ "$PQ87_OFFERED" = yes ]; then
+                echo "  - ssh-mldsa87-p384 is offered by default; clients can negotiate it by"
+                echo "    requesting it, e.g.: ssh -o HostKeyAlgorithms=ssh-mldsa87-p384"
+            else
+                echo "  - ssh-mldsa87-p384 is not offered server-side, so clients that explicitly"
+                echo "    request it cannot negotiate it (see the output above)."
+            fi
+        fi
+    else
+        echo "  - /etc/ssh/sshd_config did not exist (or was unreadable) when the"
+        echo "    post-quantum check ran, so whether sshd will load and offer the"
+        echo "    post-quantum host keys could not be determined. Create or repair"
+        echo "    the configuration and re-run ./setup.sh --ssh-setup."
+    fi
+    if [ "$PQ_REVERTED" = true ]; then
+        echo "  - NOTE: the sshd_config changes made by this run were REVERTED because"
+        echo "    'sshd -t' rejected them; see the messages above."
+    fi
+fi
+echo "  After installation, verify the negotiated host key with:"
+echo "    /opt/fil/bin/ssh -v localhost 2>&1 | grep 'Server host key'"
 echo
 
 if [ "$SSH_SETUP_ONLY" = false ]; then
