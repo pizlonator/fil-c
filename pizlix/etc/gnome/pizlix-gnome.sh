@@ -16,6 +16,18 @@ export GBM_ALWAYS_SOFTWARE=true
 # force the gsettings path for everything in the session.
 export ADW_DISABLE_PORTAL=1
 
+# Fil-C browser tuning (profiled on slides.google.com, 2026-12-16):
+# - WEBKIT_DISABLE_COMPOSITING_MODE=1: WebKitGTK's accelerated-compositing repaint
+#   loop drives llvmpipe continuously (about 61% of system CPU and constant FUGC GC
+#   churn with a slides.google.com tab open); plain Cairo rendering collapses CPU
+#   use by ~22x with rendering verified identical for this use.
+# - WEBKIT_RESPONSIVENESS_TIMEOUT_SECS=60: C_LOOP JS and Fil-C GC legitimately
+#   stall the web process for seconds; the 3s/6s/10s upstream defaults cause
+#   false-positive kills and the post-close g_error() crash (see
+#   Source/WebKit/Shared/ResponsivenessTimeout.h, which defines this knob).
+export WEBKIT_DISABLE_COMPOSITING_MODE=1
+export WEBKIT_RESPONSIVENESS_TIMEOUT_SECS=60
+
 # Force the software (stage-drawn) cursor: bochs-drm exposes only the
 # primary KMS plane (no hardware cursor plane), so mutter must not try the
 # KMS cursor manager; with this env it logs "Disabling hardware cursors
