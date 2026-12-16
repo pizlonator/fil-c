@@ -78,6 +78,7 @@ test ! -d projects/pizfix
 ./build_cpython.sh
 ./build_zsh.sh
 ./build_lua.sh
+./build_ocaml.sh
 
 ./build_simdutf.sh
 ./build_quickjs.sh
