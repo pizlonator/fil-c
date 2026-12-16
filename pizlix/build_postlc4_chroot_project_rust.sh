@@ -67,8 +67,8 @@ done
 # --- gates ---------------------------------------------------------------------
 hash -r
 rustc --version
-rustc --version | grep -q "Fil-C 0.687" || {
-    echo "ERROR: chroot rustc --version does not self-identify as Fil-C 0.687" >&2
+rustc --version | grep -q "Fil-C 0.688" || {
+    echo "ERROR: chroot rustc --version does not self-identify as Fil-C 0.688" >&2
     exit 1
 }
 /usr/lib/rust/yolo/bin/rustc --version
