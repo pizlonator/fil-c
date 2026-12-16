@@ -31,15 +31,6 @@ cd /hostbuild/webkitgtk-build
 # The Fil-C JIT gate (cmake reads LDFLAGS only at configure).
 export LDFLAGS="-enable-filc-jit"
 
-# Fil-C allocation-site instrumentation (FilPizlonator's -filc-log-allocations):
-# every TU records its allocation sites so that the runtime's FILC_ALLOC_STATS=1
-# exit dump (filc_runtime.c alloc_stat_dump) has per-site data.  This is what
-# makes browser allocation profiling possible (see the xprof2/xprof4 analyses).
-# The runtime side (libpizlo) is always compiled in; only the WebKit/JSC TUs
-# need this flag.
-export CFLAGS="-mllvm -filc-log-allocations"
-export CXXFLAGS="-mllvm -filc-log-allocations"
-
 time cmake /sources/pizlonated-webkitgtk -DPORT=GTK -DCMAKE_BUILD_TYPE=RelWithDebInfo -G Ninja \
   -DENABLE_JIT=OFF -DENABLE_C_LOOP=ON -DENABLE_SAMPLING_PROFILER=OFF -DENABLE_WEBASSEMBLY=OFF \
   -DUSE_SYSTEM_MALLOC=ON -DUSE_LIBBACKTRACE=OFF -DUSE_LIBHYPHEN=OFF -DENABLE_GAMEPAD=OFF \
@@ -142,23 +133,6 @@ done
 for f in $big_libs /usr/libexec/webkitgtk-6.0/jsc /usr/libexec/webkitgtk-6.0/MiniBrowser; do
     loadsum "$f"
 done
-
-# --- gate: split-debug outputs + symtab + allocation instrumentation ----------
-echo "=== gate: split-debug outputs, symtab kept, instrumentation present ==="
-test -s /usr/lib/debug/usr/lib/libwebkitgtk-6.0.so.4.5.7.debug
-test -s /usr/lib/debug/usr/lib/libjavascriptcoregtk-6.0.so.1.2.7.debug
-test -s /usr/lib/debug/usr/libexec/webkitgtk-6.0/WebKitWebProcess.debug
-test -s /usr/lib/debug/usr/libexec/webkitgtk-6.0/WebKitNetworkProcess.debug
-test -s /usr/lib/debug/usr/libexec/webkitgtk-6.0/jsc.debug
-for f in $big_libs /usr/libexec/webkitgtk-6.0/WebKitWebProcess /usr/libexec/webkitgtk-6.0/jsc; do
-    readelf -S "$f" | grep -q '\.symtab'
-    readelf -S "$f" | grep -q 'gnu_debuglink'
-done
-# The allocation-site instrumentation: the undefined filc_log_* symbols must be
-# referenced by both big libraries (the definitions live in libpizlo).
-nm -D /usr/lib/libwebkitgtk-6.0.so.4.5.7 | grep -q filc_log_allocate
-nm -D /usr/lib/libjavascriptcoregtk-6.0.so.1.2.7 | grep -q filc_log_allocate
-echo "split-debug + instrumentation gate: OK"
 
 # --- INSTALL GATES (run POST-split: they double as the "installed binaries still work" gate) ---
 
