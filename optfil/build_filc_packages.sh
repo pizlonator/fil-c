@@ -104,7 +104,8 @@ filc/projeny package \
     projects/zstd.projeny projects/zstd/pizlonated-zstd.tar.gz \
     projects/audit-userspace.projeny projects/audit-userspace/pizlonated-audit.tar.gz \
     projects/libsepol.projeny projects/libsepol/pizlonated-sepol.tar.gz \
-    projects/libselinux.projeny projects/libselinux/pizlonated-selinux.tar.gz
+    projects/libselinux.projeny projects/libselinux/pizlonated-selinux.tar.gz \
+    projects/ocaml.projeny projects/ocaml/pizlonated-ocaml.tar.gz
 
 ./package-source.sh projects/libxcrypt-4.5.2 pizlonated-libxcrypt
 ./package-source.sh projects/bash-5.3 pizlonated-bash
