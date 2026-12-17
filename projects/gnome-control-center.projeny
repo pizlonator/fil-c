@@ -451,6 +451,26 @@ diff --git a/gnome-control-center/panels/common/gsd-input-helper.c b/gnome-contr
          return NULL;
  }
 +#endif /* GDK_WINDOWING_X11 */
+diff --git a/gnome-control-center/panels/display/cc-display-settings.c b/gnome-control-center/panels/display/cc-display-settings.c
+--- a/gnome-control-center/panels/display/cc-display-settings.c
++++ b/gnome-control-center/panels/display/cc-display-settings.c
+@@ -600,9 +600,15 @@
+   return G_SOURCE_REMOVE;
+ }
+
++/* Fil-C: this handler is connected to five zero-argument signals (rotation,
++   mode, scale, is-usable, active), so GObject hands it only two pointers.
++   The unused pspec parameter made the callee expect 24 bytes where 16 are
++   passed — a genuine latent UB that Fil-C hard-catches (see the
++   gnome-control.panic backtrace: g_cclosure_marshal_VOID__VOID argument
++   size mismatch). The twin handler in cc-display-arrangement.c already
++   takes exactly (self, output). */
+ static void
+ on_output_changed_cb (CcDisplaySettings *self,
+-                      GParamSpec        *pspec,
+                       CcDisplayMonitor  *output)
+ {
+   /* Do this frmo an idle handler, because otherwise we may create an
 diff --git a/gnome-control-center/panels/meson.build b/gnome-control-center/panels/meson.build
 --- a/gnome-control-center/panels/meson.build
 +++ b/gnome-control-center/panels/meson.build
