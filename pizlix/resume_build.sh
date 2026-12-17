@@ -166,36 +166,6 @@ then
         echo "(all stage snapshots are made with tar -czpf)." >&2
         exit 1
     fi
-
-    TARBALL_MTIME=`stat -c %Y "$TARBALL"`
-    STATE_MTIME=`stat -c %Y "$STATEFILE"`
-
-    if test "x$MODE" = "xpart"
-    then
-        if test "$STATE_MTIME" -le "$TARBALL_MTIME"
-        then
-            echo "resume_build.sh: state is '$STATE' (mtime $STATE_MTIME) but $TARBALL has" >&2
-            echo "mtime $TARBALL_MTIME, which is not older.  A '-part' state is written after" >&2
-            echo "the previous stage's snapshot, so the state file must be strictly newer than" >&2
-            echo "the snapshot; these two disagree about the order of events.  Probably" >&2
-            echo "$TARBALL is stale or was re-created (or its mtime was refreshed by a git" >&2
-            echo "checkout) after this tree got into the '$STATE' state.  If you are sure" >&2
-            echo "$TARBALL is the right recovery base, fix its mtime and retry, or run $CMD" >&2
-            echo "directly." >&2
-            exit 1
-        fi
-    else
-        if test "$TARBALL_MTIME" -lt "$STATE_MTIME"
-        then
-            echo "resume_build.sh: state is '$STATE' (mtime $STATE_MTIME) but $TARBALL has" >&2
-            echo "mtime $TARBALL_MTIME, which is older.  The snapshot for a completed state is" >&2
-            echo "written right after the state flip, so the snapshot must not be older than" >&2
-            echo "the state file; these two disagree about the order of events.  Probably" >&2
-            echo "$TARBALL does not actually contain the '$STATE' state (the snapshot was" >&2
-            echo "never taken or was overwritten by an older one)." >&2
-            exit 1
-        fi
-    fi
 fi
 
 set +x
