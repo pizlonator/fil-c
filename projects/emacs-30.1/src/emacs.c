@@ -2582,7 +2582,23 @@ Using an Emacs configured with --with-x-toolkit=lucid does not have this problem
 	}
       /* Unless next switch is -nl, load "loadup.el" first thing.  */
       if (! no_loadup)
-	Vtop_level = list2 (Qload, build_string ("loadup.el"));
+	{
+	  /* Pizlix undumped-startup noise fix: Pizlix builds emacs with
+	     --with-dumping=none (see pizlix/build_postlc3_chroot_project_emacs.sh),
+	     so temacs re-runs loadup.el at every startup and its progress
+	     cascade (Loading ..., Dump mode, Using load-path, Finding
+	     pointers to doc strings) spews ~250 lines to stderr on every
+	     launch, in every mode.  Silence the messages for the duration of
+	     the loadup load only.  The restore does not live here: the load
+	     of loadup.el happens when top_level evals Vtop_level below, and
+	     loadup.el itself runs the top-level form at its tail, before this
+	     load returns; loadup.el turns inhibit-message back off right
+	     there (see lisp/loadup.el), which is exactly where normal session
+	     messaging (user init, batch --eval args) begins, so session
+	     messaging is unaffected.  */
+	  inhibit_message = true;
+	  Vtop_level = list2 (Qload, build_string ("loadup.el"));
+	}
 
 #ifdef HAVE_NATIVE_COMP
       /* If we are going to load stuff in a non-initialized Emacs,

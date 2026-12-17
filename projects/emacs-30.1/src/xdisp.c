@@ -12417,7 +12417,15 @@ message_with_string (const char *m, Lisp_Object string, bool log)
       Lisp_Object msg = CALLN (Fformat_message, fmt, string);
 
       if (noninteractive)
-	message_to_stderr (msg);
+	{
+	  /* Fil-C/Pizlix: batch mode bypasses message3 (where the
+	     inhibit_message check lives) and writes straight to stderr, so
+	     check inhibit_message here too.  This silences the "Loading ..."
+	     messages that Fload prints while loadup.el is loaded at undumped
+	     startup (Pizlix undumped-startup noise fix; see emacs.c).  */
+	  if (!inhibit_message)
+	    message_to_stderr (msg);
+	}
       else
 	{
 	  if (log)

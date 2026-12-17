@@ -716,6 +716,15 @@ directory got moved.  This is set to be a pair in the form of:
 ;; (or load-file-name byte-compile-current-file).
 (setq load-true-file-name nil)
 (setq load-file-name nil)
+
+;; Fil-C/Pizlix: emacs.c (Pizlix undumped-startup noise fix) turns off
+;; messaging for this loadup load, because Pizlix builds emacs with
+;; --with-dumping=none and loadup.el's progress cascade would otherwise
+;; spew ~250 lines to stderr at every startup, in every mode.  Turn
+;; messaging back on before running the top-level form: everything from
+;; here on (startup.el, user init, batch --eval args) is normal session
+;; messaging and must print.
+(setq inhibit-message nil)
 (eval top-level t)
 
 ;; loadup.el is loaded at startup, but clobbers current-load-list.
