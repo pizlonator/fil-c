@@ -1,7 +1,11 @@
 /* PR_GET_PDEATHSIG must store the current death signal through its int
    pointer (it is 0 unless our parent set one), and the speculation-control
    prctls must pass through to the kernel instead of being issued as
-   PR_SET_NO_NEW_PRIVS. */
+   PR_SET_NO_NEW_PRIVS. Whether the kernel lets a task control speculation
+   depends on its configuration, so each refusal it documents is accepted:
+   EINVAL (no such control), ENXIO (it cannot be controlled) and, for the
+   set, EPERM (not per task here, e.g. booted with mitigations=off, or forced
+   on). */
 
 #include <errno.h>
 #include <stdfil.h>
@@ -22,7 +26,7 @@ int main(void)
     if (got >= 0) {
         printf("get speculation ctrl %ld\n", got);
     } else {
-        ZASSERT(errno == EINVAL);
+        ZASSERT(errno == EINVAL || errno == ENXIO);
         printf("get speculation ctrl unsupported\n");
     }
 
@@ -35,7 +39,7 @@ int main(void)
         ZASSERT(got2 & PR_SPEC_DISABLE);
         printf("set speculation ctrl ok, now %ld\n", got2);
     } else {
-        ZASSERT(errno == EINVAL);
+        ZASSERT(errno == EINVAL || errno == ENXIO || errno == EPERM);
         printf("set speculation ctrl unsupported\n");
     }
 
