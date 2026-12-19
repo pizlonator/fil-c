@@ -30,10 +30,13 @@ set -x
 
 # OCaml is one tree configured with native code, built with Fil-C: its
 # bytecode ocamlopt runs on the Fil-C ocamlrun and emits LLVM IR (ocamlopt
-# -llvm). No .opt tools are built, so `make install` installs the bytecode
-# side only, and llvm/Makefile installs the native side: the runtime for
-# native code, the stdlib and other libraries compiled with -llvm, and an
-# ocamlopt script that passes -llvm.
+# -llvm). `make world` builds no .opt tools, so `make install` installs the
+# bytecode side only, and llvm/Makefile installs the native side: the runtime
+# for native code, the stdlib and other libraries compiled with -llvm, and an
+# ocamlopt script that passes -llvm. Its opt targets then compile the
+# compiler itself with -llvm: the compiler libraries (compiler-libs/*.cmxa,
+# which ppxlib and other packages link) and the .opt tools (which ocamlbuild
+# and other build tools run when native code is available).
 
 FILCBIN=$PWD/build/bin
 PIZFIX=$PWD/pizfix
@@ -51,7 +54,7 @@ $MAKE -j $NCPU ocamlopt
 $MAKE install NATIVE_COMPILER=false
 # One llvm/Makefile target at a time: the other libraries are compiled
 # against the stdlib's .cmx files.
-for target in build stdlib otherlibs test install
+for target in build stdlib otherlibs test install opt install-opt
 do
     $MAKE -C llvm -j $NCPU FILC=$FILCBIN P2=$PWD HOST=$PWD $target
 done

@@ -975,9 +975,11 @@ hash -r
 tar -xf $FILCSRC/projects/ocaml/pizlonated-ocaml.tar.gz
 cd pizlonated-ocaml
 # One tree, configured with native code and built with Fil-C: its bytecode ocamlopt runs on the Fil-C ocamlrun and emits LLVM IR
-# (ocamlopt -llvm). No .opt tools are built, so `make install` installs the bytecode side, and llvm/Makefile the native side: the
-# runtime for native code, the stdlib and other libraries compiled with -llvm, and an ocamlopt script that passes -llvm. Stubs that
-# other build tools compile with ocamlc -config's flags need -fexceptions, since a raise from C is a C++ throw under -llvm.
+# (ocamlopt -llvm). `make world` builds no .opt tools, so `make install` installs the bytecode side, and llvm/Makefile the native
+# side: the runtime for native code, the stdlib and other libraries compiled with -llvm, and an ocamlopt script that passes -llvm.
+# Its opt targets then compile the compiler itself with -llvm: the compiler libraries (compiler-libs/*.cmxa, which ppxlib and other
+# packages link) and the .opt tools (which ocamlbuild and other build tools run when native code is available). Stubs that other
+# build tools compile with ocamlc -config's flags need -fexceptions, since a raise from C is a C++ throw under -llvm.
 ./configure CC=/opt/fil/bin/filcc CXX=/opt/fil/bin/fil++ \
     CPPFLAGS=-DCAML_FILC COMPILER_BYTECODE_CPPFLAGS=-DCAML_FILC \
     COMPILER_BYTECODE_CFLAGS=-fexceptions COMPILER_NATIVE_CFLAGS=-fexceptions \
@@ -986,7 +988,7 @@ make -j `nproc` world
 make -j `nproc` ocamlopt
 make install NATIVE_COMPILER=false
 # One llvm/Makefile target at a time: the other libraries are compiled against the stdlib's .cmx files.
-for target in build stdlib otherlibs test install
+for target in build stdlib otherlibs test install opt install-opt
 do
     make -C llvm -j `nproc` FILC=/opt/fil/bin P2=$PWD HOST=$PWD $target
 done
