@@ -1551,8 +1551,8 @@ else
 
         # Get file permissions and group
         if [ -f "$keyfile" ]; then
-            mode=$(stat -c '%a' "$keyfile" 2>/dev/null)
-            group=$(stat -c '%G' "$keyfile" 2>/dev/null)
+            mode=$(stat -c '%a' "$keyfile" 2>/dev/null || stat -f '%a' "$keyfile" 2>/dev/null)
+            group=$(stat -c '%G' "$keyfile" 2>/dev/null || stat -f '%Sg' "$keyfile" 2>/dev/null)
 
             if [ "$mode" != "600" ]; then
                 if [ "$mode" = "640" ] && [ "$group" = "ssh_keys" ]; then
@@ -1637,8 +1637,8 @@ else
             echo "    Red Hat pattern (0640 with group ssh_keys). You should manually change"
             echo "    these to mode 0600 if you want sshd to accept them:"
             for keyfile in $KEYS_WITH_BAD_PERMS; do
-                mode=$(stat -c '%a' "$keyfile" 2>/dev/null)
-                group=$(stat -c '%G' "$keyfile" 2>/dev/null)
+                mode=$(stat -c '%a' "$keyfile" 2>/dev/null || stat -f '%a' "$keyfile" 2>/dev/null)
+                group=$(stat -c '%G' "$keyfile" 2>/dev/null || stat -f '%Sg' "$keyfile" 2>/dev/null)
                 echo "    - $keyfile (mode $mode, group $group)"
             done
         fi

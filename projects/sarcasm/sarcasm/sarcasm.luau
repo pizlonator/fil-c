@@ -1850,7 +1850,12 @@ end
 
 -- CLI: as-like. Args: [-o OUT] [-S|--no-assemble] [--as CMD] INPUT.s
 function sarcasm.main(argv)
-	local input, output, noAssemble, asCmd, debug = nil, nil, false, "as", false
+	local input, output, noAssemble, debug = nil, nil, false, false
+	local asCmd =  "as"
+	local ok = (0 == process.run({"sh", "-c", "command -v ", asCmd}))
+	if not ok then
+		return diag("'" .. asCmd .."' assembler not found in PATH")
+	end
 	-- Explicit target selection: --x86_64/--arm64 force the architecture, --intel/--at&t
 	-- force the architecture AND the input syntax. nil means auto-detect (detect.luau).
 	-- Repeating a flag is harmless; conflicting flags are rejected as soon as both have
