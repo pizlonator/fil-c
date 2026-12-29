@@ -33,6 +33,7 @@ typedef struct {
 } Dl_info;
 int dladdr(const void *, Dl_info *);
 int dlinfo(void *, int, void *);
+void *yolo_dlsym_next(const char *__restrict, void *);
 #endif
 
 #if _REDIR_TIME64

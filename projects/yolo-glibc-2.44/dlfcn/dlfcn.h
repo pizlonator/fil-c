@@ -74,6 +74,11 @@ extern void *dlvsym (void *__restrict __handle,
 		     const char *__restrict __name,
 		     const char *__restrict __version)
      __THROW __nonnull ((2, 3));
+
+/* Like `dlsym' with RTLD_NEXT, but for the object that contains the address
+   CALLER.  */
+extern void *yolo_dlsym_next (const char *__restrict __name,
+			      void *__caller) __THROW __nonnull ((1));
 #endif
 
 /* When any of the above functions fails, call this function

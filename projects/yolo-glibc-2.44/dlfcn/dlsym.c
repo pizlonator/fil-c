@@ -73,6 +73,12 @@ versioned_symbol (libc, ___dlsym, dlsym, GLIBC_2_34);
 compat_symbol (libdl, ___dlsym, dlsym, GLIBC_2_0);
 # endif
 
+void *
+yolo_dlsym_next (const char *name, void *dl_caller)
+{
+  return dlsym_implementation (RTLD_NEXT, name, dl_caller);
+}
+
 #else /* !SHARED */
 /* Also used with _dlfcn_hook.  */
 void *

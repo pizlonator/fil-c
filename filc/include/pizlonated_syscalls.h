@@ -131,6 +131,8 @@ void* zsys_dlopen(const char* filename, int flags); /* FIXME: we should add dlcl
                                                        globals are GC-allocated. Which is fine, we could
                                                        do that. */
 void* zsys_dlsym(void* handle, const char* symbol);
+void* zsys_dlsym_next(const char* symbol, void* caller); /* dlsym(RTLD_NEXT, symbol) for the library that
+                                                            contains the code address `caller`. */
 void* zsys_dlvsym(void* handle, const char* symbol, const char* version);
 int zsys_dladdr(const void* addr, void* info);
 int zsys_poll(void* pollfds, unsigned long nfds, int timeout);

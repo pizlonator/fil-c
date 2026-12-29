@@ -54,11 +54,10 @@ filc_ptr filc_native_zsys_dlopen(filc_thread* my_thread, filc_ptr filename_ptr, 
         filc_allocate_special_with_existing_payload(my_thread, handle, FILC_SPECIAL_TYPE_DL_HANDLE));
 }
 
-filc_ptr filc_native_zsys_dlsym(filc_thread* my_thread, filc_ptr handle_ptr, filc_ptr symbol_ptr)
+/* The caller only matters for RTLD_NEXT. The libc would look for the library after the one that calls
+   dlsym, and that would be libpizlo. */
+static filc_ptr do_dlsym(filc_thread* my_thread, void* handle, filc_ptr symbol_ptr, void* caller)
 {
-    if (filc_ptr_ptr(handle_ptr))
-        filc_check_access_special(handle_ptr, FILC_SPECIAL_TYPE_DL_HANDLE);
-    void* handle = filc_ptr_ptr(handle_ptr);
     char* symbol = filc_check_and_get_tmp_str(my_thread, symbol_ptr);
     pas_allocation_config allocation_config;
     bmalloc_initialize_allocation_config(&allocation_config);
@@ -66,8 +65,12 @@ filc_ptr filc_native_zsys_dlsym(filc_thread* my_thread, filc_ptr handle_ptr, fil
     pas_string_stream_construct(&stream, &allocation_config);
     pas_string_stream_printf(&stream, "pizlonated_%s", symbol);
     filc_exit(my_thread);
-    pizlonated_getter raw_symbol =
-        (pizlonated_getter)dlsym(handle, pas_string_stream_get_string(&stream));
+    pizlonated_getter raw_symbol;
+    if (handle == RTLD_NEXT) {
+        raw_symbol =
+            (pizlonated_getter)yolo_dlsym_next(pas_string_stream_get_string(&stream), caller);
+    } else
+        raw_symbol = (pizlonated_getter)dlsym(handle, pas_string_stream_get_string(&stream));
     filc_enter(my_thread);
     pas_string_stream_destruct(&stream);
     if (!raw_symbol) {
@@ -75,6 +78,18 @@ filc_ptr filc_native_zsys_dlsym(filc_thread* my_thread, filc_ptr handle_ptr, fil
         return filc_ptr_forge_null();
     }
     return raw_symbol(my_thread, NULL);
+}
+
+filc_ptr filc_native_zsys_dlsym(filc_thread* my_thread, filc_ptr handle_ptr, filc_ptr symbol_ptr)
+{
+    if (filc_ptr_ptr(handle_ptr))
+        filc_check_access_special(handle_ptr, FILC_SPECIAL_TYPE_DL_HANDLE);
+    return do_dlsym(my_thread, filc_ptr_ptr(handle_ptr), symbol_ptr, NULL);
+}
+
+filc_ptr filc_native_zsys_dlsym_next(filc_thread* my_thread, filc_ptr symbol_ptr, filc_ptr caller_ptr)
+{
+    return do_dlsym(my_thread, RTLD_NEXT, symbol_ptr, filc_ptr_ptr(caller_ptr));
 }
 
 filc_ptr filc_native_zsys_dlvsym(filc_thread* my_thread, filc_ptr handle_ptr, filc_ptr symbol_ptr,
