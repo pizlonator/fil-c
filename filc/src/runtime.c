@@ -496,6 +496,8 @@ long zsys_syscall(long n, ...)
 	
     void* syscall_args = (char*)zargs() + 8;
     void* callee;
+    /* Most of these functions return int, so only the low half of their result is set. */
+    _Bool returns_long = 0;
     switch (n) {
     case SYS_futex: {
         struct futex_args* args = (struct futex_args*)syscall_args;
@@ -546,10 +548,12 @@ long zsys_syscall(long n, ...)
 
     case SYS_set_mempolicy:
         callee = zsys_set_mempolicy;
+        returns_long = 1;
         break;
 
     case SYS_get_mempolicy:
         callee = zsys_get_mempolicy;
+        returns_long = 1;
         break;
 
     case SYS_landlock_create_ruleset:
@@ -574,6 +578,7 @@ long zsys_syscall(long n, ...)
 
     case SYS_getrandom:
         callee = zsys_getrandom;
+        returns_long = 1;
         break;
 
     case SYS_getpid:
@@ -604,6 +609,7 @@ long zsys_syscall(long n, ...)
 
     case SYS_copy_file_range:
         callee = zsys_copy_file_range;
+        returns_long = 1;
         break;
 
     case SYS_renameat2:
@@ -632,6 +638,7 @@ long zsys_syscall(long n, ...)
 
     case SYS_keyctl:
         callee = zsys_keyctl;
+        returns_long = 1;
         break;
 
     case SYS_sched_setaffinity:
@@ -656,6 +663,7 @@ long zsys_syscall(long n, ...)
 
     case SYS_write:
         callee = zsys_write;
+        returns_long = 1;
         break;
 
     case SYS_openat2:
@@ -696,10 +704,12 @@ long zsys_syscall(long n, ...)
 
     case SYS_statmount:
         callee = zsys_statmount;
+        returns_long = 1;
         break;
 
     case SYS_listmount:
         callee = zsys_listmount;
+        returns_long = 1;
         break;
 
     /* Module loading and unloading.  The pizlonated kmod reaches finit_module
@@ -730,7 +740,8 @@ long zsys_syscall(long n, ...)
         return -1;
     }
 	
-    return *(long*)zcall(callee, syscall_args);
+    void* result = zcall(callee, syscall_args);
+    return returns_long ? *(long*)result : *(int*)result;
 }
 
 void* zthread_self_cookie(void)
