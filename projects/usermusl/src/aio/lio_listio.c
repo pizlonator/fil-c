@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <string.h>
 #include "pthread_impl.h"
+#include <pizlonated_syscalls.h>
 
 struct lio_state {
 	struct sigevent *sev;
@@ -46,7 +47,7 @@ static void notify_signal(struct sigevent *sev)
 		.si_pid = getpid(),
 		.si_uid = getuid()
 	};
-	__syscall(SYS_rt_sigqueueinfo, si.si_pid, si.si_signo, &si);
+	zsys_rt_sigqueueinfo(si.si_pid, si.si_signo, &si);
 }
 
 static void *wait_thread(void *p)
