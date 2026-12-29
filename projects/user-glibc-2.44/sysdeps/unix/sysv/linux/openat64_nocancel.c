@@ -21,6 +21,7 @@
 
 #include <sysdep-cancel.h>
 #include <not-cancel.h>
+#include <pizlonated_syscalls.h>
 
 int
 __openat64_nocancel (int fd, const char *file, int oflag, ...)
@@ -34,8 +35,7 @@ __openat64_nocancel (int fd, const char *file, int oflag, ...)
       va_end (arg);
     }
 
-  return INLINE_SYSCALL_CALL (openat, fd, file, oflag | O_LARGEFILE,
-			      mode);
+  return zsys_openat (fd, file, oflag | O_LARGEFILE, mode);
 }
 hidden_def (__openat64_nocancel)
 

@@ -19,26 +19,12 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <time.h>
-#include <sysdep.h>
-#include <kernel-features.h>
+#include <pizlonated_syscalls.h>
 
 int
 __sched_rr_get_interval64 (pid_t pid, struct __timespec64 *tp)
 {
-#ifndef __NR_sched_rr_get_interval_time64
-# define __NR_sched_rr_get_interval_time64 __NR_sched_rr_get_interval
-#endif
-  int ret = INLINE_SYSCALL_CALL (sched_rr_get_interval_time64, pid, tp);
-#ifndef __ASSUME_TIME64_SYSCALLS
-  if (ret == 0 || errno != ENOSYS)
-    return ret;
-
-  struct timespec tp32;
-  ret = INLINE_SYSCALL_CALL (sched_rr_get_interval, pid, &tp32);
-  if (ret == 0)
-    *tp = valid_timespec_to_timespec64 (tp32);
-#endif
-  return ret;
+  return zsys_sched_rr_get_interval (pid, tp);
 }
 
 #if __TIMESIZE != 64

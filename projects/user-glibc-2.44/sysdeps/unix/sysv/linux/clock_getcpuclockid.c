@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "kernel-posix-cpu-timers.h"
-#include <sysdep.h>
+#include <pizlonated_syscalls.h>
 #include <shlib-compat.h>
 
 int
@@ -31,25 +31,18 @@ __clock_getcpuclockid (pid_t pid, clockid_t *clock_id)
 
   const clockid_t pidclock = make_process_cpuclock (pid, CPUCLOCK_SCHED);
 
-#ifndef __NR_clock_getres_time64
-# define __NR_clock_getres_time64 __NR_clock_getres
-#endif
-  int r = INTERNAL_SYSCALL_CALL (clock_getres_time64, pidclock, NULL);
-
-#ifndef __ASSUME_TIME64_SYSCALLS
-  if (r != 0 && r == -ENOSYS)
-    r = INTERNAL_SYSCALL_CALL (clock_getres, pidclock, NULL);
-#endif
-
+  int saved_errno = errno;
+  int r = zsys_clock_getres (pidclock, NULL) == 0 ? 0 : errno;
+  __set_errno (saved_errno);
   if (r == 0)
     {
       *clock_id = pidclock;
       return 0;
     }
-  if (r == -EINVAL)
+  if (r == EINVAL)
     /* The clock_getres system call checked the PID for us.  */
     return ESRCH;
-  return -r;
+  return r;
 }
 
 versioned_symbol (libc, __clock_getcpuclockid, clock_getcpuclockid, GLIBC_2_17);

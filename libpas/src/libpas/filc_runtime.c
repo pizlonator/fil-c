@@ -11682,7 +11682,9 @@ int filc_native_zsys_clock_settime(filc_thread* my_thread, int clock_id, filc_pt
 
 int filc_native_zsys_clock_getres(filc_thread* my_thread, int clock_id, filc_ptr tp_ptr)
 {
-    filc_check_write(tp_ptr, sizeof(struct timespec));
+    /* With NULL, the call only checks if the clock exists. */
+    if (filc_ptr_ptr(tp_ptr))
+        filc_check_write(tp_ptr, sizeof(struct timespec));
     filc_exit(my_thread);
     int result = clock_getres(clock_id, (struct timespec*)filc_ptr_ptr(tp_ptr));
     int my_errno = errno;
