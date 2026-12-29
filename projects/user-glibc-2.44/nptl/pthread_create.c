@@ -451,13 +451,17 @@ start_thread (void *arg)
   __pthread_slist_t *robust = pd->robust_list.__next;
 # endif
   /* We let the kernel do the notification if it is able to do so.
-     If we have to do it here there for sure are no PI mutexes involved
-     since the kernel support for them is even more recent.  */
+     Fil-C never registers the list with the kernel, so this has to handle
+     PI mutexes as well.  */
   if (!__nptl_set_robust_list_avail
       && __builtin_expect (robust != (void *) &pd->robust_head, 0))
     {
       do
 	{
+	  /* Robust PI futexes are signaled by setting bit 0.  */
+	  uintptr_t pi = (uintptr_t) robust & 1;
+	  robust = (void *) ((uintptr_t) robust & ~(uintptr_t) 1);
+
 	  struct __pthread_mutex_s *this = (struct __pthread_mutex_s *)
 	    ((char *) robust - offsetof (struct __pthread_mutex_s,
 					 __list.__next));
@@ -468,9 +472,15 @@ start_thread (void *arg)
 # endif
 	  this->__list.__next = NULL;
 
-	  atomic_fetch_or_acquire (&this->__lock, FUTEX_OWNER_DIED);
-	  futex_wake ((unsigned int *) &this->__lock, 1,
-		      /* XYZ */ FUTEX_SHARED);
+	  /* Remove the TID like the kernel does it.  The kernel wakes the
+	     next waiter of a PI mutex itself when this thread is gone.  */
+	  int oldval = atomic_load_relaxed (&this->__lock);
+	  while (!atomic_compare_exchange_weak_release (
+		   &this->__lock, &oldval,
+		   (oldval & FUTEX_WAITERS) | FUTEX_OWNER_DIED));
+	  if (!pi)
+	    futex_wake ((unsigned int *) &this->__lock, 1,
+			/* XYZ */ FUTEX_SHARED);
 	}
       while (robust != (void *) &pd->robust_head);
     }
