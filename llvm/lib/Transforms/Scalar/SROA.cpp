@@ -1025,7 +1025,9 @@ public:
 /// slices.
 iterator_range<AllocaSlices::partition_iterator> AllocaSlices::partitions() {
   if (verbose) {
+#if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
     errs() << "Iterating partitions of " << AI << "\n";
+#endif
     errs() << "Slices:\n";
     for (Slice S : Slices) {
       errs() << "    BeginOffset = " << S.beginOffset() << ", EndOffset = " << S.endOffset();
