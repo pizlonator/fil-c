@@ -132,6 +132,7 @@ static inline bool filc_running_on_windows(void)
 #include <sys/statvfs.h>
 #include <sys/reboot.h>
 #include <linux/keyctl.h>
+#include <linux/membarrier.h>
 #include <fenv.h>
 #include <dlfcn.h>
 
@@ -10268,13 +10269,54 @@ long filc_native_zsys_pwritev(filc_thread* my_thread, int fd, filc_ptr user_iov_
     return FILC_SYSCALL(my_thread, pwritev(fd, iov, iovcnt, offset));
 }
 
+long filc_native_zsys_preadv2(filc_thread* my_thread, int fd, filc_ptr user_iov_ptr, int iovcnt,
+                              long offset, int flags)
+{
+#if PAS_COSMO
+    PAS_UNUSED_PARAM(my_thread);
+    PAS_UNUSED_PARAM(fd);
+    PAS_UNUSED_PARAM(user_iov_ptr);
+    PAS_UNUSED_PARAM(iovcnt);
+    PAS_UNUSED_PARAM(offset);
+    PAS_UNUSED_PARAM(flags);
+    filc_internal_panic(NULL, "preadv2 not supported.");
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    check_fd(fd);
+    struct iovec* iov = filc_prepare_iovec(my_thread, user_iov_ptr, iovcnt,
+                                           filc_extended_write_access);
+    /* Not every libc has preadv2(). The kernel takes the offset in two halves, but on 64-bit systems the
+       first one holds all of it and the second one is ignored. */
+    return FILC_SYSCALL(my_thread, syscall(SYS_preadv2, fd, iov, iovcnt, offset, 0L, flags));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
+}
+
+long filc_native_zsys_pwritev2(filc_thread* my_thread, int fd, filc_ptr user_iov_ptr, int iovcnt,
+                               long offset, int flags)
+{
+#if PAS_COSMO
+    PAS_UNUSED_PARAM(my_thread);
+    PAS_UNUSED_PARAM(fd);
+    PAS_UNUSED_PARAM(user_iov_ptr);
+    PAS_UNUSED_PARAM(iovcnt);
+    PAS_UNUSED_PARAM(offset);
+    PAS_UNUSED_PARAM(flags);
+    filc_internal_panic(NULL, "pwritev2 not supported.");
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    check_fd(fd);
+    struct iovec* iov = filc_prepare_iovec(my_thread, user_iov_ptr, iovcnt,
+                                           filc_extended_read_access);
+    /* Not every libc has pwritev2(). The kernel takes the offset in two halves, but on 64-bit systems the
+       first one holds all of it and the second one is ignored. */
+    return FILC_SYSCALL(my_thread, syscall(SYS_pwritev2, fd, iov, iovcnt, offset, 0L, flags));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
+}
+
 int filc_native_zsys_getsid(filc_thread* my_thread, int pid)
 {
     return FILC_SYSCALL(my_thread, getsid(pid));
 }
 
-static int mlock_impl(filc_thread* my_thread, filc_ptr addr_ptr, size_t len,
-                      int (*actual_mlock)(const void*, size_t))
+static bool check_mlock_range(filc_ptr addr_ptr, size_t len)
 {
     /* Only check the pointer if len is not zero. If len is zero, still make the syscall, because I am
        guessing someone might do this to check capabilities. */
@@ -10286,9 +10328,17 @@ static int mlock_impl(filc_thread* my_thread, filc_ptr addr_ptr, size_t len,
             /* mlock on memory that was not mmapped returns an error instead of panicking.  Linux says
                that this errno is ENOMEM.  See https://github.com/pizlonator/fil-c/issues/329. */
             filc_set_errno(ENOMEM);
-            return -1;
+            return false;
         }
     }
+    return true;
+}
+
+static int mlock_impl(filc_thread* my_thread, filc_ptr addr_ptr, size_t len,
+                      int (*actual_mlock)(const void*, size_t))
+{
+    if (!check_mlock_range(addr_ptr, len))
+        return -1;
     return FILC_SYSCALL(my_thread, actual_mlock(filc_ptr_ptr(addr_ptr), len));
 }
 
@@ -14358,6 +14408,115 @@ ssize_t filc_native_zsys_copy_file_range(filc_thread* my_thread, int fd_in, filc
     return FILC_SYSCALL(my_thread, copy_file_range(fd_in, (loff_t*)filc_ptr_ptr(off_in_ptr),
                                                    fd_out, (loff_t*)filc_ptr_ptr(off_out_ptr),
                                                    len, flags));
+}
+
+ssize_t filc_native_zsys_readahead(filc_thread* my_thread, int fd, long offset, size_t count)
+{
+#if PAS_COSMO
+    PAS_UNUSED_PARAM(my_thread);
+    PAS_UNUSED_PARAM(fd);
+    PAS_UNUSED_PARAM(offset);
+    PAS_UNUSED_PARAM(count);
+    filc_internal_panic(NULL, "readahead not supported.");
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    check_fd(fd);
+    return FILC_SYSCALL(my_thread, readahead(fd, offset, count));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
+}
+
+int filc_native_zsys_sync_file_range(filc_thread* my_thread, int fd, long offset, long len,
+                                     unsigned flags)
+{
+#if PAS_COSMO
+    PAS_UNUSED_PARAM(my_thread);
+    PAS_UNUSED_PARAM(fd);
+    PAS_UNUSED_PARAM(offset);
+    PAS_UNUSED_PARAM(len);
+    PAS_UNUSED_PARAM(flags);
+    filc_internal_panic(NULL, "sync_file_range not supported.");
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    check_fd(fd);
+    return FILC_SYSCALL(my_thread, sync_file_range(fd, offset, len, flags));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
+}
+
+int filc_native_zsys_mlock2(filc_thread* my_thread, filc_ptr addr_ptr, size_t len, unsigned flags)
+{
+#if PAS_COSMO
+    PAS_UNUSED_PARAM(my_thread);
+    PAS_UNUSED_PARAM(addr_ptr);
+    PAS_UNUSED_PARAM(len);
+    PAS_UNUSED_PARAM(flags);
+    filc_internal_panic(NULL, "mlock2 not supported.");
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    if (!check_mlock_range(addr_ptr, len))
+        return -1;
+    return FILC_SYSCALL(my_thread, mlock2(filc_ptr_ptr(addr_ptr), len, flags));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
+}
+
+int filc_native_zsys_membarrier(filc_thread* my_thread, int cmd, unsigned flags,
+                                filc_cc_cursor* args)
+{
+#if PAS_COSMO
+    PAS_UNUSED_PARAM(my_thread);
+    PAS_UNUSED_PARAM(cmd);
+    PAS_UNUSED_PARAM(flags);
+    PAS_UNUSED_PARAM(args);
+    filc_internal_panic(NULL, "membarrier not supported.");
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    /* The kernel only looks at the third argument if this flag is set, so most callers pass two. */
+    int cpu_id = 0;
+    if (flags & MEMBARRIER_CMD_FLAG_CPU)
+        cpu_id = filc_cc_cursor_get_next_int(my_thread, args);
+    return FILC_SYSCALL(my_thread, syscall(SYS_membarrier, cmd, flags, cpu_id));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
+}
+
+int filc_native_zsys_prlimit(filc_thread* my_thread, int pid, int resource, filc_ptr new_limit_ptr,
+                             filc_ptr old_limit_ptr)
+{
+#if PAS_COSMO
+    PAS_UNUSED_PARAM(my_thread);
+    PAS_UNUSED_PARAM(pid);
+    PAS_UNUSED_PARAM(resource);
+    PAS_UNUSED_PARAM(new_limit_ptr);
+    PAS_UNUSED_PARAM(old_limit_ptr);
+    filc_internal_panic(NULL, "prlimit not supported.");
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    /* Clients expect that this is the 64-bit prlimit. */
+    PAS_ASSERT(sizeof(rlim_t) == 8);
+    if (filc_ptr_ptr(new_limit_ptr))
+        filc_check_read(new_limit_ptr, sizeof(struct rlimit));
+    if (filc_ptr_ptr(old_limit_ptr))
+        filc_check_write(old_limit_ptr, sizeof(struct rlimit));
+    return FILC_SYSCALL(my_thread, prlimit(pid, resource,
+                                           (const struct rlimit*)filc_ptr_ptr(new_limit_ptr),
+                                           (struct rlimit*)filc_ptr_ptr(old_limit_ptr)));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
+}
+
+int filc_native_zsys_execveat(filc_thread* my_thread, int dirfd, filc_ptr pathname_ptr,
+                              filc_ptr argv_ptr, filc_ptr envp_ptr, int flags)
+{
+#if PAS_COSMO
+    PAS_UNUSED_PARAM(my_thread);
+    PAS_UNUSED_PARAM(dirfd);
+    PAS_UNUSED_PARAM(pathname_ptr);
+    PAS_UNUSED_PARAM(argv_ptr);
+    PAS_UNUSED_PARAM(envp_ptr);
+    PAS_UNUSED_PARAM(flags);
+    filc_internal_panic(NULL, "execveat not supported.");
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    check_fd(dirfd);
+    char* pathname = filc_check_and_get_tmp_str(my_thread, pathname_ptr);
+    char** argv = filc_check_and_get_null_terminated_string_array(my_thread, argv_ptr);
+    char** envp =
+        filc_ptr_ptr(envp_ptr)
+        ? filc_check_and_get_null_terminated_string_array(my_thread, envp_ptr)
+        : NULL;
+    return FILC_SYSCALL(my_thread, syscall(SYS_execveat, dirfd, pathname, argv, envp, flags));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
 }
 
 int filc_native_zsys_renameat2(filc_thread* my_thread, int oldfd, filc_ptr old_ptr, int newfd,

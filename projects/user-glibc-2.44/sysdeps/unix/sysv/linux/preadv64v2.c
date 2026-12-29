@@ -18,13 +18,13 @@
 
 #include <sys/uio.h>
 #include <sysdep-cancel.h>
+#include <pizlonated_syscalls.h>
 
 ssize_t
 preadv64v2 (int fd, const struct iovec *vector, int count, off64_t offset,
 	    int flags)
 {
-  ssize_t result = SYSCALL_CANCEL (preadv2, fd, vector, count,
-				   LO_HI_LONG (offset), flags);
+  ssize_t result = zsys_preadv2 (fd, vector, count, offset, flags);
   if (result >= 0 || errno != ENOSYS)
     return result;
 

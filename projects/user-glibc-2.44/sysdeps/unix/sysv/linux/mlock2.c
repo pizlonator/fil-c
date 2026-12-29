@@ -18,21 +18,18 @@
 #include <sys/mman.h>
 #include <errno.h>
 #include <sysdep.h>
+#include <pizlonated_syscalls.h>
 
 int
 mlock2 (const void *addr, size_t length, unsigned int flags)
 {
-#ifdef __ASSUME_MLOCK2
-  return INLINE_SYSCALL_CALL (mlock2, addr, length, flags);
-#else
   if (flags == 0)
-    return INLINE_SYSCALL_CALL (mlock, addr, length);
-  int ret = INLINE_SYSCALL_CALL (mlock2, addr, length, flags);
+    return zsys_mlock (addr, length);
+  int ret = zsys_mlock2 (addr, length, flags);
   if (ret == 0 || errno != ENOSYS)
     return ret;
   /* Treat the missing system call as an invalid (non-zero) flag
      argument.  */
   __set_errno (EINVAL);
   return -1;
-#endif /* __ASSUME_MLOCK2 */
 }

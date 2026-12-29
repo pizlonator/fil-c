@@ -482,6 +482,21 @@ struct futex_args {
 	unsigned long val3;
 };
 
+/* The system calls take the offset in two halves. On 64-bit systems the first one holds all of it. */
+static long preadv2_syscall(int fd, const void* iov, int iovcnt, long offset, long unused_offset,
+                            int flags)
+{
+    (void)unused_offset;
+    return zsys_preadv2(fd, iov, iovcnt, offset, flags);
+}
+
+static long pwritev2_syscall(int fd, const void* iov, int iovcnt, long offset, long unused_offset,
+                             int flags)
+{
+    (void)unused_offset;
+    return zsys_pwritev2(fd, iov, iovcnt, offset, flags);
+}
+
 long zsys_syscall(long n, ...)
 {
     /* The goal is to have this code support all syscalls, but it doesn't do that, yet. So,
@@ -721,6 +736,38 @@ long zsys_syscall(long n, ...)
 
     case SYS_delete_module:
         callee = zsys_delete_module;
+        break;
+
+    case SYS_preadv2:
+        callee = preadv2_syscall;
+        break;
+
+    case SYS_pwritev2:
+        callee = pwritev2_syscall;
+        break;
+
+    case SYS_readahead:
+        callee = zsys_readahead;
+        break;
+
+    case SYS_sync_file_range:
+        callee = zsys_sync_file_range;
+        break;
+
+    case SYS_mlock2:
+        callee = zsys_mlock2;
+        break;
+
+    case SYS_membarrier:
+        callee = zsys_membarrier;
+        break;
+
+    case SYS_prlimit64:
+        callee = zsys_prlimit;
+        break;
+
+    case SYS_execveat:
+        callee = zsys_execveat;
         break;
 
 	/* FIXME: Implement more syscalls! */
