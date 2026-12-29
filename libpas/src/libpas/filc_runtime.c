@@ -100,6 +100,7 @@ static inline bool filc_running_on_windows(void)
 #include <sys/io.h>
 #endif
 #include <sys/personality.h>
+#include <sys/fanotify.h>
 #include <sys/fsuid.h>
 #include <sys/inotify.h>
 #include <sys/klog.h>
@@ -153,7 +154,6 @@ int landlock_create_ruleset(const struct landlock_ruleset_attr *, size_t, unsign
 
 #if PAS_GLIBC
 #include <sys/pidfd.h>
-#include <sys/fanotify.h>
 #endif
 
 #ifdef __x86_64__
@@ -13920,23 +13920,20 @@ int filc_native_zsys_process_mrelease(filc_thread* my_thread, int pidfd, unsigne
 
 int filc_native_zsys_fanotify_init(filc_thread* my_thread, unsigned flags, unsigned event_flags)
 {
-#if PAS_GLIBC
-    return FILC_SYSCALL(my_thread, fanotify_init(flags, event_flags));
-#else
+#if PAS_COSMO
     PAS_UNUSED_PARAM(my_thread);
     PAS_UNUSED_PARAM(flags);
     PAS_UNUSED_PARAM(event_flags);
     filc_internal_panic(NULL, "fanotify_init not supported.");
-#endif
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    return FILC_SYSCALL(my_thread, fanotify_init(flags, event_flags));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
 }
 
 int filc_native_zsys_fanotify_mark(filc_thread* my_thread, int fd, unsigned flags,
                                    unsigned long long mask, int dfd, filc_ptr path_ptr)
 {
-#if PAS_GLIBC
-    char* path = filc_check_and_get_tmp_str(my_thread, path_ptr);
-    return FILC_SYSCALL(my_thread, fanotify_mark(fd, flags, mask, dfd, path));
-#else
+#if PAS_COSMO
     PAS_UNUSED_PARAM(my_thread);
     PAS_UNUSED_PARAM(fd);
     PAS_UNUSED_PARAM(flags);
@@ -13944,7 +13941,11 @@ int filc_native_zsys_fanotify_mark(filc_thread* my_thread, int fd, unsigned flag
     PAS_UNUSED_PARAM(dfd);
     PAS_UNUSED_PARAM(path_ptr);
     filc_internal_panic(NULL, "fanotify_mark not supported.");
-#endif
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    /* The path is NULL if the mark is for the directory itself or for FAN_MARK_FLUSH. */
+    char* path = filc_check_and_get_tmp_str_or_null(my_thread, path_ptr);
+    return FILC_SYSCALL(my_thread, fanotify_mark(fd, flags, mask, dfd, path));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
 }
 
 int filc_native_zsys_timerfd_create(filc_thread* my_thread, int clockid, int flags)

@@ -18,14 +18,13 @@
    <https://www.gnu.org/licenses/>.  */
 
 #include <sys/fanotify.h>
-#include <sysdep.h>
+#include <pizlonated_syscalls.h>
 
 int
 __fanotify_mark (int fd, unsigned int flags, uint64_t mask, int dirfd,
 	         const char *pathname)
 {
-  return INLINE_SYSCALL_CALL (fanotify_mark, fd, flags, SYSCALL_LL64 (mask),
-			      dirfd, pathname);
+  return zsys_fanotify_mark (fd, flags, mask, dirfd, pathname);
 }
 #ifdef VERSION_fanotify_mark
 # include <shlib-compat.h>
