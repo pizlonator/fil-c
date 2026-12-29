@@ -24,7 +24,7 @@ static void test_ptsname(void)
 
 static void test_spawn(void)
 {
-    /* musl's posix_spawn opens a pipe. The second free file descriptor belongs to it in the child,
+    /* posix_spawn opens a pipe. The second free file descriptor belongs to it in the child,
        so that a file action cannot use it as a source. In the caller, it is not open. */
     int fds[2];
     ZASSERT(!pipe(fds));
