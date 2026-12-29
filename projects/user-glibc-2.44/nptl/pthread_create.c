@@ -234,11 +234,10 @@ static int create_thread (struct pthread *pd, const struct pthread_attr *attr,
 	{
 	  assert (*stopped_start);
 
-	  int res = INTERNAL_SYSCALL_CALL (sched_setaffinity, pd->tid,
-					   attr->extension->cpusetsize,
-					   attr->extension->cpuset);
-	  if (__glibc_unlikely (INTERNAL_SYSCALL_ERROR_P (res)))
-	    return INTERNAL_SYSCALL_ERRNO (res);
+	  if (__glibc_unlikely (zsys_sched_setaffinity (
+				  pd->tid, attr->extension->cpusetsize,
+				  attr->extension->cpuset) != 0))
+	    return errno;
 	}
 
       /* Set the scheduling parameters.  */
@@ -246,10 +245,9 @@ static int create_thread (struct pthread *pd, const struct pthread_attr *attr,
 	{
 	  assert (*stopped_start);
 
-	  int res = INTERNAL_SYSCALL_CALL (sched_setscheduler, pd->tid,
-					   pd->schedpolicy, &pd->schedparam);
-	  if (__glibc_unlikely (INTERNAL_SYSCALL_ERROR_P (res)))
-	    return INTERNAL_SYSCALL_ERRNO (res);
+	  if (__glibc_unlikely (zsys_sched_setscheduler (
+				  pd->tid, pd->schedpolicy, &pd->schedparam) != 0))
+	    return errno;
 	}
     }
 
