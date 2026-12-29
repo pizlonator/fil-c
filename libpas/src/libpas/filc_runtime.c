@@ -10105,7 +10105,8 @@ int filc_native_zsys_utimensat(filc_thread* my_thread, int dirfd, filc_ptr path_
                                filc_ptr times_ptr, int flags)
 {
     check_fd(dirfd);
-    char* path = filc_check_and_get_tmp_str(my_thread, path_ptr);
+    /* If the path is NULL, Linux changes the file that the descriptor refers to. */
+    char* path = filc_check_and_get_tmp_str_or_null(my_thread, path_ptr);
     if (filc_ptr_ptr(times_ptr))
         filc_check_read(times_ptr, sizeof(struct timespec) * 2);
     return FILC_SYSCALL(my_thread, utimensat(dirfd, path,
@@ -11661,7 +11662,8 @@ int filc_native_zsys_futimesat(filc_thread* my_thread, int fd, filc_ptr path_ptr
     check_fd(fd);
     if (filc_ptr_ptr(times_ptr))
         filc_check_read(times_ptr, sizeof(struct timeval) * 2);
-    char* path = filc_check_and_get_tmp_str(my_thread, path_ptr);
+    /* If the path is NULL, Linux changes the file that the descriptor refers to. */
+    char* path = filc_check_and_get_tmp_str_or_null(my_thread, path_ptr);
     return FILC_SYSCALL(my_thread, futimesat(fd, path,
                                              (const struct timeval*)filc_ptr_ptr(times_ptr)));
 }
