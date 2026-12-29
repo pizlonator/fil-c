@@ -1,0 +1,13 @@
+return:
+  success
+libraries:
+  liblibrary:
+    isBundle: false
+    files:
+      - library.c
+output-includes:
+  - "interposed library call ok"
+extraLinkerArgs:
+  "-Lfilc/test-output/interposedlibcall -llibrary"
+extraLDPath:
+  "filc/test-output/interposedlibcall"
