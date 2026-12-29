@@ -11046,7 +11046,8 @@ int filc_native_zsys_acct(filc_thread* my_thread, filc_ptr file_ptr)
     PAS_UNUSED_PARAM(file_ptr);
     filc_internal_panic(NULL, "acct not supported.");
 #else /* PAS_COSMO -> so !PAS_COSMO */
-    char* file = filc_check_and_get_tmp_str(my_thread, file_ptr);
+    /* NULL turns process accounting off. */
+    char* file = filc_check_and_get_tmp_str_or_null(my_thread, file_ptr);
     filc_exit(my_thread);
     int result = acct(file);
     int my_errno = errno;
@@ -14023,7 +14024,8 @@ int filc_native_zsys_quotactl(filc_thread* my_thread, int cmd, filc_ptr special_
 #else /* PAS_COSMO -> so !PAS_COSMO */
     char* special = filc_check_and_get_tmp_str_or_null(my_thread, special_ptr);
     char* addr = NULL;
-    switch (cmd >> SUBCMDSHIFT) {
+    /* The commands have their highest bit set after QCMD(), so this needs an unsigned shift. */
+    switch ((unsigned)cmd >> SUBCMDSHIFT) {
     case Q_QUOTAON:
         addr = filc_check_and_get_tmp_str_or_null(my_thread, addr_ptr);
         break;

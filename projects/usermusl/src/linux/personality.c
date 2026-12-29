@@ -3,6 +3,6 @@
 #ifdef SYS_personality
 int personality(unsigned long persona)
 {
-	return syscall(SYS_personality, persona);
+	return zsys_personality(persona);
 }
 #endif

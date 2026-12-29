@@ -15,6 +15,7 @@ char *tempnam(const char *dir, const char *pfx)
 	size_t l, dl, pl;
 	int try;
 	int r;
+	int saved_errno = errno;
 
 	if (!dir) dir = P_tmpdir;
 	if (!pfx) pfx = "temp";
@@ -36,12 +37,11 @@ char *tempnam(const char *dir, const char *pfx)
 
 	for (try=0; try<MAXTRIES; try++) {
 		__randname(s+l-6);
-#ifdef SYS_readlink
-		r = __syscall(SYS_readlink, s, (char[1]){0}, 1);
-#else
-		r = __syscall(SYS_readlinkat, AT_FDCWD, s, (char[1]){0}, 1);
-#endif
-		if (r == -ENOENT) return strdup(s);
+		r = zsys_readlink(s, (char[1]){0}, 1);
+		if (r < 0 && errno == ENOENT) {
+			errno = saved_errno;
+			return strdup(s);
+		}
 	}
 	return 0;
 }
