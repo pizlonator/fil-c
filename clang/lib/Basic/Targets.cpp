@@ -773,6 +773,16 @@ TargetInfo::CreateTargetInfo(DiagnosticsEngine &Diags,
                              const std::shared_ptr<TargetOptions> &Opts) {
   llvm::Triple Triple(llvm::Triple::normalize(Opts->Triple));
 
+  // Only these targets have a data layout for Fil-C.
+  bool IsKnownArch = Triple.getArch() != llvm::Triple::UnknownArch;
+  bool IsFilCArch = Triple.getArch() == llvm::Triple::x86_64 ||
+                    Triple.getArch() == llvm::Triple::aarch64;
+  if (IsKnownArch &&
+      (!IsFilCArch || Triple.isX32() || !Triple.isOSBinFormatELF())) {
+    Diags.Report(diag::err_target_unsupported_by_filc) << Triple.str();
+    return nullptr;
+  }
+
   // Construct the target
   std::unique_ptr<TargetInfo> Target = AllocateTarget(Triple, *Opts);
   if (!Target) {
