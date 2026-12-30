@@ -2135,6 +2135,10 @@ class Pizlonator {
     return threadFieldPtr(Thread, 12, "filc_thread_cc_outline_size_ptr", InsertBefore);
   }
 
+  Value* threadCarrierPtr(Value* Thread, Instruction* InsertBefore) {
+    return threadFieldPtr(Thread, 13, "filc_thread_carrier_ptr", InsertBefore);
+  }
+
   Value* flightPtrPtr(Value* P, Instruction* InsertBefore) {
     if (isa<ConstantAggregateZero>(P))
       return RawNull;
@@ -8714,7 +8718,11 @@ class Pizlonator {
             FT->getNumParams() == 0 &&
             !FT->isVarArg() &&
             FT->getReturnType() == RawPtrTy) {
-          CI->replaceAllUsesWith(flightPtrForPayload(MyThread, CI));
+          // While running a fiber, MyThread is the execution of the fiber, not the thread.
+          Instruction* Carrier = new LoadInst(
+            RawPtrTy, threadCarrierPtr(MyThread, CI), "filc_carrier", CI);
+          Carrier->setDebugLoc(CI->getDebugLoc());
+          CI->replaceAllUsesWith(flightPtrForPayload(Carrier, CI));
           Erasify();
           return true;
         }
@@ -17117,6 +17125,7 @@ public:
     ThreadMembers.push_back(RawPtrTy); // cc_outline_buffer, index 10
     ThreadMembers.push_back(RawPtrTy); // cc_outline_aux_buffer, index 11
     ThreadMembers.push_back(IntPtrTy); // cc_outline_size, index 12
+    ThreadMembers.push_back(RawPtrTy); // carrier, index 13
     ThreadTy = StructType::create(ThreadMembers, "filc_thread_ish");
     ThreadLayout = DL.getStructLayout(ThreadTy);
     assert(!(ThreadLayout->getElementOffset(8) & (CCAlignment - 1)));

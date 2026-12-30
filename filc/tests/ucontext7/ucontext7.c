@@ -14,13 +14,17 @@ static pthread_t main_thread;
 static pthread_t started_thread;
 static bool ok;
 
+/* glibc declares pthread_self() as const, so a direct call could reuse the result from before the
+   switch. */
+static pthread_t (*volatile get_self)(void) = pthread_self;
+
 static void func1(void)
 {
     zprintf("in func1\n");
-    ZASSERT(pthread_self() == started_thread);
+    ZASSERT(get_self() == started_thread);
     swapcontext(&ctx_func1, &ctx_main);
     zprintf("in func1 again!\n");
-    ZASSERT(pthread_self() == main_thread);
+    ZASSERT(get_self() == main_thread);
     ok = true;
 }
 

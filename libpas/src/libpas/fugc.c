@@ -367,7 +367,7 @@ static void do_parallel_work_impl(worker_function my_worker, const char* name)
 
 static const char* pollcheck_message_for_thread(filc_thread* thread)
 {
-    if (filc_get_my_thread() == thread)
+    if (filc_get_my_thread() == thread->exec)
         return "by mutator";
     PAS_ASSERT(!filc_get_my_thread());
     return "by collector";
@@ -383,7 +383,7 @@ static void dump_handshake(filc_thread* thread, const char* handshake_name)
         pas_log("[%d] fugc: %s handshake with thread %u (%p) %s\n",
                 pas_getpid(), handshake_name, thread->tid, thread, pollcheck_message_for_thread(thread));
         if (fugc_verbose >= VERBOSE_HANDSHAKE_STACKS) {
-            filc_thread_dump_stack(thread, pas_log_stream);
+            filc_thread_dump_stack(thread->exec, pas_log_stream);
             pas_lock_unlock(&dump_handshake_lock);
         }
     }

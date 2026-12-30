@@ -620,13 +620,18 @@ static PAS_ALWAYS_INLINE void filc_thread_mark_roots(filc_thread* my_thread,
     
     filc_thread_assert_participates_in_pollchecks(my_thread);
 
-    filc_mark_outgoing_ptrs_in_allocation_roots(&my_thread->allocation_roots, marker);
-    filc_mark_outgoing_ptrs_in_frames(my_thread->top_frame, marker, stack);
-    filc_mark_outgoing_ptrs_in_native_frames(my_thread->top_native_frame, marker, stack);
+    /* This is called for carriers. The execution cannot change under us, since we are either the
+       thread itself or we are holding its lock while it is exited. */
+    filc_thread* exec = my_thread->exec;
+    marker.mark(stack, filc_object_for_special_payload(exec));
+
+    filc_mark_outgoing_ptrs_in_allocation_roots(&exec->allocation_roots, marker);
+    filc_mark_outgoing_ptrs_in_frames(exec->top_frame, marker, stack);
+    filc_mark_outgoing_ptrs_in_native_frames(exec->top_native_frame, marker, stack);
 
     size_t index;
     for (index = FILC_NUM_UNWIND_REGISTERS; index--;)
-        PAS_ASSERT(filc_ptr_is_totally_null(my_thread->unwind_registers[index]));
+        PAS_ASSERT(filc_ptr_is_totally_null(exec->unwind_registers[index]));
 
     for (index = filc_object_array_num_objects(&my_thread->thread_locals); index--;)
         marker.mark(stack, filc_object_array_at(&my_thread->thread_locals, index));

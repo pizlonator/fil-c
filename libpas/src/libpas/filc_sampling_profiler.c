@@ -138,7 +138,7 @@ static void profiler_handshake_callback(filc_thread* my_thread, void* arg)
     bmalloc_initialize_allocation_config(&allocation_config);
     pas_lock_lock(&profiler_function_map_lock);
     filc_frame* frame;
-    for (frame = my_thread->top_frame; frame; frame = frame->parent) {
+    for (frame = my_thread->exec->top_frame; frame; frame = frame->parent) {
         const filc_origin* outer_origin = frame->origin;
         for (const filc_origin* origin = frame->origin;
              origin;
