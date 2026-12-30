@@ -18460,6 +18460,13 @@ public:
       GlobalAlias::create(Int8Ty, 0, GlobalVariable::ExternalLinkage, UE.Name, UE.Aliasee, &M);
     }
 
+    // A fiber can be resumed by another thread, so any call can return on another thread. The code
+    // generator must not reuse the address of a thread's variables after a call.
+    for (Function& F : M) {
+      if (!F.isDeclaration())
+        F.addFnAttr("may-switch-threads");
+    }
+
     if (lightVerbose || verbose)
       errs() << "Here's the pizlonated module:\n" << M << "\n";
     assert(!verifyModule(M, &errs()));
