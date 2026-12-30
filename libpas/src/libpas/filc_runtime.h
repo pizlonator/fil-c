@@ -796,6 +796,13 @@ struct PAS_ALIGNED(FILC_CC_ALIGNMENT) filc_thread {
 
     filc_fiber_context* current_fiber_context;
     filc_fiber_context* switching_to_fiber_context;
+
+    /* The context that is suspended on the thread's own stack, if there is one. There can be at most
+       one, since a stack is either running or it is suspended by one call to swapcontext. */
+    filc_fiber_context* native_stack_fiber_context;
+
+    /* Where to jump to if the thread exits while running on the stack of a fiber. */
+    jmp_buf* exit_jmp_buf;
 #endif /* FILC_HAS_FIBER_CONTEXT */
 
     pas_system_mutex lock; /* We grab all of these during fork(). */
@@ -2317,6 +2324,10 @@ PAS_API void filc_thread_assert_participates_in_pollchecks(filc_thread* my_threa
 
 PAS_API void filc_thread_clean_up_after_marking(filc_thread* my_thread);
 PAS_API void filc_thread_assert_no_grey_fibers(filc_thread* my_thread);
+#if FILC_HAS_FIBER_CONTEXT
+/* Call this when returning to thread->exit_jmp_buf. */
+PAS_NO_RETURN PAS_API void filc_thread_exit_after_jump(void);
+#endif /* FILC_HAS_FIBER_CONTEXT */
 PAS_API void filc_thread_donate(filc_thread* my_thread);
 
 static inline bool filc_origin_node_is_inline_frame(const filc_origin_node* origin_node)
