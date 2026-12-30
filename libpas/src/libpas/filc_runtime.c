@@ -8195,15 +8195,21 @@ filc_ptr filc_native_zfiber_context_new(filc_thread* my_thread)
     return filc_ptr_for_special_payload_with_manual_tracking(result);
 }
 
-void filc_fiber_context_destruct(filc_fiber_context* fiber_context)
+static void destruct_native_frames(filc_fiber_context* fiber_context)
 {
-    static const bool verbose = false;
-    
     filc_native_frame* native_frame;
     for (native_frame = fiber_context->top_native_frame;
          native_frame;
          native_frame = native_frame->parent)
         filc_native_frame_destruct(native_frame);
+    fiber_context->top_native_frame = NULL;
+}
+
+void filc_fiber_context_destruct(filc_fiber_context* fiber_context)
+{
+    static const bool verbose = false;
+
+    destruct_native_frames(fiber_context);
 
     filc_raw_ptr_array_destruct(&fiber_context->allocation_roots);
 
@@ -8227,6 +8233,11 @@ void filc_fiber_context_destruct(filc_fiber_context* fiber_context)
         }
         pas_lock_unlock(&stack_owner->lock);
     }
+}
+
+static bool filc_fiber_context_is_on_fiber_stack(filc_fiber_context* fiber_context)
+{
+    return fiber_context->stack || fiber_context->stack_owner;
 }
 
 void fiber_context_send_sigset_to_user(filc_fiber_context* fiber_context)
@@ -8373,6 +8384,8 @@ static filc_thread* finish_switch_to_fiber_context(void)
         pas_lock_unlock(&my_thread->current_fiber_context->lock);
     }
     my_thread->current_fiber_context = fiber_context;
+    if (my_thread->native_stack_fiber_context == fiber_context)
+        my_thread->native_stack_fiber_context = NULL;
     pas_lock_unlock(&fiber_context->lock);
 
     return my_thread;
@@ -8532,6 +8545,10 @@ void filc_native_zfiber_context_swapcontext(filc_thread* my_thread, filc_ptr fro
         from_fiber_context->is_grey = true;
     }
     from_fiber_context->state = filc_fiber_context_runnable;
+    if (!filc_fiber_context_is_on_fiber_stack(from_fiber_context)) {
+        PAS_ASSERT(!my_thread->native_stack_fiber_context);
+        my_thread->native_stack_fiber_context = from_fiber_context;
+    }
 
     from_fiber_context->top_frame = my_thread->top_frame;
     my_thread->top_frame = NULL;
@@ -8554,6 +8571,46 @@ void filc_native_zfiber_context_swapcontext(filc_thread* my_thread, filc_ptr fro
     PAS_ASSERT(hopefully_my_thread == my_thread);
     PAS_ASSERT(my_thread->current_fiber_context == from_fiber_context);
     PAS_ASSERT(from_fiber_context->state == filc_fiber_context_running);
+}
+
+/* If a thread exits while it is running a fiber, then the context that is suspended on the thread's own
+   stack can never be resumed, but the user can still hold on to it. Its frames are about to go away
+   together with the stack, so make sure that the GC does not look for them. */
+static void retire_native_stack_fiber_context(filc_thread* thread)
+{
+    filc_fiber_context* fiber_context = thread->native_stack_fiber_context;
+    if (!fiber_context)
+        return;
+
+    pas_lock_lock(&fiber_context->lock);
+    PAS_ASSERT(fiber_context->state == filc_fiber_context_runnable);
+    PAS_ASSERT(!filc_fiber_context_is_on_fiber_stack(fiber_context));
+    fiber_context->top_frame = NULL;
+    destruct_native_frames(fiber_context);
+    filc_raw_ptr_array_destruct(&fiber_context->allocation_roots);
+    filc_raw_ptr_array_construct(&fiber_context->allocation_roots);
+    /* This is what setcontext does to the context that it leaves behind. */
+    fiber_context->state = filc_fiber_context_running;
+    pas_lock_unlock(&fiber_context->lock);
+
+    thread->native_stack_fiber_context = NULL;
+}
+
+/* The fibers that the thread switched away from during marking are waiting for the thread's next
+   handshake. There won't be another one if the thread exits, but the fibers can still be alive. */
+static void scan_grey_fibers(filc_thread* thread)
+{
+    size_t index;
+    for (index = thread->grey_fibers.size; index--;) {
+        filc_fiber_context* fiber_context = (filc_fiber_context*)thread->grey_fibers.array[index];
+        pas_lock_lock(&fiber_context->lock);
+        if (filc_current_marking_state && fiber_context->is_grey) {
+            filc_fiber_context_mark_saved_state_holding_lock(
+                fiber_context, FUGC_MARKER, &thread->mark_stack);
+        }
+        pas_lock_unlock(&fiber_context->lock);
+    }
+    filc_raw_ptr_array_reset(&thread->grey_fibers);
 }
 #else /* FILC_HAS_FIBER_CONTEXT -> so !FILC_HAS_FIBER_CONTEXT */
 filc_ptr filc_native_zfiber_context_new(filc_thread* my_thread)
@@ -9546,6 +9603,11 @@ int filc_native_zsys_fork_impl(filc_thread* my_thread)
             thread->next_thread = NULL;
             if (thread != my_thread) {
                 if (!thread->is_stopping) {
+#if FILC_HAS_FIBER_CONTEXT
+                    /* The libc of the child can reuse the stack of the dead thread. */
+                    retire_native_stack_fiber_context(thread);
+                    scan_grey_fibers(thread);
+#endif /* FILC_HAS_FIBER_CONTEXT */
                     fugc_donate(&thread->mark_stack);
                     stop_thread_allocators(thread);
                 }
@@ -15102,6 +15164,8 @@ void filc_native_zthread_set_self_cookie(filc_thread* my_thread, filc_ptr cookie
     }
 }
 
+PAS_NO_RETURN static void finish_thread_exit(filc_thread* thread);
+
 void filc_native_zthread_exit(filc_thread* thread, filc_ptr result)
 {
     static const bool verbose = false;
@@ -15127,6 +15191,9 @@ void filc_native_zthread_exit(filc_thread* thread, filc_ptr result)
         filc_pop_native_frame(thread, thread->top_native_frame);
     }
     thread->allocation_roots.size = 0;
+#if FILC_HAS_FIBER_CONTEXT
+    retire_native_stack_fiber_context(thread);
+#endif /* FILC_HAS_FIBER_CONTEXT */
 
     sigset_t set;
     pas_reasonably_fill_sigset(&set);
@@ -15137,11 +15204,40 @@ void filc_native_zthread_exit(filc_thread* thread, filc_ptr result)
     /* Make sure that we handle all signals before we get to the exit below. */
     handle_deferred_signals(thread);
 
+#if FILC_HAS_FIBER_CONTEXT
+    /* If we are on the stack of a fiber, then nothing keeps that stack alive once the GC no longer
+       sees this thread. So, do the rest on the thread's own stack. */
+    if (thread->current_fiber_context
+        && filc_fiber_context_is_on_fiber_stack(thread->current_fiber_context))
+        _longjmp(*thread->exit_jmp_buf, 1);
+#endif /* FILC_HAS_FIBER_CONTEXT */
+
+    finish_thread_exit(thread);
+}
+
+#if FILC_HAS_FIBER_CONTEXT
+void filc_thread_exit_after_jump(void)
+{
+    finish_thread_exit(filc_get_my_thread());
+}
+#endif /* FILC_HAS_FIBER_CONTEXT */
+
+static void finish_thread_exit(filc_thread* thread)
+{
+    static const bool verbose = false;
+
+    unsigned tid = thread->tid;
+
+#if FILC_HAS_FIBER_CONTEXT
+    thread->current_fiber_context = NULL;
+    scan_grey_fibers(thread);
+#endif /* FILC_HAS_FIBER_CONTEXT */
+
     /* Free the compiler-cache outline buffers. They exist only to serve Fil-C ABI calls: they hold
        the outline argument/return slots that instrumented code accesses via
        filc_thread_cc_slot_at_offset() and filc_thread_cc_aux_slot_at_offset(). The last thing this
        thread does that can make a Fil-C ABI call is running the user signal handlers inside
-       handle_deferred_signals() above; everything that follows is pure runtime bookkeeping. So
+       handle_deferred_signals() earlier; everything that follows is pure runtime bookkeeping. So
        this is the earliest point at which the buffers are dead, and freeing them here keeps the
        TLC operations below tidy: pas_thread_local_cache_destroy() below is the last thing this
        thread does with the libpas allocators while it can still be stopped. */
@@ -15285,6 +15381,13 @@ static void* start_thread(void* arg)
 
     if (verbose)
         pas_log("thread %u calling main function\n", tid);
+
+#if FILC_HAS_FIBER_CONTEXT
+    jmp_buf exit_jmp_buf;
+    if (_setjmp(exit_jmp_buf))
+        filc_thread_exit_after_jump();
+    thread->exit_jmp_buf = &exit_jmp_buf;
+#endif /* FILC_HAS_FIBER_CONTEXT */
 
     filc_exception_and_ptr result = filc_call_user_thread_main(
         thread, filc_flight_ptr_load(thread, &thread->thread_main), arg_ptr);
