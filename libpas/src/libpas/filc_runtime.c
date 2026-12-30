@@ -6465,6 +6465,11 @@ static size_t demote_cc_from_heap(filc_thread* my_thread, filc_ptr ptr, const fi
         "alignment requirement of %zu bytes not met; in this case ptr %% %zu = %zu (ptr = %s).",
         FILC_WORD_SIZE, FILC_WORD_SIZE, (size_t)filc_ptr_ptr(ptr) % FILC_WORD_SIZE,
         filc_ptr_to_new_string(ptr));
+    FILC_CHECK(
+        filc_ptr_ptr(ptr) >= filc_ptr_lower(ptr),
+        origin,
+        "cannot access pointer with ptr < lower (ptr = %s).",
+        filc_ptr_to_new_string(ptr));
 
     size_t available = filc_ptr_available(ptr);
     if (!available)
