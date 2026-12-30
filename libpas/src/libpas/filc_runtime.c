@@ -8318,6 +8318,17 @@ static void check_target_context(filc_thread* my_thread, filc_fiber_context* fib
     check_context_ownership(my_thread, fiber_context);
 }
 
+/* A signal can arrive after the stack pointer has been switched but before
+   finish_switch_to_fiber_context() has run. signal_pizlonator() then compares an address on the new
+   stack to the limit of the old one, which looks like a stack overflow if the new stack is at a lower
+   address. So, use the lower one of the two limits during the switch. */
+static void prepare_stack_limit_for_switch(filc_thread* my_thread,
+                                           filc_fiber_context* to_fiber_context)
+{
+    if ((char*)to_fiber_context->stack_limit.stack_limit < (char*)my_thread->stack_limit)
+        my_thread->stack_limit = to_fiber_context->stack_limit.stack_limit;
+}
+
 void filc_native_zfiber_context_setcontext(filc_thread* my_thread, filc_ptr fiber_context_ptr)
 {
     filc_check_access_special(fiber_context_ptr, FILC_SPECIAL_TYPE_FIBER_CONTEXT);
@@ -8330,6 +8341,7 @@ void filc_native_zfiber_context_setcontext(filc_thread* my_thread, filc_ptr fibe
     my_thread->current_fiber_context = NULL;
     my_thread->switching_to_fiber_context = fiber_context;
     fiber_context_receive_sigset_from_user(fiber_context);
+    prepare_stack_limit_for_switch(my_thread, fiber_context);
     setcontext(&fiber_context->context);
     PAS_ASSERT(!"Should not be reached");
 }
@@ -8534,6 +8546,7 @@ void filc_native_zfiber_context_swapcontext(filc_thread* my_thread, filc_ptr fro
     PAS_ASSERT(my_thread->current_fiber_context == from_fiber_context);
     my_thread->switching_to_fiber_context = to_fiber_context;
     fiber_context_receive_sigset_from_user(to_fiber_context);
+    prepare_stack_limit_for_switch(my_thread, to_fiber_context);
     PAS_ASSERT(!swapcontext(&from_fiber_context->context, &to_fiber_context->context));
 
     filc_thread* hopefully_my_thread = finish_switch_to_fiber_context();
