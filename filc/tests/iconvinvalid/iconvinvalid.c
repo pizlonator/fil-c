@@ -53,9 +53,46 @@ static void test_euc_kr(void)
     ZASSERT(!iconv_close(cd));
 }
 
+struct character {
+    const char* gb18030;
+    const char* utf8;
+};
+
+/* Characters with four bytes, before and after the surrogates and outside the BMP. */
+static const struct character characters[] = {
+    { "\x81\x30\x81\x30", "\xc2\x80" },
+    { "\x81\x30\xd1\x33", "\xcf\xbf" },
+    { "\x81\x36\xa3\x35", "\xe1\xbf\xbf" },
+    { "\x82\x35\x8f\x33", "\xe9\xbe\xa6" },
+    { "\x83\x36\xc7\x38", "\xed\x9f\xbf" },
+    { "\x84\x30\xb2\x32", "\xef\xac\x80" },
+    { "\x84\x31\xa4\x39", "\xef\xbf\xbf" },
+    { "\x90\x30\x81\x30", "\xf0\x90\x80\x80" },
+    { "\x94\x39\xfc\x36", "\xf0\x9f\x98\x80" },
+    { "\xe3\x32\x9a\x35", "\xf4\x8f\xbf\xbf" },
+};
+
+static void test_gb18030(void)
+{
+    char output[8];
+    iconv_t cd = iconv_open("UTF-8", "GB18030");
+    if (cd == (iconv_t)-1)
+        return;
+
+    for (int round = 0; round < 1000; ++round) {
+        for (size_t i = 0; i < sizeof(characters) / sizeof(characters[0]); ++i) {
+            size_t size = strlen(characters[i].utf8);
+            ZASSERT(convert(cd, characters[i].gb18030, 4, output, sizeof(output)) == (int)size);
+            ZASSERT(!memcmp(output, characters[i].utf8, size));
+        }
+    }
+    ZASSERT(!iconv_close(cd));
+}
+
 int main(void)
 {
     test_euc_kr();
+    test_gb18030();
     printf("iconv ok\n");
     return 0;
 }
