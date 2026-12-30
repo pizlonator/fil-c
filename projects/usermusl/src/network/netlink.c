@@ -28,8 +28,21 @@ static int __netlink_enumerate(int fd, unsigned int seq, int type, int af,
 	if (r < 0) return r;
 
 	while (1) {
-		r = recv(fd, u.buf, sizeof(u.buf), MSG_DONTWAIT);
+		struct sockaddr_nl snl;
+		struct msghdr mh = {
+			.msg_name = &snl,
+			.msg_namelen = sizeof snl,
+			.msg_iov = &(struct iovec){
+				.iov_base = u.buf,
+				.iov_len = sizeof u.buf,
+			},
+			.msg_iovlen = 1,
+		};
+		r = recvmsg(fd, &mh, MSG_DONTWAIT);
 		if (r <= 0) return -1;
+		/* Ignore truncated or non-kernels-source messages that may
+		 * be unsafe to parse without further validation. */
+		if ((mh.msg_flags & MSG_TRUNC) || snl.nl_pid) continue;
 		for (h = &u.reply; NLMSG_OK(h, (void*)&u.buf[r]); h = NLMSG_NEXT(h)) {
 			if (h->nlmsg_type == NLMSG_DONE) return 0;
 			if (h->nlmsg_type == NLMSG_ERROR) return -1;
