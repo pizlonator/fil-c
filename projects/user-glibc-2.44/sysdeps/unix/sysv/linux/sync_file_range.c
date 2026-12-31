@@ -18,16 +18,10 @@
 
 #include <fcntl.h>
 #include <sysdep-cancel.h>
+#include <pizlonated_syscalls.h>
 
 int
 sync_file_range (int fd, __off64_t offset, __off64_t len, unsigned int flags)
 {
-#if defined (__NR_sync_file_range2)
-  return SYSCALL_CANCEL (sync_file_range2, fd, flags, SYSCALL_LL64 (offset),
-			 SYSCALL_LL64 (len));
-#elif defined (__NR_sync_file_range)
-  return SYSCALL_CANCEL (sync_file_range, fd,
-			 __ALIGNMENT_ARG SYSCALL_LL64 (offset),
-			 SYSCALL_LL64 (len), flags);
-#endif
+  return zsys_sync_file_range (fd, offset, len, flags);
 }

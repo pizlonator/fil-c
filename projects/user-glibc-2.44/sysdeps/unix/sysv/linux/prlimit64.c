@@ -20,13 +20,13 @@
 #include <sys/resource.h>
 #undef prlimit
 #include <sysdep.h>
+#include <pizlonated_syscalls.h>
 
 int
 __prlimit64 (pid_t pid, enum __rlimit_resource resource,
 	     const struct rlimit64 *new_rlimit, struct rlimit64 *old_rlimit)
 {
-  return INLINE_SYSCALL_CALL (prlimit64, pid, resource, new_rlimit,
-			      old_rlimit);
+  return zsys_prlimit (pid, resource, new_rlimit, old_rlimit);
 }
 #ifdef VERSION_prlimit64
 # include <shlib-compat.h>
