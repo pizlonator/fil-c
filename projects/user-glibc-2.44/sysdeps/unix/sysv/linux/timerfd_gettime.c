@@ -19,32 +19,12 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <time.h>
-#include <sysdep.h>
-#include <kernel-features.h>
+#include <pizlonated_syscalls.h>
 
 int
 __timerfd_gettime64 (int fd, struct __itimerspec64 *value)
 {
-#ifndef __NR_timerfd_gettime64
-# define __NR_timerfd_gettime64 __NR_timerfd_gettime
-#endif
-
-#ifdef __ASSUME_TIME64_SYSCALLS
-  return INLINE_SYSCALL_CALL (timerfd_gettime64, fd, value);
-#else
-  int ret = INLINE_SYSCALL_CALL (timerfd_gettime64, fd, value);
-  if (ret == 0 || errno != ENOSYS)
-    return ret;
-  struct itimerspec its32;
-  int retval = INLINE_SYSCALL_CALL (timerfd_gettime, fd, &its32);
-  if (retval == 0)
-    {
-      value->it_interval = valid_timespec_to_timespec64 (its32.it_interval);
-      value->it_value = valid_timespec_to_timespec64 (its32.it_value);
-    }
-
-  return retval;
-#endif
+  return zsys_timerfd_gettime (fd, value);
 }
 
 #if __TIMESIZE != 64

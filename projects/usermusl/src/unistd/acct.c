@@ -4,5 +4,5 @@
 
 int acct(const char *filename)
 {
-	return syscall(SYS_acct, filename);
+	return zsys_acct(filename);
 }

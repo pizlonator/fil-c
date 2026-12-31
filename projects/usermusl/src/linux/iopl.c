@@ -5,6 +5,6 @@
 
 int iopl(int level)
 {
-	return syscall(SYS_iopl, level);
+	return zsys_iopl(level);
 }
 #endif

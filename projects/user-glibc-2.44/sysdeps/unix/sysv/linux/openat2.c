@@ -17,12 +17,12 @@
    <https://www.gnu.org/licenses/>.  */
 
 #include <fcntl.h>
-#include <sysdep-cancel.h>
+#include <pizlonated_syscalls.h>
 
 int
 __openat2 (int dfd, const char *filename,
 	   const struct open_how *how, size_t usize)
 {
-  return SYSCALL_CANCEL (openat2, dfd, filename, how, usize);
+  return zsys_openat2 (dfd, filename, how, usize);
 }
 weak_alias (__openat2, openat2)

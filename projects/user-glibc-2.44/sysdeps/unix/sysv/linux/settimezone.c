@@ -16,10 +16,9 @@
    License along with the GNU C Library; if not, see
    <http://www.gnu.org/licenses/>.  */
 
-#include <errno.h>
 #include <sys/time.h>
 #include <stddef.h>
-#include <sysdep.h>
+#include <pizlonated_syscalls.h>
 
 /* Set the system-wide timezone.
    This call is restricted to the super-user.
@@ -28,10 +27,5 @@
 int
 __settimezone (const struct timezone *tz)
 {
-#ifdef __NR_settimeofday
-  return INLINE_SYSCALL_CALL (settimeofday, NULL, tz);
-#else
-  __set_errno (ENOSYS);
-  return -1;
-#endif
+  return zsys_settimeofday (NULL, tz);
 }

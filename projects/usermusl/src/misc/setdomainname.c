@@ -4,5 +4,5 @@
 
 int setdomainname(const char *name, size_t len)
 {
-	return syscall(SYS_setdomainname, name, len);
+	return zsys_setdomainname(name, len);
 }
