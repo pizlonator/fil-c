@@ -51,6 +51,14 @@ filc_ptr filc_native_zsys_dlsym(filc_thread* my_thread, filc_ptr handle_ptr, fil
     filc_safety_panic(NULL, "cannot do dlsym in static build.");
 }
 
+filc_ptr filc_native_zsys_dlsym_next(filc_thread* my_thread, filc_ptr symbol_ptr, filc_ptr caller_ptr)
+{
+    PAS_UNUSED_PARAM(my_thread);
+    PAS_UNUSED_PARAM(symbol_ptr);
+    PAS_UNUSED_PARAM(caller_ptr);
+    filc_safety_panic(NULL, "cannot do dlsym in static build.");
+}
+
 filc_ptr filc_native_zsys_dlvsym(filc_thread* my_thread, filc_ptr handle_ptr, filc_ptr symbol_ptr,
                                  filc_ptr version_ptr)
 {

@@ -2367,6 +2367,11 @@ hidden void *__dlsym(void *restrict p, const char *restrict s, void *restrict ra
 	return res;
 }
 
+void *yolo_dlsym_next(const char *restrict s, void *ra)
+{
+	return __dlsym(RTLD_NEXT, s, ra);
+}
+
 hidden void *__dlsym_redir_time64(void *restrict p, const char *restrict s, void *restrict ra)
 {
 #if _REDIR_TIME64

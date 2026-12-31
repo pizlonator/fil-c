@@ -1,0 +1,17 @@
+return:
+  success
+libraries:
+  libfirst:
+    isBundle: false
+    files:
+      - first.c
+  libsecond:
+    isBundle: false
+    files:
+      - second.c
+output-includes:
+  - "dlsym next ok"
+extraLinkerArgs:
+  "-Lfilc/test-output/dlsymnext -lfirst -lsecond"
+extraLDPath:
+  "filc/test-output/dlsymnext"

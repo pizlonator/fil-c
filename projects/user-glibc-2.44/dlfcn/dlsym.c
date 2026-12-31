@@ -26,6 +26,8 @@
 void *
 ___dlsym (void *handle, const char *name)
 {
+  if (handle == RTLD_NEXT)
+    return zsys_dlsym_next (name, __builtin_return_address (0));
   return zsys_dlsym (handle, name);
 }
 versioned_symbol (libc, ___dlsym, dlsym, GLIBC_2_34);
@@ -38,6 +40,8 @@ compat_symbol (libdl, ___dlsym, dlsym, GLIBC_2_0);
 void *
 ___dlsym (void *handle, const char *name)
 {
+  if (handle == RTLD_NEXT)
+    return zsys_dlsym_next (name, __builtin_return_address (0));
   return zsys_dlsym (handle, name);
 }
 weak_alias (___dlsym, dlsym)

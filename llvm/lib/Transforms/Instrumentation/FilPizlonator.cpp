@@ -17528,6 +17528,15 @@ public:
 
         PutImplIntoComdat(F, NewF);
 
+        // The function object must always lead to the implementation in this module. If another
+        // library exports a function with the same name, the dynamic linker may prefer that one for
+        // NewF. It cannot do that for a private alias.
+        Constant* ImplForObject = NewF;
+        if (!NewF->hasLocalLinkage() && !FJITC) {
+          ImplForObject = GlobalAlias::create(
+            ImplFuncTy, 0, GlobalValue::PrivateLinkage, "pizlonatedFIO_" + F->getName(), NewF, &M);
+        }
+
         if (F->getLinkage() == GlobalValue::ExternalLinkage && !UsesCallee) {
           std::ostringstream buf;
           buf << "pizlonatedFI" << Signature << "_" << std::string(F->getName());
@@ -17558,8 +17567,8 @@ public:
                     IntPtrTy, static_cast<uintptr_t>(ObjectFlags) << ObjectAuxFlagsShift)) }),
             ConstantStruct::get(
               FunctionPayloadTy,
-              { Signature == GenericSignature ? RawNull : NewF,
-                Signature == GenericSignature ? NewF : calleeEntrypointThunk(
+              { Signature == GenericSignature ? RawNull : ImplForObject,
+                Signature == GenericSignature ? ImplForObject : calleeEntrypointThunk(
                   Signature, AIs, NormalizedRetType),
                 ConstantInt::get(Int64Ty, Signature) }) });
         NewObjectG->setInitializer(NewObjC);
