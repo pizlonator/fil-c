@@ -7,7 +7,13 @@ int pthread_setschedparam(pthread_t t, int policy, const struct sched_param *par
 	sigset_t set;
 	__block_app_sigs(&set);
 	LOCK(t->killlock);
-	r = !t->tid ? ESRCH : -zsys_sched_setscheduler(t->tid, policy, param);
+	if (!t->tid) {
+		r = ESRCH;
+	} else {
+		int saved_errno = errno;
+		r = zsys_sched_setscheduler(t->tid, policy, param) ? errno : 0;
+		errno = saved_errno;
+	}
 	UNLOCK(t->killlock);
 	__restore_sigs(&set);
 	return r;

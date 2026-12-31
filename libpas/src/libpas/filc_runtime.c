@@ -11732,8 +11732,14 @@ int filc_native_zsys_setresuid(filc_thread* my_thread, unsigned ruid, unsigned e
 int filc_native_zsys_sched_setparam(filc_thread* my_thread, int pid, filc_ptr param_buf)
 {
     filc_check_read(param_buf, sizeof(struct sched_param));
+#if PAS_COSMO
     return FILC_SYSCALL(
         my_thread, sched_setparam(pid, (const struct sched_param*)filc_ptr_ptr(param_buf)));
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    /* musl's sched_setparam always fails with ENOSYS. */
+    return FILC_SYSCALL(my_thread, syscall(SYS_sched_setparam, pid,
+                                           (const struct sched_param*)filc_ptr_ptr(param_buf)));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
 }
 
 int filc_native_zsys_sched_getparam(filc_thread* my_thread, int pid, filc_ptr param_buf)
@@ -11752,9 +11758,15 @@ int filc_native_zsys_sched_setscheduler(filc_thread* my_thread, int pid, int pol
                                         filc_ptr param_buf)
 {
     filc_check_read(param_buf, sizeof(struct sched_param));
+#if PAS_COSMO
     return FILC_SYSCALL(
         my_thread, sched_setscheduler(pid, policy,
                                       (const struct sched_param*)filc_ptr_ptr(param_buf)));
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    /* musl's sched_setscheduler always fails with ENOSYS. */
+    return FILC_SYSCALL(my_thread, syscall(SYS_sched_setscheduler, pid, policy,
+                                           (const struct sched_param*)filc_ptr_ptr(param_buf)));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
 }
 
 int filc_native_zsys_sched_getscheduler(filc_thread* my_thread, int pid)
