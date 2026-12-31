@@ -99,7 +99,7 @@ static int child(void *args_vp)
 			case FDOP_DUP2:
 				fd = op->srcfd;
 				if (fd == p) {
-					ret = -EBADF;
+					errno = EBADF;
 					goto fail;
 				}
 				if (fd != op->fd) {

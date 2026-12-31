@@ -96,6 +96,19 @@ maybe_script_execute (struct posix_spawn_args *args)
     }
 }
 
+/* The caller does not know about the error pipe, so a file action can use the
+   file descriptor of the pipe for something else.  Move the pipe away.  */
+static bool
+move_err_pipe (struct posix_spawn_args *args)
+{
+  int fd = __dup (args->err_pipe[1]);
+  if (fd == -1)
+    return false;
+  __close_nocancel (args->err_pipe[1]);
+  args->err_pipe[1] = fd;
+  return true;
+}
+
 /* Function used in the clone call to setup the signals mask, posix_spawn
    attributes, and file actions.  It run on its own stack (provided by the
    posix_spawn call).  */
@@ -187,6 +200,9 @@ __spawni_child (void *arguments)
 	  switch (action->tag)
 	    {
 	    case spawn_do_close:
+	      /* The caller has not opened the error pipe.  */
+	      if (action->action.close_action.fd == args->err_pipe[1])
+		break;
 	      if (__close_nocancel (action->action.close_action.fd) != 0)
 		{
 		  if (!have_fdlimit)
@@ -204,6 +220,10 @@ __spawni_child (void *arguments)
 
 	    case spawn_do_open:
 	      {
+		if (action->action.open_action.fd == args->err_pipe[1]
+		    && !move_err_pipe (args))
+		  goto fail;
+
 		/* POSIX states that if fildes was already an open file descriptor,
 		   it shall be closed before the new file is opened.  This avoid
 		   potential issues when posix_spawn plus addopen action is called
@@ -236,6 +256,15 @@ __spawni_child (void *arguments)
 	      break;
 
 	    case spawn_do_dup2:
+	      if (action->action.dup2_action.fd == args->err_pipe[1])
+		{
+		  errno = EBADF;
+		  goto fail;
+		}
+	      if (action->action.dup2_action.newfd == args->err_pipe[1]
+		  && !move_err_pipe (args))
+		goto fail;
+
 	      /* Austin Group issue #411 requires adddup2 action with source
 		 and destination being equal to remove close-on-exec flag.  */
 	      if (action->action.dup2_action.fd
@@ -267,9 +296,10 @@ __spawni_child (void *arguments)
 	    case spawn_do_closefrom:
 	      {
 		int lowfd = action->action.closefrom_action.from;
-                if (lowfd < args->err_pipe[1])
+                if (lowfd <= args->err_pipe[1])
                   {
-                    if (zsys_close_range (lowfd, args->err_pipe[1] - 1, 0) != 0)
+                    if (lowfd < args->err_pipe[1]
+                        && zsys_close_range (lowfd, args->err_pipe[1] - 1, 0) != 0)
                       goto fail;
                     if (zsys_close_range (args->err_pipe[1] + 1, ~0U, 0) != 0)
                       goto fail;
