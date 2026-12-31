@@ -568,6 +568,14 @@ long zsys_syscall(long n, ...)
         callee = zsys_perf_event_open;
         break;
 
+    case SYS_rt_sigqueueinfo:
+        callee = zsys_rt_sigqueueinfo;
+        break;
+
+    case SYS_rt_tgsigqueueinfo:
+        callee = zsys_rt_tgsigqueueinfo;
+        break;
+
     case SYS_gettid:
         callee = zthread_self_id;
         break;

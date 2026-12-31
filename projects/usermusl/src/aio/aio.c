@@ -6,7 +6,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <sys/auxv.h>
-#include "syscall.h"
+#include <pizlonated_syscalls.h>
 #include "atomic.h"
 #include "pthread_impl.h"
 #include "aio_impl.h"
@@ -200,7 +200,7 @@ static void cleanup(void *ctx)
 			.si_pid = getpid(),
 			.si_uid = getuid()
 		};
-		__syscall(SYS_rt_sigqueueinfo, si.si_pid, si.si_signo, &si);
+		zsys_rt_sigqueueinfo(si.si_pid, si.si_signo, &si);
 	}
 	if (sev.sigev_notify == SIGEV_THREAD) {
 		a_store(&__pthread_self()->cancel, 0);

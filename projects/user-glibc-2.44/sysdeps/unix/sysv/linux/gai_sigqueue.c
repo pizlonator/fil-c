@@ -21,8 +21,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <sysdep.h>
-#include <sys/syscall.h>
+#include <pizlonated_syscalls.h>
 
 #include "gai_misc.h"
 
@@ -42,6 +41,6 @@ __gai_sigqueue (int sig, const union sigval val, pid_t caller_pid)
   info.si_uid = __getuid ();
   info.si_value = val;
 
-  return INLINE_SYSCALL (rt_sigqueueinfo, 3, info.si_pid, sig, &info);
+  return zsys_rt_sigqueueinfo (info.si_pid, sig, &info);
 }
 libc_hidden_def (__gai_sigqueue)

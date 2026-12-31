@@ -14195,6 +14195,46 @@ int filc_native_zsys_sigqueue(filc_thread* my_thread, int pid, int sig, filc_ptr
     return FILC_SYSCALL(my_thread, sigqueue(pid, sig, sigval));
 }
 
+int filc_native_zsys_rt_sigqueueinfo(filc_thread* my_thread, int pid, int sig, filc_ptr info_ptr)
+{
+#if PAS_COSMO
+    PAS_UNUSED_PARAM(my_thread);
+    PAS_UNUSED_PARAM(pid);
+    PAS_UNUSED_PARAM(sig);
+    PAS_UNUSED_PARAM(info_ptr);
+    filc_internal_panic(NULL, "rt_sigqueueinfo not supported.");
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    if (is_unsafe_signal_for_kill(sig)) {
+        filc_set_errno(ENOSYS);
+        return -1;
+    }
+    /* The kernel sets si_signo to sig, so the handler never sees another signal number. */
+    filc_check_read(info_ptr, sizeof(siginfo_t));
+    return FILC_SYSCALL(my_thread, syscall(SYS_rt_sigqueueinfo, pid, sig, filc_ptr_ptr(info_ptr)));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
+}
+
+int filc_native_zsys_rt_tgsigqueueinfo(filc_thread* my_thread, int tgid, int tid, int sig,
+                                       filc_ptr info_ptr)
+{
+#if PAS_COSMO
+    PAS_UNUSED_PARAM(my_thread);
+    PAS_UNUSED_PARAM(tgid);
+    PAS_UNUSED_PARAM(tid);
+    PAS_UNUSED_PARAM(sig);
+    PAS_UNUSED_PARAM(info_ptr);
+    filc_internal_panic(NULL, "rt_tgsigqueueinfo not supported.");
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    if (is_unsafe_signal_for_kill(sig)) {
+        filc_set_errno(ENOSYS);
+        return -1;
+    }
+    filc_check_read(info_ptr, sizeof(siginfo_t));
+    return FILC_SYSCALL(my_thread, syscall(SYS_rt_tgsigqueueinfo, tgid, tid, sig,
+                                           filc_ptr_ptr(info_ptr)));
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
+}
+
 int filc_native_zsys_openat(filc_thread* my_thread, int dirfd, filc_ptr path_ptr, int flags,
                             filc_cc_cursor* args)
 {

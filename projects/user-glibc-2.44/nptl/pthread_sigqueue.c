@@ -21,13 +21,12 @@
 #include <unistd.h>
 #include <pthreadP.h>
 #include <tls.h>
-#include <sysdep.h>
+#include <pizlonated_syscalls.h>
 #include <shlib-compat.h>
 
 int
 __pthread_sigqueue (pthread_t threadid, int signo, const union sigval value)
 {
-#ifdef __NR_rt_tgsigqueueinfo
   struct pthread *pd = (struct pthread *) threadid;
 
   /* Force load of pd->tid into local variable or register.  Otherwise
@@ -55,13 +54,12 @@ __pthread_sigqueue (pthread_t threadid, int signo, const union sigval value)
   info.si_value = value;
 
   /* We have a special syscall to do the work.  */
-  int val = INTERNAL_SYSCALL_CALL (rt_tgsigqueueinfo, pid, tid, signo,
-				   &info);
-  return (INTERNAL_SYSCALL_ERROR_P (val)
-	  ? INTERNAL_SYSCALL_ERRNO (val) : 0);
-#else
-  return ENOSYS;
-#endif
+  int saved_errno = errno;
+  int result = 0;
+  if (zsys_rt_tgsigqueueinfo (pid, tid, signo, &info) < 0)
+    result = errno;
+  __set_errno (saved_errno);
+  return result;
 }
 versioned_symbol (libc, __pthread_sigqueue, pthread_sigqueue, GLIBC_2_34);
 

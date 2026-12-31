@@ -20,7 +20,7 @@
 # include <limits.h>
 # include <pthread.h>
 # include <signal.h>
-# include <sysdep.h>
+# include <pizlonated_syscalls.h>
 
 # define aio_start_notify_thread __aio_start_notify_thread
 # define aio_create_helper_thread __aio_create_helper_thread
@@ -30,8 +30,7 @@ __aio_start_notify_thread (void)
 {
   sigset_t ss;
   sigemptyset (&ss);
-  INTERNAL_SYSCALL_CALL (rt_sigprocmask, SIG_SETMASK, &ss, NULL,
-			 __NSIG_BYTES);
+  zsys_sigprocmask (SIG_SETMASK, &ss, NULL);
 }
 
 static inline int
@@ -52,14 +51,12 @@ __aio_create_helper_thread (pthread_t *threadp, void *(*tf) (void *),
   sigset_t ss;
   sigset_t oss;
   sigfillset (&ss);
-  INTERNAL_SYSCALL_CALL (rt_sigprocmask, SIG_SETMASK, &ss, &oss,
-			 __NSIG_BYTES);
+  zsys_sigprocmask (SIG_SETMASK, &ss, &oss);
 
   int ret = __pthread_create (threadp, &attr, tf, arg);
 
   /* Restore the signal mask.  */
-  INTERNAL_SYSCALL_CALL (rt_sigprocmask, SIG_SETMASK, &oss, NULL,
-			 __NSIG_BYTES);
+  zsys_sigprocmask (SIG_SETMASK, &oss, NULL);
 
   __pthread_attr_destroy (&attr);
   return ret;
