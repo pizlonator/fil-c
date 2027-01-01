@@ -4,6 +4,11 @@
 
 #define NETLINK_ROUTE 0
 
+struct sockaddr_nl {
+	unsigned short nl_family, __pad;
+	unsigned nl_pid, nl_groups;
+};
+
 struct nlmsghdr {
 	uint32_t	nlmsg_len;
 	uint16_t	nlmsg_type;
