@@ -12,6 +12,7 @@
 
 #include "llvm/Transforms/Instrumentation/FilPizlonator.h"
 
+#include <llvm/ADT/SetVector.h>
 #include <llvm/Analysis/BlockFrequencyInfo.h>
 #include <llvm/Analysis/BranchProbabilityInfo.h>
 #include <llvm/Analysis/CFG.h>
@@ -1724,7 +1725,11 @@ class Pizlonator {
   std::unordered_set<CombinedDI> CombinedDIs;
   std::unordered_map<std::pair<const CombinedDI*, const CombinedDI*>,
                      const CombinedDI*> CombinedDIMaker;
-  std::unordered_map<DILocation*, const CombinedDI*> BasicDIs;
+  struct BasicDI {
+    const CombinedDI* DI;
+    size_t Order;
+  };
+  std::unordered_map<DILocation*, BasicDI> BasicDIs;
   
   std::unordered_map<std::string, GlobalVariable*> Strings;
   std::unordered_map<FunctionOriginKey, GlobalVariable*> FunctionOrigins;
@@ -1736,6 +1741,7 @@ class Pizlonator {
   std::unordered_map<CallBase*, unsigned> Setjmps;
   std::unordered_map<Type*, Constant*> CCTypes;
   std::unordered_map<Instruction*, std::vector<AccessCheckWithDI>> ChecksForInst;
+  std::unordered_map<Value*, size_t> PointerOrder;
   std::unordered_map<OptimizedAccessCheckOriginKey, GlobalVariable*> OptimizedAccessCheckOrigins;
   std::unordered_map<OptimizedAlignmentContradictionOriginKey,
                      GlobalVariable*> OptimizedAlignmentContradictionOrigins;
@@ -3580,6 +3586,16 @@ class Pizlonator {
     recordLowers(V, V->getType(), V, InsertBefore);
   }
 
+  // CombinedDI uses set equality. Emit its members in first-seen order so that
+  // the origin table doesn't depend on the addresses of debug locations.
+  SmallVector<DILocation*, 4> orderedLocations(const CombinedDI& DI) const {
+    SmallVector<DILocation*, 4> Result(DI.Locations.begin(), DI.Locations.end());
+    std::sort(Result.begin(), Result.end(), [&] (DILocation* A, DILocation* B) {
+      return BasicDIs.at(A).Order < BasicDIs.at(B).Order;
+    });
+    return Result;
+  }
+
   Constant* optimizedAccessCheckOrigin(
     int64_t Size, int64_t Alignment, int64_t AlignmentOffset, bool NeedsWrite, DebugLoc ScheduledDI,
     const CombinedDI* SemanticDI) {
@@ -3605,7 +3621,7 @@ class Pizlonator {
     StructType* ST = StructType::get(C, { Int32Ty, Int8Ty, Int8Ty, Int8Ty, RawPtrTy, AT });
     std::vector<Constant*> SemanticDICs;
     if (SemanticDI) {
-      for (DILocation* DI : SemanticDI->Locations)
+      for (DILocation* DI : orderedLocations(*SemanticDI))
         SemanticDICs.push_back(getOrigin(DI));
     }
     SemanticDICs.push_back(RawNull);
@@ -3654,7 +3670,7 @@ class Pizlonator {
     StructType* ST = StructType::get(C, { RawPtrTy, RawPtrTy, AT });
     std::vector<Constant*> SemanticDICs;
     if (SemanticDI) {
-      for (DILocation* DI : SemanticDI->Locations)
+      for (DILocation* DI : orderedLocations(*SemanticDI))
         SemanticDICs.push_back(getOrigin(DI));
     }
     SemanticDICs.push_back(RawNull);
@@ -3811,6 +3827,13 @@ class Pizlonator {
     if (verbose)
       errs() << "Raw checks: " << Checks << "\n";
     canonicalizeAccessChecks(Checks);
+    // Set operations group checks by pointer address. Emit the groups in reverse
+    // first-use order, preserving the canonical order of checks within each group.
+    if (!Checks.empty() && Checks.front().CanonicalPtr != Checks.back().CanonicalPtr) {
+      std::stable_sort(Checks.begin(), Checks.end(), [&] (const auto& A, const auto& B) {
+        return PointerOrder.at(A.CanonicalPtr) > PointerOrder.at(B.CanonicalPtr);
+      });
+    }
     if (verbose)
       errs() << "Canonicalized checks: " << Checks << "\n";
 
@@ -4969,6 +4992,7 @@ class Pizlonator {
     }
 
     PtrAndOffset PAO = canonicalizePtr(HighP);
+    PointerOrder.try_emplace(PAO.HighP, PointerOrder.size());
     if (verbose)
       errs() << "PAO = " << *PAO.HighP << ", offset = " << PAO.Offset << "\n";
 
@@ -5347,9 +5371,9 @@ class Pizlonator {
   const CombinedDI* basicDI(DILocation* Loc) {
     auto Iter = BasicDIs.find(Loc);
     if (Iter != BasicDIs.end())
-      return Iter->second;
+      return Iter->second.DI;
     const CombinedDI* Result = hashConsDI(CombinedDI(Loc));
-    BasicDIs[Loc] = Result;
+    BasicDIs.emplace(Loc, BasicDI{ Result, BasicDIs.size() });
     return Result;
   }
 
@@ -5988,6 +6012,7 @@ class Pizlonator {
     if (verbose)
       errs() << "Scheduling checks for " << OldF->getName() << "\n";
 
+    PointerOrder.clear();
     ChecksForInst.clear();
     
     for (BasicBlock* BB : Blocks) {
@@ -16645,7 +16670,8 @@ class Pizlonator {
       }
     }
 
-    std::unordered_set<AllocaInst*> Allocas;
+    // Create lazy allocas in entry block order.
+    SetVector<AllocaInst*> Allocas;
 
     for (Instruction& I : F.getEntryBlock()) {
       if (AllocaInst* AI = dyn_cast<AllocaInst>(&I)) {
@@ -16791,6 +16817,7 @@ class Pizlonator {
 
     for (AllocaInst* AI : Allocas) {
       assert(!AI->hasNUsesOrMore(1));
+      AlwaysLive.erase(AI);
       AI->eraseFromParent();
     }
 

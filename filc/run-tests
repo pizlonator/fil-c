@@ -496,7 +496,9 @@ $testDirectory.each_entry {
                 clang = "clang"
                 extraOpts = ""
             end
-            outp.puts "#{$compilerPrefix}#{$pizfix}/../build/bin/#{clang} -c -o #{Shellwords.shellescape(outputPath + entry)}.o #{Shellwords.shellescape(fullPath + entry)} -Ifilc/tests #{optFlags} -g #{extraOpts} >> #{Shellwords.shellescape(compilerOutput)} 2>&1"
+            object = Shellwords.shellescape(outputPath + entry) + ".o"
+            compile = "#{$compilerPrefix}#{$pizfix}/../build/bin/#{clang} -c -o #{object} #{Shellwords.shellescape(fullPath + entry)} -Ifilc/tests #{optFlags} -g #{extraOpts} >> #{Shellwords.shellescape(compilerOutput)} 2>&1"
+            outp.puts compile
             if expectedReturn == "compileFailure"
                 outp.puts "if [ $? -eq 0 ]"
                 outp.puts "then"
@@ -511,6 +513,15 @@ $testDirectory.each_entry {
                 outp.puts "    cat #{Shellwords.shellescape(compilerOutput)}"
                 outp.puts "    exit 1"
                 outp.puts "fi"
+            end
+            if manifest["checkReproducibility"]
+                # Perturb glibc's allocator without changing the compiler arguments.
+                outp.puts "cp #{object} #{object}.reference || exit 1"
+                [0, 2].each {
+                    | count |
+                    outp.puts "GLIBC_TUNABLES=glibc.malloc.tcache_count=#{count} #{compile} || { cat #{Shellwords.shellescape(compilerOutput)}; exit 1; }"
+                    outp.puts "cmp #{object}.reference #{object} || exit 1"
+                }
             end
         }
         if expectedReturn == "compileFailure"
