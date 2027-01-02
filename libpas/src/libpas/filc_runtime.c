@@ -166,6 +166,13 @@ int landlock_create_ruleset(const struct landlock_ruleset_attr *, size_t, unsign
 #ifndef SYS_listmount
 #define SYS_listmount 458
 #endif
+#ifndef LANDLOCK_ACCESS_NET_BIND_TCP /* Kernel headers before Linux 6.7. */
+#define LANDLOCK_RULE_NET_PORT 2
+struct landlock_net_port_attr {
+    uint64_t allowed_access;
+    uint64_t port;
+};
+#endif
 
 PAS_BEGIN_EXTERN_C;
 
@@ -12526,6 +12533,10 @@ int filc_native_zsys_landlock_add_rule(filc_thread* my_thread, int fd, int rule_
     switch (rule_type) {
     case LANDLOCK_RULE_PATH_BENEATH:
         filc_check_read(rule_attr_ptr, sizeof(struct landlock_path_beneath_attr));
+        break;
+
+    case LANDLOCK_RULE_NET_PORT:
+        filc_check_read(rule_attr_ptr, sizeof(struct landlock_net_port_attr));
         break;
 
     default:
