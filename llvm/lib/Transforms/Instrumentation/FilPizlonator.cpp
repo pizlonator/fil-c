@@ -16817,6 +16817,7 @@ class Pizlonator {
 
     for (AllocaInst* AI : Allocas) {
       assert(!AI->hasNUsesOrMore(1));
+      AlwaysLive.erase(AI);
       AI->eraseFromParent();
     }
 
