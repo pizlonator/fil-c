@@ -2122,6 +2122,16 @@ def : Pat<(AArch64mrs imm:$id),
 def MOVbaseTLS : Pseudo<(outs GPR64:$dst), (ins),
                        [(set GPR64:$dst, AArch64threadpointer)]>, Sched<[WriteSys]>;
 
+// The same for functions in which a call can return on another thread. The side
+// effect keeps MachineCSE and MachineLICM from moving the read across a call.
+let RecomputePerFunction = 1 in
+def MaySwitchThreads : Predicate<"MF->getFunction().hasFnAttribute(\"may-switch-threads\")">;
+
+let hasSideEffects = 1, AddedComplexity = 1, Predicates = [MaySwitchThreads] in
+def MOVbaseTLSAfterCall : Pseudo<(outs GPR64:$dst), (ins),
+                                [(set GPR64:$dst, AArch64threadpointer)]>,
+                          Sched<[WriteSys]>;
+
 // This gets lowered into a 24-byte instruction sequence
 let Defs = [ X9, X16, X17, NZCV ], Size = 24 in {
 def KCFI_CHECK : Pseudo<

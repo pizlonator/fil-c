@@ -237,6 +237,8 @@ static void check_user_sigaction(filc_ptr ptr, filc_access_kind access_kind)
     filc_check_access(ptr, sizeof(struct sigaction), access_kind);
 }
 
+static void construct_thread_payload(filc_thread* thread);
+
 /* NOTE: Unlike most other allocation functions, this does not track the allocated object properly.
    It registers it with the global thread list. But once the thread is started, it will dispose itself
    once done, and remove it from the list. So, it's necessary to track threads after creating them
@@ -256,6 +258,26 @@ filc_thread* filc_thread_create_with_manual_tracking(filc_thread* my_thread)
         pas_log("created thread: %p, size %zu\n", thread, (size_t)FILC_THREAD_SIZE_WITH_ALLOCATORS);
     PAS_ASSERT(filc_object_for_special_payload(thread) == thread_object);
 
+    construct_thread_payload(thread);
+    thread->carrier = thread;
+    thread->exec = thread;
+
+    /* The rest of the fields are initialized to zero already. */
+
+    filc_store_barrier(my_thread, filc_object_for_special_payload(thread));
+    filc_thread_list_lock_lock();
+    thread->next_thread = filc_first_thread;
+    thread->prev_thread = NULL;
+    if (filc_first_thread)
+        filc_first_thread->prev_thread = thread;
+    filc_first_thread = thread;
+    filc_thread_list_lock_unlock();
+
+    return thread;
+}
+
+static void construct_thread_payload(filc_thread* thread)
+{
     pas_system_mutex_construct(&thread->lock);
     pas_system_condition_construct(&thread->cond);
     filc_raw_ptr_array_construct(&thread->allocation_roots);
@@ -308,20 +330,21 @@ filc_thread* filc_thread_create_with_manual_tracking(filc_thread* my_thread)
 #undef SIZE_CLASS
     PAS_ASSERT(allocator_index == FILC_THREAD_NUM_ALLOCATORS);
     PAS_ASSERT(last_size == FILC_THREAD_MAX_INLINE_SIZE_CLASS);
-
-    /* The rest of the fields are initialized to zero already. */
-
-    filc_store_barrier(my_thread, filc_object_for_special_payload(thread));
-    filc_thread_list_lock_lock();
-    thread->next_thread = filc_first_thread;
-    thread->prev_thread = NULL;
-    if (filc_first_thread)
-        filc_first_thread->prev_thread = thread;
-    filc_first_thread = thread;
-    filc_thread_list_lock_unlock();
-    
-    return thread;
 }
+
+#if FILC_HAS_FIBER_CONTEXT
+/* Creates the execution for a fiber. It is not on the thread list. It is kept alive by the fiber
+   contexts that run under it, and by the carrier while it is running. */
+static filc_thread* fiber_exec_create(filc_thread* my_thread)
+{
+    filc_object* thread_object = filc_allocate_special(
+        my_thread, FILC_THREAD_SIZE_WITH_ALLOCATORS, FILC_CC_ALIGNMENT, FILC_SPECIAL_TYPE_THREAD);
+    filc_thread* exec = (filc_thread*)filc_object_lower(thread_object);
+    construct_thread_payload(exec);
+    exec->is_fiber_exec = true;
+    return exec;
+}
+#endif /* FILC_HAS_FIBER_CONTEXT */
 
 void filc_thread_undo_create(filc_thread* thread)
 {
@@ -351,7 +374,18 @@ void filc_thread_destruct(filc_thread* thread)
     if (verbose)
         pas_log("destructing thread %p\n", thread);
     
-    PAS_ASSERT(thread->has_stopped || thread->error_starting || thread->forked);
+    if (thread->is_fiber_exec) {
+        /* The last context that ran under this execution is gone. If the fiber was abandoned while
+           suspended, then its roots were in the context and not here. */
+        bmalloc_deallocate(thread->cc_outline_buffer);
+        bmalloc_deallocate(thread->cc_outline_aux_buffer);
+        filc_raw_ptr_array_destruct(&thread->allocation_roots);
+        filc_object_array_destruct(&thread->thread_locals);
+#if FILC_HAS_FIBER_CONTEXT
+        filc_raw_ptr_array_destruct(&thread->grey_fibers);
+#endif /* FILC_HAS_FIBER_CONTEXT */
+    } else
+        PAS_ASSERT(thread->has_stopped || thread->error_starting || thread->forked);
 
     filc_mark_stack_destruct(&thread->mark_stack);
 
@@ -917,11 +951,15 @@ size_t filc_count_threads(void)
 
 bool filc_thread_participates_in_handshakes(filc_thread* thread)
 {
+    if (thread->is_fiber_exec)
+        thread = thread->carrier;
     return thread->has_started;
 }
 
 bool filc_thread_participates_in_pollchecks(filc_thread* thread)
 {
+    if (thread->is_fiber_exec)
+        thread = thread->carrier;
     return filc_thread_participates_in_handshakes(thread) && !thread->is_stopping;
 }
 
@@ -966,10 +1004,10 @@ void filc_stop_the_world(void)
 
         pas_system_mutex_lock(&thread->lock);
         for (;;) {
-            uint8_t old_state = thread->state;
+            uint8_t old_state = thread->exec->state;
             PAS_ASSERT(!(old_state & FILC_THREAD_STATE_STOP_REQUESTED));
             uint8_t new_state = old_state | FILC_THREAD_STATE_STOP_REQUESTED;
-            if (pas_compare_and_swap_uint8_weak(&thread->state, old_state, new_state))
+            if (pas_compare_and_swap_uint8_weak(&thread->exec->state, old_state, new_state))
                 break;
         }
         pas_system_mutex_unlock(&thread->lock);
@@ -981,7 +1019,7 @@ void filc_stop_the_world(void)
             continue;
 
         pas_system_mutex_lock(&thread->lock);
-        while ((thread->state & FILC_THREAD_STATE_ENTERED))
+        while ((thread->exec->state & FILC_THREAD_STATE_ENTERED))
             pas_system_condition_wait(&thread->cond, &thread->lock);
         pas_system_mutex_unlock(&thread->lock);
     }
@@ -1025,10 +1063,10 @@ void filc_resume_the_world(void)
 
         pas_system_mutex_lock(&thread->lock);
         for (;;) {
-            uint8_t old_state = thread->state;
+            uint8_t old_state = thread->exec->state;
             PAS_ASSERT(old_state & FILC_THREAD_STATE_STOP_REQUESTED);
             uint8_t new_state = old_state & ~FILC_THREAD_STATE_STOP_REQUESTED;
-            if (pas_compare_and_swap_uint8_weak(&thread->state, old_state, new_state))
+            if (pas_compare_and_swap_uint8_weak(&thread->exec->state, old_state, new_state))
                 break;
         }
         pas_system_condition_broadcast(&thread->cond);
@@ -1056,7 +1094,7 @@ static void run_pollcheck_callback(filc_thread* thread)
        having exited. It doesn't matter.
     
        What matters is that we're holding the lock! */
-    PAS_ASSERT(thread->state & FILC_THREAD_STATE_CHECK_REQUESTED);
+    PAS_ASSERT(thread->exec->state & FILC_THREAD_STATE_CHECK_REQUESTED);
     PAS_ASSERT(thread->pollcheck_callback);
     filc_thread_assert_participates_in_handshakes(thread);
     if (filc_thread_participates_in_pollchecks(thread))
@@ -1064,13 +1102,13 @@ static void run_pollcheck_callback(filc_thread* thread)
     thread->pollcheck_callback = NULL;
     thread->pollcheck_arg = NULL;
     for (;;) {
-        uint8_t old_state = thread->state;
+        uint8_t old_state = thread->exec->state;
         PAS_ASSERT(old_state & FILC_THREAD_STATE_CHECK_REQUESTED);
         uint8_t new_state = old_state & ~FILC_THREAD_STATE_CHECK_REQUESTED;
-        if (pas_compare_and_swap_uint8_weak(&thread->state, old_state, new_state))
+        if (pas_compare_and_swap_uint8_weak(&thread->exec->state, old_state, new_state))
             break;
     }
-    PAS_ASSERT(!(thread->state & FILC_THREAD_STATE_CHECK_REQUESTED));
+    PAS_ASSERT(!(thread->exec->state & FILC_THREAD_STATE_CHECK_REQUESTED));
     PAS_ASSERT(!thread->pollcheck_callback);
     PAS_ASSERT(!thread->pollcheck_arg);
 }
@@ -1081,7 +1119,7 @@ static void run_pollcheck_callback(filc_thread* thread)
    The thread's lock must be held to call this! */
 static bool run_pollcheck_callback_from_handshake(filc_thread* thread)
 {
-    if (!(thread->state & FILC_THREAD_STATE_CHECK_REQUESTED)) {
+    if (!(thread->exec->state & FILC_THREAD_STATE_CHECK_REQUESTED)) {
         PAS_ASSERT(!thread->pollcheck_callback);
         PAS_ASSERT(!thread->pollcheck_arg);
         return true;
@@ -1089,7 +1127,7 @@ static bool run_pollcheck_callback_from_handshake(filc_thread* thread)
 
     PAS_ASSERT(thread->pollcheck_callback);
     
-    if (!(thread->state & FILC_THREAD_STATE_ENTERED)) {
+    if (!(thread->exec->state & FILC_THREAD_STATE_ENTERED)) {
         run_pollcheck_callback(thread);
         return true;
     }
@@ -1141,10 +1179,10 @@ void filc_soft_handshake(void (*callback)(filc_thread* my_thread, void* arg), vo
         thread->pollcheck_arg = arg;
 
         for (;;) {
-            uint8_t old_state = thread->state;
+            uint8_t old_state = thread->exec->state;
             PAS_ASSERT(!(old_state & FILC_THREAD_STATE_CHECK_REQUESTED));
             uint8_t new_state = old_state | FILC_THREAD_STATE_CHECK_REQUESTED;
-            if (pas_compare_and_swap_uint8_weak(&thread->state, old_state, new_state))
+            if (pas_compare_and_swap_uint8_weak(&thread->exec->state, old_state, new_state))
                 break;
         }
         pas_system_mutex_unlock(&thread->lock);
@@ -1194,8 +1232,8 @@ void filc_runtime_threads_handshake(void (*callback)(void* arg), void* arg)
 static void run_pollcheck_callback_if_necessary(filc_thread* my_thread)
 {
     if (my_thread->state & FILC_THREAD_STATE_CHECK_REQUESTED) {
-        run_pollcheck_callback(my_thread);
-        pas_system_condition_broadcast(&my_thread->cond);
+        run_pollcheck_callback(my_thread->carrier);
+        pas_system_condition_broadcast(&my_thread->carrier->cond);
     }
 }
 
@@ -1228,7 +1266,7 @@ void filc_enter(filc_thread* my_thread)
             if (verbose)
                 pas_log("%s: blocking signals\n", __PRETTY_FUNCTION__);
             PAS_ASSERT(!pthread_sigmask(SIG_BLOCK, &fullset, &oldset));
-            pas_system_mutex_lock(&my_thread->lock);
+            pas_system_mutex_lock(&my_thread->carrier->lock);
             PAS_ASSERT(!(my_thread->state & FILC_THREAD_STATE_DEFERRED_SIGNAL));
             PAS_ASSERT(!(my_thread->state & FILC_THREAD_STATE_ENTERED));
             run_pollcheck_callback_if_necessary(my_thread);
@@ -1239,9 +1277,9 @@ void filc_enter(filc_thread* my_thread)
             }
             while ((my_thread->state & FILC_THREAD_STATE_STOP_REQUESTED)) {
                 PAS_ASSERT(!(my_thread->state & FILC_THREAD_STATE_ENTERED));
-                pas_system_condition_wait(&my_thread->cond, &my_thread->lock);
+                pas_system_condition_wait(&my_thread->carrier->cond, &my_thread->carrier->lock);
             }
-            pas_system_mutex_unlock(&my_thread->lock);
+            pas_system_mutex_unlock(&my_thread->carrier->lock);
             if (verbose)
                 pas_log("%s: unblocking signals\n", __PRETTY_FUNCTION__);
             PAS_ASSERT(!pthread_sigmask(SIG_SETMASK, &oldset, NULL));
@@ -1380,9 +1418,9 @@ static void broadcast_if_thread_stopped(filc_thread* my_thread)
         if (verbose)
             pas_log("%s: blocking signals\n", __PRETTY_FUNCTION__);
         PAS_ASSERT(!pthread_sigmask(SIG_BLOCK, &fullset, &oldset));
-        pas_system_mutex_lock(&my_thread->lock);
-        pas_system_condition_broadcast(&my_thread->cond);
-        pas_system_mutex_unlock(&my_thread->lock);
+        pas_system_mutex_lock(&my_thread->carrier->lock);
+        pas_system_condition_broadcast(&my_thread->carrier->cond);
+        pas_system_mutex_unlock(&my_thread->carrier->lock);
         if (verbose)
             pas_log("%s: unblocking signals\n", __PRETTY_FUNCTION__);
         PAS_ASSERT(!pthread_sigmask(SIG_SETMASK, &oldset, NULL));
@@ -1406,10 +1444,10 @@ void filc_exit(filc_thread* my_thread)
         }
 
         if ((old_state & FILC_THREAD_STATE_CHECK_REQUESTED)) {
-            pas_system_mutex_lock(&my_thread->lock);
+            pas_system_mutex_lock(&my_thread->carrier->lock);
             PAS_ASSERT(my_thread->state & FILC_THREAD_STATE_ENTERED);
             run_pollcheck_callback_if_necessary(my_thread);
-            pas_system_mutex_unlock(&my_thread->lock);
+            pas_system_mutex_unlock(&my_thread->carrier->lock);
             continue;
         }
 
@@ -1440,7 +1478,7 @@ void filc_increase_special_signal_deferral_depth(filc_thread* my_thread)
             break;
         uint8_t new_state = old_state & ~FILC_THREAD_STATE_DEFERRED_SIGNAL;
         if (pas_compare_and_swap_uint8_weak(&my_thread->state, old_state, new_state)) {
-            my_thread->have_deferred_signal_special = true;
+            my_thread->carrier->have_deferred_signal_special = true;
             break;
         }
     }
@@ -1449,8 +1487,8 @@ void filc_increase_special_signal_deferral_depth(filc_thread* my_thread)
 static void handle_special_signal_deferral_depth_decrease(filc_thread* my_thread)
 {
     pas_compiler_fence();
-    if (!my_thread->special_signal_deferral_depth && my_thread->have_deferred_signal_special) {
-        my_thread->have_deferred_signal_special = false;
+    if (!my_thread->special_signal_deferral_depth && my_thread->carrier->have_deferred_signal_special) {
+        my_thread->carrier->have_deferred_signal_special = false;
         for (;;) {
             uint8_t old_state = my_thread->state;
             PAS_ASSERT(old_state & FILC_THREAD_STATE_ENTERED);
@@ -1479,6 +1517,8 @@ void filc_defer_signal(filc_thread* my_thread, siginfo_t* info)
 
     PAS_ASSERT(info);
     PAS_ASSERT(info->si_signo);
+
+    my_thread = my_thread->carrier;
     
     sigset_t fullset;
     sigset_t oldset;
@@ -1534,7 +1574,9 @@ void filc_consume_deferred_signals(filc_thread* my_thread)
 
     PAS_ASSERT(filc_thread_is_entered(my_thread));
 
-    if (!my_thread->num_deferred_signals)
+    filc_thread* carrier = my_thread->carrier;
+
+    if (!carrier->num_deferred_signals)
         return;
 
     sigset_t fullset;
@@ -1544,17 +1586,17 @@ void filc_consume_deferred_signals(filc_thread* my_thread)
         pas_log("%s: blocking signals\n", __PRETTY_FUNCTION__);
     PAS_ASSERT(!pthread_sigmask(SIG_BLOCK, &fullset, &oldset));
 
-    size_t num_deferred_signals = my_thread->num_deferred_signals;
+    size_t num_deferred_signals = carrier->num_deferred_signals;
     size_t num_inline_signals = pas_min_uintptr(FILC_INLINE_SIGNAL_QUEUE_SIZE, num_deferred_signals);
     siginfo_t* inline_signals = (siginfo_t*)bmalloc_allocate(
         filc_mul_size(sizeof(siginfo_t), num_inline_signals));
-    memcpy(inline_signals, my_thread->inline_signal_queue,
+    memcpy(inline_signals, carrier->inline_signal_queue,
            filc_mul_size(sizeof(siginfo_t), num_inline_signals));
-    filc_signal_queue_chunk* signal_queue_chunk = my_thread->first_signal_queue_chunk;
+    filc_signal_queue_chunk* signal_queue_chunk = carrier->first_signal_queue_chunk;
 
-    my_thread->num_deferred_signals = 0;
-    my_thread->first_signal_queue_chunk = NULL;
-    my_thread->last_signal_queue_chunk = NULL;
+    carrier->num_deferred_signals = 0;
+    carrier->first_signal_queue_chunk = NULL;
+    carrier->last_signal_queue_chunk = NULL;
     
     if (verbose)
         pas_log("%s: unblocking signals\n", __PRETTY_FUNCTION__);
@@ -1616,7 +1658,7 @@ void filc_consume_deferred_signals(filc_thread* my_thread)
 
 size_t filc_native_znum_deferred_signals(filc_thread* my_thread)
 {
-    return my_thread->num_deferred_signals;
+    return my_thread->carrier->num_deferred_signals;
 }
 
 size_t filc_native_zgc_get_allocation_size(filc_thread* my_thread, filc_ptr ptr)
@@ -1899,7 +1941,7 @@ void filc_thread_stop_allocators(filc_thread* my_thread)
     if (node && version)
         verse_heap_thread_local_cache_node_stop_local_allocators(node, version);
 
-    stop_thread_allocators(my_thread);
+    stop_thread_allocators(my_thread->exec);
 }
 
 void filc_thread_clean_up_after_marking(filc_thread* my_thread)
@@ -1991,7 +2033,7 @@ static void signal_pizlonator(int signum, siginfo_t* info, void* context)
         /* For all we know the user asked for a mask that allows us to recurse, hence the lock-freedom. */
         filc_defer_signal(thread, info);
         if (thread->special_signal_deferral_depth) {
-            thread->have_deferred_signal_special = true;
+            thread->carrier->have_deferred_signal_special = true;
             return;
         }
         for (;;) {
@@ -2390,10 +2432,10 @@ static PAS_NEVER_INLINE void barrier_slowest_path_impl(filc_thread* my_thread, f
 {
     PAS_TESTING_ASSERT(my_thread == filc_get_my_thread());
     PAS_TESTING_ASSERT(my_thread->state & FILC_THREAD_STATE_ENTERED);
-    fugc_mark_slow(&my_thread->mark_stack, object);
-    if (filc_mark_stack_num_objects(&my_thread->mark_stack) > 100
+    fugc_mark_slow(&my_thread->carrier->mark_stack, object);
+    if (filc_mark_stack_num_objects(&my_thread->carrier->mark_stack) > 100
         || !filc_mark_stack_num_objects(&fugc_global_stack))
-        fugc_try_donate(&my_thread->mark_stack);
+        fugc_try_donate(&my_thread->carrier->mark_stack);
 }
 
 static PAS_ALWAYS_INLINE void barrier_impl(filc_thread* my_thread, filc_object* object)
@@ -3344,7 +3386,7 @@ void filc_free(filc_object* object)
 filc_object* filc_allocate_thread_local(filc_thread* my_thread, size_t size, size_t alignment)
 {
     filc_object* result = filc_allocate_with_alignment(my_thread, size, alignment);
-    filc_object_array_push(&my_thread->thread_locals, result);
+    filc_object_array_push(&my_thread->carrier->thread_locals, result);
     return result;
 }
 
@@ -8200,15 +8242,21 @@ filc_ptr filc_native_zfiber_context_new(filc_thread* my_thread)
     return filc_ptr_for_special_payload_with_manual_tracking(result);
 }
 
-void filc_fiber_context_destruct(filc_fiber_context* fiber_context)
+static void destruct_native_frames(filc_fiber_context* fiber_context)
 {
-    static const bool verbose = false;
-    
     filc_native_frame* native_frame;
     for (native_frame = fiber_context->top_native_frame;
          native_frame;
          native_frame = native_frame->parent)
         filc_native_frame_destruct(native_frame);
+    fiber_context->top_native_frame = NULL;
+}
+
+void filc_fiber_context_destruct(filc_fiber_context* fiber_context)
+{
+    static const bool verbose = false;
+
+    destruct_native_frames(fiber_context);
 
     filc_raw_ptr_array_destruct(&fiber_context->allocation_roots);
 
@@ -8232,6 +8280,11 @@ void filc_fiber_context_destruct(filc_fiber_context* fiber_context)
         }
         pas_lock_unlock(&stack_owner->lock);
     }
+}
+
+static bool filc_fiber_context_is_on_fiber_stack(filc_fiber_context* fiber_context)
+{
+    return fiber_context->stack || fiber_context->stack_owner;
 }
 
 void fiber_context_send_sigset_to_user(filc_fiber_context* fiber_context)
@@ -8276,10 +8329,16 @@ static void check_context_ownership(filc_thread* my_thread, filc_fiber_context* 
         filc_object_to_new_string(filc_object_for_special_payload(my_thread)));
 }
 
+/* The context is about to describe the stack that we are running on, so it belongs to the current
+   execution from now on, no matter which thread created it. */
+static void take_context_ownership(filc_thread* my_thread, filc_fiber_context* fiber_context)
+{
+    filc_store_barrier(my_thread, filc_object_for_special_payload(my_thread));
+    fiber_context->owning_thread = my_thread;
+}
+
 void filc_native_zfiber_context_getcontext(filc_thread* my_thread, filc_ptr fiber_context_ptr)
 {
-    PAS_UNUSED_PARAM(my_thread);
-    
     filc_check_access_special(fiber_context_ptr, FILC_SPECIAL_TYPE_FIBER_CONTEXT);
 
     filc_fiber_context* fiber_context = (filc_fiber_context*)filc_ptr_ptr(fiber_context_ptr);
@@ -8291,7 +8350,7 @@ void filc_native_zfiber_context_getcontext(filc_thread* my_thread, filc_ptr fibe
         "(fiber context ptr = %s, state = %s).",
         filc_ptr_to_new_string(fiber_context_ptr),
         filc_fiber_context_state_get_string(fiber_context->state));
-    check_context_ownership(my_thread, fiber_context);
+    take_context_ownership(my_thread, fiber_context);
     PAS_ASSERT(!getcontext(&fiber_context->context));
     fiber_context->state = filc_fiber_context_after_getcontext;
     fiber_context_send_sigset_to_user(fiber_context);
@@ -8308,19 +8367,26 @@ static void check_target_context(filc_thread* my_thread, filc_fiber_context* fib
         filc_object_to_new_string(filc_object_for_special_payload(fiber_context)),
         filc_fiber_context_state_get_string(fiber_context->state));
 
-    /* This guards against two issues.
+    /* A context that was created with makecontext() has an execution of its own, so any thread can
+       resume it.
 
-       First, we are threading my_thread through the ABI. Hence, switching to a context that thought
-       it was on one thread from another thread screws up the ABI. We'd have to change the ABI to be
-       fiber-centric for cross-thread context swaps to work at all.
+       A context that describes the stack of a thread can only be resumed by that thread. The thread
+       could exit and delete its stack at any time, and the frames on that stack refer to the
+       execution of that thread. */
+    if (fiber_context->owning_thread->is_fiber_exec)
+        return;
+    check_context_ownership(my_thread->carrier, fiber_context);
+}
 
-       Second, we cannot allow switching to a context whose stack belongs to another thread. The
-       problem with switching to a context whose stack belongs to another thread is that the
-       thread in question could exit and delete its stack at any time.
-       
-       Interestingly, pthread_exit will not work in glibc in this case. But zthread_exit will work
-       just fine.*/
-    check_context_ownership(my_thread, fiber_context);
+/* A signal can arrive after the stack pointer has been switched but before
+   finish_switch_to_fiber_context() has run. signal_pizlonator() then compares an address on the new
+   stack to the limit of the old one, which looks like a stack overflow if the new stack is at a lower
+   address. So, use the lower one of the two limits during the switch. */
+static void prepare_stack_limit_for_switch(filc_thread* my_thread,
+                                           filc_fiber_context* to_fiber_context)
+{
+    if ((char*)to_fiber_context->stack_limit.stack_limit < (char*)my_thread->stack_limit)
+        my_thread->stack_limit = to_fiber_context->stack_limit.stack_limit;
 }
 
 void filc_native_zfiber_context_setcontext(filc_thread* my_thread, filc_ptr fiber_context_ptr)
@@ -8332,23 +8398,124 @@ void filc_native_zfiber_context_setcontext(filc_thread* my_thread, filc_ptr fibe
     check_target_context(my_thread, fiber_context);
     /* We current leave the current context in a running state, which prevents it from ever being
        switched to. I think that's right. */
-    my_thread->current_fiber_context = NULL;
-    my_thread->switching_to_fiber_context = fiber_context;
+    my_thread->carrier->current_fiber_context = NULL;
+    my_thread->carrier->switching_to_fiber_context = fiber_context;
     fiber_context_receive_sigset_from_user(fiber_context);
+    prepare_stack_limit_for_switch(my_thread, fiber_context);
     setcontext(&fiber_context->context);
     PAS_ASSERT(!"Should not be reached");
 }
 
+/* The GC only stops the allocators of running executions, so a suspended execution must not have any
+   allocators that are still allocating. Stopping them would make the first allocation of every size
+   after each switch take the slow path. So, the new execution takes over the ones of the old
+   execution. */
+static void move_thread_allocators(filc_thread* old_exec, filc_thread* new_exec)
+{
+    unsigned index;
+    for (index = FILC_THREAD_NUM_ALLOCATORS; index--;) {
+        pas_local_allocator* old_allocator = filc_thread_allocator(old_exec, index);
+        pas_local_allocator* new_allocator = filc_thread_allocator(new_exec, index);
+        PAS_ASSERT(!new_allocator->page_ish);
+        if (!old_allocator->page_ish)
+            continue;
+
+        /* Only primordial partials have pointers to local allocators, and Verse doesn't use them. */
+        PAS_ASSERT(!old_allocator->is_stashing_alloc_bits);
+        PAS_ASSERT(!old_allocator->scavenger_data.is_in_use);
+        PAS_ASSERT(!new_allocator->scavenger_data.is_in_use);
+
+        /* An allocator that isn't allocating doesn't have any alloc bits. */
+        pas_local_allocator idle_allocator = *new_allocator;
+        memcpy(new_allocator, old_allocator, FILC_THREAD_ALLOCATOR_SIZE);
+        *old_allocator = idle_allocator;
+    }
+}
+
+/* Makes new_exec the running execution of the carrier. The old execution can be resumed by another
+   thread as soon as the lock of its fiber context is released. */
+static void switch_exec(filc_thread* carrier, filc_thread* old_exec, filc_thread* new_exec)
+{
+    PAS_ASSERT(old_exec != new_exec);
+    PAS_ASSERT(carrier->carrier == carrier);
+    PAS_ASSERT(carrier->exec == old_exec);
+    PAS_ASSERT(old_exec->carrier == carrier);
+    PAS_ASSERT(filc_thread_is_entered(old_exec));
+    PAS_ASSERT(!new_exec->state);
+    PAS_ASSERT(new_exec == carrier || !new_exec->carrier);
+
+    new_exec->carrier = carrier;
+    new_exec->tid = carrier->tid;
+    if (new_exec != carrier) {
+        /* There is no native frame here, but only this thread changes the cookie of the carrier. */
+        filc_flight_ptr_store(
+            old_exec, &new_exec->cookie_ptr,
+            filc_flight_ptr_load_with_manual_tracking(&carrier->cookie_ptr));
+    }
+    new_exec->state = FILC_THREAD_STATE_ENTERED;
+
+    /* Signals that arrive from here on are recorded in the state of the new execution. */
+    PAS_ASSERT(!pthread_setspecific(filc_thread_key, new_exec));
+
+    /* Handshakes set flags in the state of carrier->exec while holding the carrier's lock. So, holding
+       it lets us move the flags without losing any. */
+    pas_system_mutex_lock(&carrier->lock);
+    carrier->exec = new_exec;
+    uint8_t flags;
+    for (;;) {
+        flags = old_exec->state;
+        if (pas_compare_and_swap_uint8_weak(&old_exec->state, flags, 0))
+            break;
+    }
+    PAS_ASSERT(flags & FILC_THREAD_STATE_ENTERED);
+    if (new_exec->special_signal_deferral_depth) {
+        if (flags & FILC_THREAD_STATE_DEFERRED_SIGNAL) {
+            carrier->have_deferred_signal_special = true;
+            flags &= ~FILC_THREAD_STATE_DEFERRED_SIGNAL;
+        }
+    } else if (carrier->have_deferred_signal_special) {
+        carrier->have_deferred_signal_special = false;
+        flags |= FILC_THREAD_STATE_DEFERRED_SIGNAL;
+    }
+    for (;;) {
+        uint8_t old_state = new_exec->state;
+        if (pas_compare_and_swap_uint8_weak(&new_exec->state, old_state, old_state | flags))
+            break;
+    }
+    pas_system_mutex_unlock(&carrier->lock);
+
+    move_thread_allocators(old_exec, new_exec);
+    if (old_exec != carrier)
+        old_exec->carrier = NULL;
+}
+
 static filc_thread* finish_switch_to_fiber_context(void)
 {
-    filc_thread* my_thread = filc_get_my_thread();
-    PAS_ASSERT(filc_thread_is_entered(my_thread));
+    filc_thread* old_exec = filc_get_my_thread();
+    PAS_ASSERT(filc_thread_is_entered(old_exec));
+    filc_thread* carrier = old_exec->carrier;
+    PAS_ASSERT(carrier->exec == old_exec);
 
-    filc_fiber_context* fiber_context = my_thread->switching_to_fiber_context;
+    filc_fiber_context* fiber_context = carrier->switching_to_fiber_context;
     PAS_ASSERT(fiber_context);
-    my_thread->switching_to_fiber_context = NULL;
+    carrier->switching_to_fiber_context = NULL;
     
     PAS_ASSERT(fiber_context->state == filc_fiber_context_runnable);
+
+    if (filc_current_marking_state && fiber_context->is_grey) {
+        /* The fiber was suspended during this marking phase, possibly by a thread that has not
+           acknowledged the current handshake yet. If we already did, then nobody would scan the roots
+           of the fiber anymore. So, do it now. The other thread needs the lock of the context to
+           acknowledge, so the GC cannot terminate before it sees what we donate here. */
+        filc_mark_stack mark_stack;
+        filc_mark_stack_construct(&mark_stack);
+        filc_fiber_context_mark_saved_state_holding_lock(fiber_context, FUGC_MARKER, &mark_stack);
+        if (filc_mark_stack_num_objects(&mark_stack))
+            fugc_donate(&mark_stack);
+        filc_mark_stack_destruct(&mark_stack);
+    }
+
+    filc_thread* my_thread = fiber_context->owning_thread;
     fiber_context->state = filc_fiber_context_running;
     my_thread->top_frame = fiber_context->top_frame;
     fiber_context->top_frame = NULL;
@@ -8361,11 +8528,20 @@ static filc_thread* finish_switch_to_fiber_context(void)
     fiber_context->special_signal_deferral_depth = 0;
     my_thread->stack_limit = fiber_context->stack_limit.stack_limit;
     my_thread->stack_top = fiber_context->stack_limit.stack_top;
-    if (my_thread->current_fiber_context) {
-        fiber_context_send_sigset_to_user(my_thread->current_fiber_context);
-        pas_lock_unlock(&my_thread->current_fiber_context->lock);
+    if (my_thread != old_exec) {
+        /* swapcontext() has moved these to the old context already, but setcontext() abandons them. */
+        old_exec->top_frame = NULL;
+        old_exec->top_native_frame = NULL;
+        old_exec->allocation_roots.size = 0;
+        switch_exec(carrier, old_exec, my_thread);
     }
-    my_thread->current_fiber_context = fiber_context;
+    if (carrier->current_fiber_context) {
+        fiber_context_send_sigset_to_user(carrier->current_fiber_context);
+        pas_lock_unlock(&carrier->current_fiber_context->lock);
+    }
+    carrier->current_fiber_context = fiber_context;
+    if (carrier->native_stack_fiber_context == fiber_context)
+        carrier->native_stack_fiber_context = NULL;
     pas_lock_unlock(&fiber_context->lock);
 
     return my_thread;
@@ -8377,8 +8553,8 @@ static void start_fiber_context(void)
 
     PAS_ASSERT(!my_thread->top_frame);
     PAS_ASSERT(!my_thread->top_native_frame);
-    PAS_ASSERT(my_thread->current_fiber_context);
-    filc_fiber_context* fiber_context = my_thread->current_fiber_context;
+    PAS_ASSERT(my_thread->carrier->current_fiber_context);
+    filc_fiber_context* fiber_context = my_thread->carrier->current_fiber_context;
 
     FILC_DEFINE_CATCHING_FRAME("start_fiber_context");
     filc_push_frame(my_thread, frame);
@@ -8402,6 +8578,7 @@ void filc_native_zfiber_context_makecontext(filc_thread* my_thread, filc_ptr fib
     filc_check_access_special(fiber_context_ptr, FILC_SPECIAL_TYPE_FIBER_CONTEXT);
 
     filc_fiber_context* fiber_context = (filc_fiber_context*)filc_ptr_ptr(fiber_context_ptr);
+    filc_thread* exec = fiber_exec_create(my_thread);
     pas_lock_lock(&fiber_context->lock);
     FILC_CHECK(
         fiber_context->state == filc_fiber_context_after_getcontext,
@@ -8410,7 +8587,8 @@ void filc_native_zfiber_context_makecontext(filc_thread* my_thread, filc_ptr fib
         "(fiber context ptr = %s, state = %s).",
         filc_ptr_to_new_string(fiber_context_ptr),
         filc_fiber_context_state_get_string(fiber_context->state));
-    check_context_ownership(my_thread, fiber_context);
+    filc_store_barrier(my_thread, filc_object_for_special_payload(exec));
+    fiber_context->owning_thread = exec;
     size_t stack_size = passed_stack_size + stack_slack;
     FILC_CHECK(
         stack_size > stack_slack,
@@ -8477,24 +8655,24 @@ void filc_native_zfiber_context_swapcontext(filc_thread* my_thread, filc_ptr fro
         "(from fiber context ptr = %s, state = %s).",
         filc_ptr_to_new_string(from_fiber_context_ptr),
         filc_fiber_context_state_get_string(from_fiber_context->state));
-    check_context_ownership(my_thread, from_fiber_context);
-
     if (from_fiber_context->state == filc_fiber_context_running) {
+        check_context_ownership(my_thread, from_fiber_context);
         FILC_CHECK(
-            my_thread->current_fiber_context == from_fiber_context,
+            my_thread->carrier->current_fiber_context == from_fiber_context,
             NULL,
             "cannot call swapcontext to switch from a running context unless it's the context that "
             "this thread is running "
             "(from fiber context ptr = %s, current fiber context = %s).",
             filc_ptr_to_new_string(from_fiber_context_ptr),
             filc_object_to_new_string(
-                filc_object_for_special_payload(my_thread->current_fiber_context)));
+                filc_object_for_special_payload(my_thread->carrier->current_fiber_context)));
         PAS_ASSERT(my_thread->stack_limit == from_fiber_context->stack_limit.stack_limit);
         PAS_ASSERT(my_thread->stack_top == from_fiber_context->stack_limit.stack_top);
     } else {
         PAS_ASSERT(from_fiber_context->state == filc_fiber_context_uninitialized ||
                    from_fiber_context->state == filc_fiber_context_after_getcontext);
-        filc_fiber_context* stack_owner = my_thread->current_fiber_context;
+        take_context_ownership(my_thread, from_fiber_context);
+        filc_fiber_context* stack_owner = my_thread->carrier->current_fiber_context;
         if (stack_owner && (stack_owner->stack_owner || stack_owner->stack)) {
             /* You either have a stack or a stack owner!
 
@@ -8517,14 +8695,19 @@ void filc_native_zfiber_context_swapcontext(filc_thread* my_thread, filc_ptr fro
         from_fiber_context->stack_limit.stack_limit = my_thread->stack_limit;
         from_fiber_context->stack_limit.stack_top = my_thread->stack_top;
         filc_store_barrier(my_thread, filc_object_for_special_payload(from_fiber_context));
-        my_thread->current_fiber_context = from_fiber_context;
+        my_thread->carrier->current_fiber_context = from_fiber_context;
     }
 
     if (filc_current_marking_state && !from_fiber_context->is_grey) {
-        filc_raw_ptr_array_add(&my_thread->grey_fibers, from_fiber_context);
+        filc_raw_ptr_array_add(&my_thread->carrier->grey_fibers, from_fiber_context);
         from_fiber_context->is_grey = true;
     }
     from_fiber_context->state = filc_fiber_context_runnable;
+    if (!filc_fiber_context_is_on_fiber_stack(from_fiber_context)) {
+        PAS_ASSERT(!my_thread->is_fiber_exec);
+        PAS_ASSERT(!my_thread->native_stack_fiber_context);
+        my_thread->native_stack_fiber_context = from_fiber_context;
+    }
 
     from_fiber_context->top_frame = my_thread->top_frame;
     my_thread->top_frame = NULL;
@@ -8536,16 +8719,60 @@ void filc_native_zfiber_context_swapcontext(filc_thread* my_thread, filc_ptr fro
     from_fiber_context->special_signal_deferral_depth = my_thread->special_signal_deferral_depth;
     my_thread->special_signal_deferral_depth = 0;
 
-    PAS_ASSERT(my_thread->current_fiber_context == from_fiber_context);
-    my_thread->switching_to_fiber_context = to_fiber_context;
+    PAS_ASSERT(my_thread->carrier->current_fiber_context == from_fiber_context);
+    my_thread->carrier->switching_to_fiber_context = to_fiber_context;
     fiber_context_receive_sigset_from_user(to_fiber_context);
+    prepare_stack_limit_for_switch(my_thread, to_fiber_context);
     PAS_ASSERT(!swapcontext(&from_fiber_context->context, &to_fiber_context->context));
 
     filc_thread* hopefully_my_thread = finish_switch_to_fiber_context();
 
     PAS_ASSERT(hopefully_my_thread == my_thread);
-    PAS_ASSERT(my_thread->current_fiber_context == from_fiber_context);
+    PAS_ASSERT(my_thread->carrier->current_fiber_context == from_fiber_context);
     PAS_ASSERT(from_fiber_context->state == filc_fiber_context_running);
+}
+
+/* If a thread exits while it is running a fiber, then the context that is suspended on the thread's own
+   stack can never be resumed, but the user can still hold on to it. Its frames are about to go away
+   together with the stack, so make sure that the GC does not look for them. */
+static void retire_native_stack_fiber_context(filc_thread* thread)
+{
+    filc_fiber_context* fiber_context = thread->native_stack_fiber_context;
+    if (!fiber_context)
+        return;
+
+    pas_lock_lock(&fiber_context->lock);
+    PAS_ASSERT(fiber_context->state == filc_fiber_context_runnable);
+    PAS_ASSERT(!filc_fiber_context_is_on_fiber_stack(fiber_context));
+    fiber_context->top_frame = NULL;
+    destruct_native_frames(fiber_context);
+    filc_raw_ptr_array_destruct(&fiber_context->allocation_roots);
+    filc_raw_ptr_array_construct(&fiber_context->allocation_roots);
+    /* This is what setcontext does to the context that it leaves behind. */
+    fiber_context->state = filc_fiber_context_running;
+    pas_lock_unlock(&fiber_context->lock);
+
+    thread->native_stack_fiber_context = NULL;
+}
+
+/* Fibers outlive the threads that suspend them, so the GC has to learn about the fibers that this
+   thread has suspended during marking. */
+static void drain_grey_fibers(filc_thread* my_thread)
+{
+    size_t index;
+    for (index = my_thread->grey_fibers.size; index--;) {
+        filc_fiber_context* fiber_context = (filc_fiber_context*)my_thread->grey_fibers.array[index];
+        pas_lock_lock(&fiber_context->lock);
+        if (fiber_context->is_grey) {
+            if (filc_current_marking_state) {
+                filc_fiber_context_mark_saved_state_holding_lock(
+                    fiber_context, FUGC_MARKER, &my_thread->mark_stack);
+            } else
+                fiber_context->is_grey = false;
+        }
+        pas_lock_unlock(&fiber_context->lock);
+    }
+    filc_raw_ptr_array_reset(&my_thread->grey_fibers);
 }
 #else /* FILC_HAS_FIBER_CONTEXT -> so !FILC_HAS_FIBER_CONTEXT */
 filc_ptr filc_native_zfiber_context_new(filc_thread* my_thread)
@@ -9536,10 +9763,15 @@ int filc_native_zsys_fork_impl(filc_thread* my_thread)
             filc_thread* next_thread = thread->next_thread;
             thread->prev_thread = NULL;
             thread->next_thread = NULL;
-            if (thread != my_thread) {
+            if (thread != my_thread->carrier) {
                 if (!thread->is_stopping) {
+#if FILC_HAS_FIBER_CONTEXT
+                    /* The libc of the child can reuse the stack of the dead thread. */
+                    retire_native_stack_fiber_context(thread);
+                    drain_grey_fibers(thread);
+#endif /* FILC_HAS_FIBER_CONTEXT */
                     fugc_donate(&thread->mark_stack);
-                    stop_thread_allocators(thread);
+                    stop_thread_allocators(thread->exec);
                 }
 
                 /* We can inspect the thread's TLC without any locks, since the thread is dead and
@@ -9577,10 +9809,12 @@ int filc_native_zsys_fork_impl(filc_thread* my_thread)
             pas_system_mutex_unlock(&thread->lock);
             thread = next_thread;
         }
-        PAS_ASSERT(my_thread->has_initialized);
-        my_thread->tid = gettid(); /* The child now has a different tid than before. */
-        filc_first_thread = my_thread;
-        PAS_ASSERT(filc_first_thread == my_thread);
+        PAS_ASSERT(my_thread->carrier->has_initialized);
+        /* The child now has a different tid than before. */
+        my_thread->carrier->tid = gettid();
+        my_thread->tid = my_thread->carrier->tid;
+        filc_first_thread = my_thread->carrier;
+        PAS_ASSERT(filc_first_thread == my_thread->carrier);
         PAS_ASSERT(!filc_first_thread->next_thread);
         PAS_ASSERT(!filc_first_thread->prev_thread);
     } else {
@@ -12375,7 +12609,7 @@ int filc_native_zsys_prctl(filc_thread* my_thread, int option, filc_cc_cursor* a
         char* name = filc_check_and_get_tmp_str(my_thread, name_ptr);
         int result = FILC_SYSCALL(my_thread, prctl(PR_SET_NAME, name, 0, 0, 0));
 #if !PAS_COSMO
-        if (!result && my_thread == filc_main_thread) {
+        if (!result && my_thread->carrier == filc_main_thread) {
             pid_t pid = getpid();
             if ((unsigned)pid != my_thread->tid) {
                 char comm_buf[16];
@@ -15049,7 +15283,7 @@ void filc_native_zsys_abort(filc_thread* my_thread)
 filc_ptr filc_native_zthread_self(filc_thread* my_thread)
 {
     static const bool verbose = false;
-    filc_ptr result = filc_ptr_for_special_payload_with_manual_tracking(my_thread);
+    filc_ptr result = filc_ptr_for_special_payload_with_manual_tracking(my_thread->carrier);
     if (verbose)
         pas_log("my_thread = %p, zthread_self result = %s\n", my_thread, filc_ptr_to_new_string(result));
     return result;
@@ -15067,7 +15301,7 @@ unsigned filc_native_zthread_get_id(filc_thread* my_thread, filc_ptr thread_ptr)
 unsigned filc_native_zthread_self_id(filc_thread* my_thread)
 {
     PAS_ASSERT(my_thread->tid);
-    PAS_ASSERT(my_thread->has_initialized);
+    PAS_ASSERT(my_thread->carrier->has_initialized);
     return my_thread->tid;
 }
 
@@ -15088,15 +15322,47 @@ void filc_native_zthread_set_self_cookie(filc_thread* my_thread, filc_ptr cookie
         pas_log("\n");
     }
     filc_flight_ptr_store(my_thread, &my_thread->cookie_ptr, cookie_ptr);
+    filc_flight_ptr_store(my_thread, &my_thread->carrier->cookie_ptr, cookie_ptr);
     if (verbose) {
         pas_log("cookie lower: %p\n", my_thread->cookie_ptr.lower);
         pas_log("cookie ptr: %p\n", my_thread->cookie_ptr.ptr);
     }
 }
 
+#if FILC_HAS_FIBER_CONTEXT
+/* The thread exits while it runs a fiber. Continue under the execution of the thread itself, but on the
+   stack of the fiber until the signals are handled. */
+static filc_thread* leave_fiber_for_thread_exit(filc_thread* exec)
+{
+    filc_thread* carrier = exec->carrier;
+
+    PAS_ASSERT(!exec->special_signal_deferral_depth);
+    exec->top_frame = NULL;
+    while (exec->top_native_frame) {
+        if (exec->top_native_frame->locked)
+            filc_unlock_top_native_frame(exec);
+        filc_pop_native_frame(exec, exec->top_native_frame);
+    }
+    exec->allocation_roots.size = 0;
+
+    carrier->stack_limit = exec->stack_limit;
+    carrier->stack_top = exec->stack_top;
+    carrier->special_signal_deferral_depth = 0;
+    switch_exec(carrier, exec, carrier);
+    return carrier;
+}
+#endif /* FILC_HAS_FIBER_CONTEXT */
+
+PAS_NO_RETURN static void finish_thread_exit(filc_thread* thread);
+
 void filc_native_zthread_exit(filc_thread* thread, filc_ptr result)
 {
     static const bool verbose = false;
+
+#if FILC_HAS_FIBER_CONTEXT
+    if (thread->carrier != thread)
+        thread = leave_fiber_for_thread_exit(thread);
+#endif /* FILC_HAS_FIBER_CONTEXT */
 
     unsigned tid = thread->tid;
     PAS_ASSERT(tid);
@@ -15119,6 +15385,9 @@ void filc_native_zthread_exit(filc_thread* thread, filc_ptr result)
         filc_pop_native_frame(thread, thread->top_native_frame);
     }
     thread->allocation_roots.size = 0;
+#if FILC_HAS_FIBER_CONTEXT
+    retire_native_stack_fiber_context(thread);
+#endif /* FILC_HAS_FIBER_CONTEXT */
 
     sigset_t set;
     pas_reasonably_fill_sigset(&set);
@@ -15128,6 +15397,35 @@ void filc_native_zthread_exit(filc_thread* thread, filc_ptr result)
 
     /* Make sure that we handle all signals before we get to the exit below. */
     handle_deferred_signals(thread);
+
+#if FILC_HAS_FIBER_CONTEXT
+    /* If we are on the stack of a fiber, then nothing keeps that stack alive once the GC no longer
+       sees this thread. So, do the rest on the thread's own stack. */
+    if (thread->current_fiber_context
+        && filc_fiber_context_is_on_fiber_stack(thread->current_fiber_context))
+        _longjmp(*thread->exit_jmp_buf, 1);
+#endif /* FILC_HAS_FIBER_CONTEXT */
+
+    finish_thread_exit(thread);
+}
+
+#if FILC_HAS_FIBER_CONTEXT
+void filc_thread_exit_after_jump(void)
+{
+    finish_thread_exit(filc_get_my_thread());
+}
+#endif /* FILC_HAS_FIBER_CONTEXT */
+
+static void finish_thread_exit(filc_thread* thread)
+{
+    static const bool verbose = false;
+
+    unsigned tid = thread->tid;
+
+#if FILC_HAS_FIBER_CONTEXT
+    thread->current_fiber_context = NULL;
+    drain_grey_fibers(thread);
+#endif /* FILC_HAS_FIBER_CONTEXT */
 
     /* Free the compiler-cache outline buffers. They exist only to serve Fil-C ABI calls: they hold
        the outline argument/return slots that instrumented code accesses via
@@ -15278,6 +15576,13 @@ static void* start_thread(void* arg)
     if (verbose)
         pas_log("thread %u calling main function\n", tid);
 
+#if FILC_HAS_FIBER_CONTEXT
+    jmp_buf exit_jmp_buf;
+    if (_setjmp(exit_jmp_buf))
+        filc_thread_exit_after_jump();
+    thread->exit_jmp_buf = &exit_jmp_buf;
+#endif /* FILC_HAS_FIBER_CONTEXT */
+
     filc_exception_and_ptr result = filc_call_user_thread_main(
         thread, filc_flight_ptr_load(thread, &thread->thread_main), arg_ptr);
     if (result.has_exception)
@@ -15350,6 +15655,7 @@ bool filc_native_zthread_join(filc_thread* my_thread, filc_ptr thread_ptr, filc_
 {
     check_zthread(thread_ptr);
     filc_thread* thread = (filc_thread*)filc_ptr_ptr(thread_ptr);
+    PAS_ASSERT(!thread->is_fiber_exec);
     /* Should never happen because we'd never vend such a thread to the user. */
     PAS_ASSERT(thread->has_started);
     PAS_ASSERT(thread->has_initialized);
@@ -15382,6 +15688,7 @@ bool filc_native_zthread_kill(filc_thread* my_thread, filc_ptr thread_ptr, int s
     }
     check_zthread(thread_ptr);
     filc_thread* thread = (filc_thread*)filc_ptr_ptr(thread_ptr);
+    PAS_ASSERT(!thread->is_fiber_exec);
     PAS_ASSERT(thread->has_initialized);
     filc_exit(my_thread);
     pas_system_mutex_lock(&thread->lock);
@@ -15411,6 +15718,7 @@ filc_ptr filc_native_zthread_stack_limit(filc_thread* my_thread, filc_ptr thread
     PAS_UNUSED_PARAM(my_thread);
     check_zthread(thread_ptr);
     filc_thread* thread = (filc_thread*)filc_ptr_ptr(thread_ptr);
+    PAS_ASSERT(!thread->is_fiber_exec);
     return filc_ptr_forge_invalid(thread->original_stack_limit.stack_limit);
 }
 
@@ -15419,6 +15727,7 @@ filc_ptr filc_native_zthread_stack_top(filc_thread* my_thread, filc_ptr thread_p
     PAS_UNUSED_PARAM(my_thread);
     check_zthread(thread_ptr);
     filc_thread* thread = (filc_thread*)filc_ptr_ptr(thread_ptr);
+    PAS_ASSERT(!thread->is_fiber_exec);
     return filc_ptr_forge_invalid(thread->original_stack_limit.stack_top);
 }
 
@@ -15472,6 +15781,7 @@ char* filc_thread_get_end_of_space_with_guard_page_with_size(filc_thread* my_thr
     static const bool verbose = false;
     if (!desired_size)
         desired_size = 1;
+    my_thread = my_thread->carrier;
     PAS_ASSERT(my_thread->guard_page >= my_thread->space_with_guard_page);
     if ((size_t)(my_thread->guard_page - my_thread->space_with_guard_page) >= desired_size) {
         PAS_ASSERT(my_thread->space_with_guard_page);

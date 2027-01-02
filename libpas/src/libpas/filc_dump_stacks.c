@@ -39,7 +39,7 @@ void dump_stacks_callback(filc_thread* my_thread, void* arg)
     PAS_ASSERT(!arg);
     pas_lock_lock(&stacks_dump_lock);
     pas_log("[%d, %d] thread %p:\n", pas_getpid(), pas_gettid(), my_thread);
-    filc_thread_dump_stack(my_thread, pas_log_stream);
+    filc_thread_dump_stack(my_thread->exec, pas_log_stream);
     pas_lock_unlock(&stacks_dump_lock);
 }
 

@@ -10396,6 +10396,10 @@ struct LDTLSCleanup : public MachineFunctionPass {
     if (skipFunction(MF.getFunction()))
       return false;
 
+    // The base address is different after a call that returns on another thread.
+    if (MF.getFunction().hasFnAttribute("may-switch-threads"))
+      return false;
+
     X86MachineFunctionInfo *MFI = MF.getInfo<X86MachineFunctionInfo>();
     if (MFI->getNumLocalDynamicTLSAccesses() < 2) {
       // No point folding accesses if there isn't at least two.

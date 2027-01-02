@@ -137,6 +137,13 @@ static void really_start_program(
 
     filc_set_user_environment(my_thread, argc, argv, pizlonated_argv, environ_ptr, auxv_ptr);
 
+#if FILC_HAS_FIBER_CONTEXT
+    jmp_buf exit_jmp_buf;
+    if (_setjmp(exit_jmp_buf))
+        filc_thread_exit_after_jump();
+    my_thread->exit_jmp_buf = &exit_jmp_buf;
+#endif /* FILC_HAS_FIBER_CONTEXT */
+
     if (pizlonated___libc_start_main) {
         __libc_start_main_ptr = pizlonated___libc_start_main(my_thread, NULL);
         if (verbose) {

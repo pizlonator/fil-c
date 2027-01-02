@@ -1,0 +1,9 @@
+return:
+  success
+output-includes:
+  - "ucontext threads ok"
+only-on-platform:
+  x86_64
+optFlags:
+  "-O2 -fPIC"
+unsupportedOnCOSMO: true

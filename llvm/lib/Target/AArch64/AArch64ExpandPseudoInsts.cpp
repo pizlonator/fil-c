@@ -1464,7 +1464,8 @@ bool AArch64ExpandPseudo::expandMI(MachineBasicBlock &MBB,
     MI.eraseFromParent();
     return true;
 
-  case AArch64::MOVbaseTLS: {
+  case AArch64::MOVbaseTLS:
+  case AArch64::MOVbaseTLSAfterCall: {
     Register DstReg = MI.getOperand(0).getReg();
     auto SysReg = AArch64SysReg::TPIDR_EL0;
     MachineFunction *MF = MBB.getParent();

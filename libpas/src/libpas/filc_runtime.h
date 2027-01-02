@@ -755,6 +755,9 @@ struct PAS_ALIGNED(FILC_CC_ALIGNMENT) filc_thread {
     char* cc_outline_aux_buffer;
     size_t cc_outline_size;
 
+    /* The thread that runs this execution. See the comment at the end of this struct. */
+    filc_thread* carrier;
+
     /* End fields that the compiler has to know about. */
 
     void* stack_top;
@@ -796,6 +799,13 @@ struct PAS_ALIGNED(FILC_CC_ALIGNMENT) filc_thread {
 
     filc_fiber_context* current_fiber_context;
     filc_fiber_context* switching_to_fiber_context;
+
+    /* The context that is suspended on the thread's own stack, if there is one. There can be at most
+       one, since a stack is either running or it is suspended by one call to swapcontext. */
+    filc_fiber_context* native_stack_fiber_context;
+
+    /* Where to jump to if the thread exits while running on the stack of a fiber. */
+    jmp_buf* exit_jmp_buf;
 #endif /* FILC_HAS_FIBER_CONTEXT */
 
     pas_system_mutex lock; /* We grab all of these during fork(). */
@@ -857,6 +867,26 @@ struct PAS_ALIGNED(FILC_CC_ALIGNMENT) filc_thread {
        by having a guard page. */
     char* space_with_guard_page;
     char* guard_page;
+
+    /* A filc_thread plays up to two roles:
+
+       - Execution: everything that generated code and the native frames below it refer to with the
+         my_thread pointer. This includes the state byte, the stack limit, the top frames, the
+         allocation roots and the inline allocators.
+
+       - Carrier: everything that belongs to the OS thread. This includes the lock and the condition
+         variable for handshakes, the mark stack, the thread locals, the deferred signals and the
+         identity that user code sees.
+
+       A normal thread plays both roles for itself. A fiber that was created with makecontext() gets
+       an execution of its own, so that the my_thread pointers in its suspended frames stay valid no
+       matter which OS thread resumes it.
+
+       In an execution, carrier is the thread that runs it, or NULL if it is suspended. In a carrier,
+       exec is the execution that it is running right now, and it is only changed by the thread
+       itself while holding its lock. Only carriers are on the global thread list. */
+    filc_thread* exec;
+    bool is_fiber_exec;
 };
 
 enum filc_exit_allowed_mode {
@@ -1867,7 +1897,7 @@ static PAS_ALWAYS_INLINE pas_allocation_result filc_thread_allocate_impl(filc_th
 static PAS_ALWAYS_INLINE void filc_thread_assert_allocation_color(filc_thread* thread,
                                                                   void* allocation)
 {
-    if (PAS_ENABLE_TESTING && thread->is_allocating_black)
+    if (PAS_ENABLE_TESTING && thread->carrier->is_allocating_black)
         PAS_ASSERT(verse_heap_is_marked(allocation));
 }
 
@@ -2317,6 +2347,10 @@ PAS_API void filc_thread_assert_participates_in_pollchecks(filc_thread* my_threa
 
 PAS_API void filc_thread_clean_up_after_marking(filc_thread* my_thread);
 PAS_API void filc_thread_assert_no_grey_fibers(filc_thread* my_thread);
+#if FILC_HAS_FIBER_CONTEXT
+/* Call this when returning to thread->exit_jmp_buf. */
+PAS_NO_RETURN PAS_API void filc_thread_exit_after_jump(void);
+#endif /* FILC_HAS_FIBER_CONTEXT */
 PAS_API void filc_thread_donate(filc_thread* my_thread);
 
 static inline bool filc_origin_node_is_inline_frame(const filc_origin_node* origin_node)
@@ -2750,7 +2784,7 @@ static PAS_ALWAYS_INLINE bool filc_object_is_live_for_weak(filc_object* object,
 static PAS_ALWAYS_INLINE void filc_thread_assert_object_allocation_color(filc_thread* thread,
                                                                          filc_object* object)
 {
-    if (PAS_ENABLE_TESTING && thread->is_allocating_black)
+    if (PAS_ENABLE_TESTING && thread->carrier->is_allocating_black)
         PAS_ASSERT(verse_heap_is_marked(filc_object_mark_base(object)));
 }
 

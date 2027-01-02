@@ -1,6 +1,7 @@
 return:
-  failure
+  success
 output-includes:
-  "filc safety error: cannot use a context that belongs to a different thread"
+  - "in func1 again!"
+  - "in exit_handler"
 needsGLIBC:
   true
